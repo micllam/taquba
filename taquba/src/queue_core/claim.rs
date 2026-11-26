@@ -9,7 +9,7 @@ use slatedb::config::ScanOptions;
 use tracing::{debug, warn};
 use ulid::Ulid;
 
-use crate::claim::{Claim, StagedClaim};
+use crate::claim::{Claim, ClaimKey, StagedClaim};
 use crate::error::Result;
 use crate::job::{JobRecord, JobStatus};
 use crate::keys::{QueueName, dedup_index_key, pending_prefix};
@@ -250,10 +250,8 @@ impl QueueCore {
         // entry, and the reaper drops the entry when due because the claim's
         // record is absent.
         self.lease_registry.insert(
-            &job.queue,
-            &job.id,
+            ClaimKey::of(&job),
             crate::clock::after(now, lease_duration),
-            claim_id,
             cancel.clone(),
         );
         if let Some(dk) = dedup_key_to_release.as_deref() {

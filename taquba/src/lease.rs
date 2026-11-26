@@ -6,9 +6,9 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use crate::claim::ClaimKey;
 use crate::clock::{self, Clock};
 use crate::error::Result;
-use crate::keys::QueueName;
 use crate::lease_registry::LeaseRegistry;
 
 /// Margin added on top of a requested remaining duration, so a delivery that
@@ -20,11 +20,7 @@ pub(crate) const SETTLEMENT_MARGIN: Duration = Duration::from_secs(5);
 /// ends the claim, so a fence belongs on other effects that commit during the
 /// claim, such as an enqueue or [`crate::Queue::commit_effects`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimFence {
-    pub(crate) queue: QueueName,
-    pub(crate) id: String,
-    pub(crate) claim_id: u64,
-}
+pub struct ClaimFence(pub(crate) ClaimKey);
 
 /// A handle on one claim's lease and cancellation token, passed to
 /// [`crate::Worker::process`] by the worker loop.
@@ -48,27 +44,21 @@ pub struct LeaseHandle {
 struct Inner {
     registry: LeaseRegistry,
     clock: Arc<dyn Clock>,
-    queue: QueueName,
-    id: String,
-    claim_id: u64,
+    key: ClaimKey,
 }
 
 impl LeaseHandle {
     pub(crate) fn new(
         registry: LeaseRegistry,
         clock: Arc<dyn Clock>,
-        queue: QueueName,
-        id: String,
-        claim_id: u64,
+        key: ClaimKey,
         cancel: CancellationToken,
     ) -> Self {
         Self {
             inner: Some(Inner {
                 registry,
                 clock,
-                queue,
-                id,
-                claim_id,
+                key,
             }),
             cancel,
         }
@@ -88,11 +78,9 @@ impl LeaseHandle {
     /// [`crate::SettlementEffects::claim_fence`] to commit only while the claim
     /// is live. A detached handle does not have a fence.
     pub fn fence(&self) -> Option<ClaimFence> {
-        self.inner.as_ref().map(|inner| ClaimFence {
-            queue: inner.queue.clone(),
-            id: inner.id.clone(),
-            claim_id: inner.claim_id,
-        })
+        self.inner
+            .as_ref()
+            .map(|inner| ClaimFence(inner.key.clone()))
     }
 
     /// The delivery's cooperative cancellation token, fired by
@@ -132,16 +120,11 @@ impl LeaseHandle {
             inner.clock.now_ms(),
             remaining.saturating_add(SETTLEMENT_MARGIN),
         );
-        let (_, extended) = inner.registry.renew(
-            &inner.queue,
-            &inner.id,
-            inner.claim_id,
-            &self.cancel,
-            needed,
-        )?;
+        let key = &inner.key;
+        let (_, extended) = inner.registry.renew(key, &self.cancel, needed)?;
         if extended {
-            crate::obs::renewed(&inner.queue);
-            debug!(queue = %inner.queue, job_id = %inner.id, new_expiry = needed, "lease extended");
+            crate::obs::renewed(&key.queue);
+            debug!(queue = %key.queue, job_id = %key.id, new_expiry = needed, "lease extended");
         }
         Ok(())
     }
@@ -152,8 +135,8 @@ impl std::fmt::Debug for LeaseHandle {
         match &self.inner {
             Some(inner) => f
                 .debug_struct("LeaseHandle")
-                .field("queue", &inner.queue)
-                .field("id", &inner.id)
+                .field("queue", &inner.key.queue)
+                .field("id", &inner.key.id)
                 .finish_non_exhaustive(),
             None => f.write_str("LeaseHandle::detached"),
         }
@@ -167,6 +150,10 @@ mod tests {
     use crate::error::Error;
     use crate::test_util::qn;
 
+    fn key(claim_id: u64) -> ClaimKey {
+        ClaimKey::new(&qn("q"), "a", claim_id)
+    }
+
     #[test]
     fn a_detached_handle_succeeds_without_effect() {
         let handle = LeaseHandle::detached();
@@ -178,13 +165,11 @@ mod tests {
     fn ensure_at_least_extends_only_when_short() {
         let registry = LeaseRegistry::new();
         let clock = MockClock::new(1_000_000);
-        registry.insert(&qn("q"), "a", 1_030_000, 7, CancellationToken::new());
+        registry.insert(key(7), 1_030_000, CancellationToken::new());
         let handle = LeaseHandle::new(
             registry.clone(),
             Arc::new(clock.clone()),
-            qn("q"),
-            "a".into(),
-            7,
+            key(7),
             CancellationToken::new(),
         );
 
@@ -202,24 +187,22 @@ mod tests {
     fn ensure_at_least_fails_once_the_claim_ended() {
         let registry = LeaseRegistry::new();
         let clock = MockClock::new(1_000_000);
-        registry.insert(&qn("q"), "a", 1_030_000, 7, CancellationToken::new());
+        registry.insert(key(7), 1_030_000, CancellationToken::new());
         let handle = LeaseHandle::new(
             registry.clone(),
             Arc::new(clock.clone()),
-            qn("q"),
-            "a".into(),
-            7,
+            key(7),
             CancellationToken::new(),
         );
 
-        registry.remove(&qn("q"), "a", 7);
+        registry.remove(&key(7));
         assert!(matches!(
             handle.ensure_at_least(Duration::from_secs(10)),
             Err(Error::ClaimLost)
         ));
 
         // A re-claim of the same job is a different claim id.
-        registry.insert(&qn("q"), "a", 1_030_000, 8, CancellationToken::new());
+        registry.insert(key(8), 1_030_000, CancellationToken::new());
         assert!(matches!(
             handle.ensure_at_least(Duration::from_secs(10)),
             Err(Error::ClaimLost)
@@ -230,14 +213,12 @@ mod tests {
     fn ensure_at_least_is_refused_once_cancellation_is_requested() {
         let registry = LeaseRegistry::new();
         let clock = MockClock::new(1_000_000);
-        registry.insert(&qn("q"), "a", 1_030_000, 7, CancellationToken::new());
+        registry.insert(key(7), 1_030_000, CancellationToken::new());
         let cancel = CancellationToken::new();
         let handle = LeaseHandle::new(
             registry.clone(),
             Arc::new(clock.clone()),
-            qn("q"),
-            "a".into(),
-            7,
+            key(7),
             cancel.clone(),
         );
 

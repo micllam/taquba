@@ -26,18 +26,17 @@ impl QueueCore {
         end_for: impl Fn(&JobRecord, u64) -> ClaimEnd<'e>,
     ) -> Result<(JobRecord, Option<Vec<EnqueueResult>>)> {
         let prepared = self.prepare_effects(effects).await?;
-        let claim_id = claim.claim_id();
-        let (queue, id) = (&claim.queue, claim.id.as_str());
+        let key = &claim.key();
 
         let mut settled = {
             let (prepared, end_for) = (&prepared, &end_for);
             self.retry(Durability::Awaited, |mut txn| async move {
                 // The returned record is the base for the written record. The
                 // claim's copy predates a cancel committed during the delivery.
-                let (key, mut job) = read_claim(&txn, queue, id, claim_id).await?;
+                let (from, mut job) = read_claim(&txn, key).await?;
                 let now = self.now_ms();
                 let end = end_for(&job, now);
-                txn.stage_claim_end(&key, &mut job, &end, now)?;
+                txn.stage_claim_end(&from, &mut job, &end, now)?;
                 let staged = if end.is_terminal() {
                     Some(self.stage_effects(&mut txn, prepared).await?)
                 } else {
@@ -51,7 +50,7 @@ impl QueueCore {
         let staged = settled.as_mut().ok().and_then(|(.., staged)| staged.take());
         let results = self.finish_effects(prepared, staged).await;
         let (job, end, _) = settled?;
-        self.finish_claim_end(&job, &end, claim_id).await;
+        self.finish_claim_end(key, &job, &end).await;
         Ok((job, results))
     }
 

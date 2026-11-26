@@ -7,15 +7,14 @@ use slatedb::config::ScanOptions;
 use tracing::{debug, warn};
 
 use crate::background::Periodic;
+use crate::claim::ClaimKey;
 use crate::error::{Error, Result};
 use crate::history::AttemptOutcome;
 use crate::inbox::InboxState;
 use crate::job::{JobRecord, JobStatus, Payload};
 use crate::keys::{
-    KeyTag, claimed_key, inbox_record_key, parse_inbox_expiry_entry, parse_key_timestamp,
-    tag_prefix,
+    KeyTag, inbox_record_key, parse_inbox_expiry_entry, parse_key_timestamp, tag_prefix,
 };
-use crate::lease_registry::DueLease;
 use crate::queue_core::QueueCore;
 use crate::txn::{Attempt, ClaimEnd, Commit, Durability};
 
@@ -136,16 +135,10 @@ impl QueueCore {
         Ok(())
     }
 
-    async fn reap_job(&self, lease: &DueLease) -> Result<()> {
+    async fn reap_job(&self, lease: &ClaimKey) -> Result<()> {
         let registry = &self.lease_registry;
-        let DueLease {
-            queue,
-            id,
-            claim_id,
-            ..
-        } = lease;
-        let (id, claim_id) = (id.as_str(), *claim_id);
-        let claimed_key_bytes = &claimed_key(queue, id, claim_id);
+        let (queue, id) = (&lease.queue, lease.id.as_str());
+        let claimed_key_bytes = &lease.record_key();
 
         // The commit does not await WAL durability: each expired claim has its
         // own transaction, so a commit that awaits the flush serialises the
@@ -159,7 +152,7 @@ impl QueueCore {
             // settlement that commits after this snapshot conflicts on the
             // staged delete of the claimed key.
             let Some(raw) = txn.get(claimed_key_bytes).await? else {
-                registry.remove(queue, id, claim_id);
+                registry.remove(lease);
                 debug!(queue = %queue, job_id = %id, "dropped lease entry with no claimed record");
                 return Ok((txn, Attempt::Abort(None)));
             };
@@ -171,7 +164,7 @@ impl QueueCore {
         })
         .await?;
         if let Some((job, end)) = reaped {
-            self.finish_claim_end(&job, &end, claim_id).await;
+            self.finish_claim_end(lease, &job, &end).await;
             if end.is_terminal() {
                 crate::obs::dead_lettered(&job.queue);
             } else {
@@ -477,7 +470,7 @@ mod tests {
                     .leases(&qn("work"), &claim.id)
                     .is_empty()
             );
-            let key = claimed_key(&qn("work"), &claim.id, claim.claim_id());
+            let key = claim.key().record_key();
             assert!(q.core.db.get(&key).await.unwrap().is_none());
         }
         let stats = q.view().stats("work").await.unwrap();
@@ -1549,10 +1542,7 @@ mod tests {
         let poisoned = claims.iter().find(|c| c.id == poison).unwrap();
         q.core
             .db
-            .put(
-                claimed_key(&qn("work"), &poison, poisoned.claim_id()),
-                b"not messagepack",
-            )
+            .put(poisoned.key().record_key(), b"not messagepack")
             .await
             .unwrap();
 

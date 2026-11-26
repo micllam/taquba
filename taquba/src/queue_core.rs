@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::background::Shutdown;
+use crate::claim::ClaimKey;
 use crate::claim_cursor::ClaimCursor;
 use crate::clock::Clock;
 use crate::completion::CompletionWaiters;
@@ -95,17 +96,17 @@ impl QueueCore {
         self.clock.now_ms()
     }
 
-    /// Complete a claim-ending transition after its commit. It removes the
-    /// lease entry, fenced on `claim_id`, delivers a terminal outcome to the
+    /// Complete the transition that ended the claim `key` after its commit. It
+    /// removes the lease entry of the claim, delivers a terminal outcome to the
     /// job's completion waiters and then deletes the payload object of a done
     /// job whose record was not kept.
     pub(crate) async fn finish_claim_end(
         &self,
+        key: &ClaimKey,
         job: &JobRecord,
         end: &ClaimEnd<'_>,
-        claim_id: u64,
     ) {
-        self.lease_registry.remove(&job.queue, &job.id, claim_id);
+        self.lease_registry.remove(key);
         self.settle_claim_end(job, end);
         if let ClaimEnd::Done { keep: false } = end {
             self.payload_store.delete_for(job).await;

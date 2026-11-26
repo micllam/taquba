@@ -8,14 +8,15 @@ use slatedb::{DbTransaction, IsolationLevel, WriteHandle};
 
 use tracing::{debug, warn};
 
+use crate::claim::ClaimKey;
 use crate::error::{Error, Result};
 use crate::expiry::ExpiryIndex;
 use crate::history::{AttemptOutcome, JobAttempt, append_attempt};
 use crate::inbox::record::StagedRecord;
 use crate::job::{JobRecord, JobStatus};
 use crate::keys::{
-    KeyTag, QueueName, attempt_history_key, claimed_key, dedup_index_key, inbox_expiry_key,
-    inbox_record_key, job_index_key,
+    KeyTag, QueueName, attempt_history_key, dedup_index_key, inbox_expiry_key, inbox_record_key,
+    job_index_key,
 };
 use crate::queue_core::QueueCore;
 use crate::stats::update_stats;
@@ -210,11 +211,10 @@ pub(crate) async fn get_indexed_job(
     Ok(Some((index_key, current_key, job)))
 }
 
-/// Verify that the claim `claim_id` identifies is still live, without ending
-/// it: the claimed record joins the read set of `txn`, so a commit that ends
-/// the claim before `txn` commits fails `txn` with a conflict. Returns the
-/// record's key and the stored record, or [`Error::ClaimLost`] when the claim
-/// has ended.
+/// Verify that the claim `claim` is still live, without ending it: the claimed
+/// record joins the read set of `txn`, so a commit that ends the claim before
+/// `txn` commits fails `txn` with a conflict. Returns the record's key and the
+/// stored record, or [`Error::ClaimLost`] when the claim has ended.
 ///
 /// This is the fence every settlement and every claim fence passes through. The
 /// claimed key contains the claim id, so the record exists only while the claim
@@ -228,11 +228,9 @@ pub(crate) async fn get_indexed_job(
 /// flag). The claim's own copy predates them.
 pub(crate) async fn read_claim(
     txn: &DbTransaction,
-    queue: &QueueName,
-    id: &str,
-    claim_id: u64,
+    claim: &ClaimKey,
 ) -> Result<(Vec<u8>, JobRecord)> {
-    let key = claimed_key(queue, id, claim_id);
+    let key = claim.record_key();
     txn.mark_read([&key])?;
     let Some(raw) = txn.get(&key).await? else {
         return Err(Error::ClaimLost);

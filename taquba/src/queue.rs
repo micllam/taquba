@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use tracing::{debug, instrument, warn};
 
 use crate::background::{BackgroundTask, Ticker};
-use crate::claim::Claim;
+use crate::claim::{Claim, ClaimKey};
 use crate::claim_cursor::ClaimCursor;
 use crate::clock::{self, Clock};
 use crate::completion::{CompletionWaiters, Registration};
@@ -441,9 +441,7 @@ impl Queue {
         crate::lease::LeaseHandle::new(
             self.core.lease_registry.clone(),
             self.core.clock.clone(),
-            claim.queue.clone(),
-            claim.id.clone(),
-            claim.claim_id(),
+            claim.key(),
             claim.cancel_token().clone(),
         )
     }
@@ -908,10 +906,8 @@ impl Queue {
     /// record in any state other than `Claimed`, and for a claim without a live
     /// lease in this process.
     pub fn lease_expiry(&self, job: &JobRecord) -> Option<u64> {
-        let claim_id = job.claim_id?;
-        self.core
-            .lease_registry
-            .expiry(&job.queue, &job.id, claim_id)
+        job.claim_id?;
+        self.core.lease_registry.expiry(&ClaimKey::of(job))
     }
 
     /// Wait until the given job reaches a terminal state.

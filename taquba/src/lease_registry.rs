@@ -46,35 +46,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio_util::sync::CancellationToken;
 
+use crate::claim::ClaimKey;
 use crate::error::{Error, Result};
 use crate::keys::QueueName;
-
-/// A due lease that the reaper marked and is examining.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct DueLease {
-    pub(crate) queue: QueueName,
-    pub(crate) id: String,
-    pub(crate) expires_at: u64,
-    pub(crate) claim_id: u64,
-}
-
-/// The key of an entry.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ClaimKey {
-    queue: QueueName,
-    id: String,
-    claim_id: u64,
-}
-
-impl ClaimKey {
-    fn new(queue: &QueueName, id: &str, claim_id: u64) -> Self {
-        Self {
-            queue: queue.clone(),
-            id: id.to_string(),
-            claim_id,
-        }
-    }
-}
 
 struct Entry {
     expires_at: u64,
@@ -129,16 +103,8 @@ impl LeaseRegistry {
     /// claims of the job stay in place. Called before the transaction writing
     /// the claim commits, so a failed commit leaves a stale entry, which the
     /// reaper discards once its expiry passes.
-    pub(crate) fn insert(
-        &self,
-        queue: &QueueName,
-        id: &str,
-        expires_at: u64,
-        claim_id: u64,
-        cancel: CancellationToken,
-    ) {
+    pub(crate) fn insert(&self, key: ClaimKey, expires_at: u64, cancel: CancellationToken) {
         let mut inner = self.lock();
-        let key = ClaimKey::new(queue, id, claim_id);
         inner.by_expiry.insert((expires_at, key.clone()));
         let entry = Entry {
             expires_at,
@@ -149,18 +115,16 @@ impl LeaseRegistry {
         debug_assert!(previous.is_none(), "claim ids are unique");
     }
 
-    /// Raise the expiry of the lease of the claim `claim_id` to `expires_at`
-    /// when the lease ends sooner, and leave a longer lease unchanged. Returns
-    /// the expiry after the call and whether it changed. Fails with
+    /// Raise the expiry of the lease of the claim `key` to `expires_at` when
+    /// the lease ends sooner, and leave a longer lease unchanged. Returns the
+    /// expiry after the call and whether it changed. Fails with
     /// [`Error::ClaimLost`] when the registry is closed, the claim does not
     /// have a lease or the reaper already took the entry as due. Otherwise
     /// fails with [`Error::CancelRequested`] when the claim's token `cancel`
     /// fired. A failure leaves the registry unchanged.
     pub(crate) fn renew(
         &self,
-        queue: &QueueName,
-        id: &str,
-        claim_id: u64,
+        key: &ClaimKey,
         cancel: &CancellationToken,
         expires_at: u64,
     ) -> Result<(u64, bool)> {
@@ -170,8 +134,7 @@ impl LeaseRegistry {
         if inner.closed {
             return Err(Error::ClaimLost);
         }
-        let key = ClaimKey::new(queue, id, claim_id);
-        let old_expires = match inner.by_claim.get(&key) {
+        let old_expires = match inner.by_claim.get(key) {
             Some(e) if !e.reaping => e.expires_at,
             _ => return Err(Error::ClaimLost),
         };
@@ -185,19 +148,16 @@ impl LeaseRegistry {
         inner.by_expiry.insert((expires_at, key.clone()));
         inner
             .by_claim
-            .get_mut(&key)
+            .get_mut(key)
             .expect("entry present above")
             .expires_at = expires_at;
         Ok((expires_at, true))
     }
 
-    /// The expiry of the lease of the claim `claim_id`, or `None` when the
-    /// claim does not have an entry.
-    pub(crate) fn expiry(&self, queue: &QueueName, id: &str, claim_id: u64) -> Option<u64> {
-        self.lock()
-            .by_claim
-            .get(&ClaimKey::new(queue, id, claim_id))
-            .map(|entry| entry.expires_at)
+    /// The expiry of the lease of the claim `key`, or `None` when the claim
+    /// does not have an entry.
+    pub(crate) fn expiry(&self, key: &ClaimKey) -> Option<u64> {
+        self.lock().by_claim.get(key).map(|entry| entry.expires_at)
     }
 
     /// Fire the cancellation token of every claim of the job with an entry: the
@@ -236,44 +196,30 @@ impl LeaseRegistry {
     /// as being reaped. Entries stay in the registry: the reaper examines in
     /// place and removes only after its commit, so a tick that ends early
     /// leaves every entry in the registry.
-    pub(crate) fn take_due(&self, now: u64) -> Vec<DueLease> {
+    pub(crate) fn take_due(&self, now: u64) -> Vec<ClaimKey> {
         let mut inner = self.lock();
-        let due_keys: Vec<(u64, ClaimKey)> = inner
+        let due: Vec<ClaimKey> = inner
             .by_expiry
             .iter()
             .take_while(|(expires_at, _)| *expires_at <= now)
-            .cloned()
+            .map(|(_, key)| key.clone())
             .collect();
-        let mut due = Vec::with_capacity(due_keys.len());
-        for (expires_at, key) in due_keys {
+        for key in &due {
             inner
                 .by_claim
-                .get_mut(&key)
+                .get_mut(key)
                 .expect("index entry has a claim entry")
                 .reaping = true;
-            let ClaimKey {
-                queue,
-                id,
-                claim_id,
-            } = key;
-            due.push(DueLease {
-                queue,
-                id,
-                expires_at,
-                claim_id,
-            });
         }
         due
     }
 
-    /// Remove the entry of the claim `claim_id`. Called after the transaction
-    /// ending the claim commits. The entries of other claims of the job stay in
-    /// place.
-    pub(crate) fn remove(&self, queue: &QueueName, id: &str, claim_id: u64) {
+    /// Remove the entry of the claim `key`. Called after the transaction ending
+    /// the claim commits. The entries of other claims of the job stay in place.
+    pub(crate) fn remove(&self, key: &ClaimKey) {
         let mut inner = self.lock();
-        let key = ClaimKey::new(queue, id, claim_id);
-        if let Some(entry) = inner.by_claim.remove(&key) {
-            inner.by_expiry.remove(&(entry.expires_at, key));
+        if let Some(entry) = inner.by_claim.remove(key) {
+            inner.by_expiry.remove(&(entry.expires_at, key.clone()));
         }
     }
 
@@ -307,19 +253,23 @@ impl LeaseRegistry {
 mod tests {
     use super::*;
 
+    fn key(id: &str, claim_id: u64) -> ClaimKey {
+        ClaimKey::new(&qn("q"), id, claim_id)
+    }
+
     fn renew(registry: &LeaseRegistry, id: &str, claim_id: u64, expires_at: u64) -> Result<bool> {
         let live = CancellationToken::new();
         registry
-            .renew(&qn("q"), id, claim_id, &live, expires_at)
+            .renew(&key(id, claim_id), &live, expires_at)
             .map(|(_, changed)| changed)
     }
 
     #[test]
     fn take_due_returns_expired_entries_soonest_first_and_leaves_them_in_place() {
         let registry = LeaseRegistry::new();
-        registry.insert(&qn("q"), "c", 30, 3, CancellationToken::new());
-        registry.insert(&qn("q"), "a", 10, 1, CancellationToken::new());
-        registry.insert(&qn("q"), "b", 20, 2, CancellationToken::new());
+        registry.insert(key("c", 3), 30, CancellationToken::new());
+        registry.insert(key("a", 1), 10, CancellationToken::new());
+        registry.insert(key("b", 2), 20, CancellationToken::new());
 
         let due = registry.take_due(20);
         let ids: Vec<_> = due.iter().map(|d| d.id.as_str()).collect();
@@ -330,7 +280,7 @@ mod tests {
     #[test]
     fn take_due_leaves_future_entries_unmarked() {
         let registry = LeaseRegistry::new();
-        registry.insert(&qn("q"), "a", 100, 1, CancellationToken::new());
+        registry.insert(key("a", 1), 100, CancellationToken::new());
         assert!(registry.take_due(99).is_empty());
         assert!(renew(&registry, "a", 1, 200).is_ok());
     }
@@ -338,19 +288,18 @@ mod tests {
     #[test]
     fn a_renewal_moves_the_entry_in_expiry_order() {
         let registry = LeaseRegistry::new();
-        registry.insert(&qn("q"), "a", 10, 1, CancellationToken::new());
+        registry.insert(key("a", 1), 10, CancellationToken::new());
         assert!(renew(&registry, "a", 1, 40).is_ok());
 
         assert!(registry.take_due(10).is_empty());
-        let due = registry.take_due(40);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].expires_at, 40);
+        assert_eq!(registry.take_due(40), [key("a", 1)]);
+        assert!(registry.contains(&qn("q"), "a", 40));
     }
 
     #[test]
     fn a_renewal_to_an_unchanged_expiry_keeps_the_entry() {
         let registry = LeaseRegistry::new();
-        registry.insert(&qn("q"), "a", 10, 1, CancellationToken::new());
+        registry.insert(key("a", 1), 10, CancellationToken::new());
         assert_eq!(renew(&registry, "a", 1, 10).ok(), Some(false));
         assert!(registry.contains(&qn("q"), "a", 10));
         assert_eq!(registry.take_due(10).len(), 1);
@@ -359,7 +308,7 @@ mod tests {
     #[test]
     fn renewal_is_refused_for_a_stale_claim_id_and_for_a_marked_entry() {
         let registry = LeaseRegistry::new();
-        registry.insert(&qn("q"), "a", 10, 1, CancellationToken::new());
+        registry.insert(key("a", 1), 10, CancellationToken::new());
         assert!(renew(&registry, "a", 2, 40).is_err());
         assert!(renew(&registry, "missing", 1, 40).is_err());
 
@@ -371,24 +320,24 @@ mod tests {
     fn a_lost_claim_is_reported_before_a_cancellation() {
         let registry = LeaseRegistry::new();
         let cancel = CancellationToken::new();
-        registry.insert(&qn("q"), "a", 10, 1, cancel.clone());
+        registry.insert(key("a", 1), 10, cancel.clone());
         registry.cancel(&qn("q"), "a");
-        let renew = || registry.renew(&qn("q"), "a", 1, &cancel, 40);
+        let renew = || registry.renew(&key("a", 1), &cancel, 40);
         assert!(matches!(renew(), Err(Error::CancelRequested)));
 
         assert_eq!(registry.take_due(10).len(), 1);
         assert!(matches!(renew(), Err(Error::ClaimLost)));
-        registry.remove(&qn("q"), "a", 1);
+        registry.remove(&key("a", 1));
         assert!(matches!(renew(), Err(Error::ClaimLost)));
     }
 
     #[test]
     fn removal_is_fenced_on_the_claim_id() {
         let registry = LeaseRegistry::new();
-        registry.insert(&qn("q"), "a", 10, 1, CancellationToken::new());
-        registry.remove(&qn("q"), "a", 2);
+        registry.insert(key("a", 1), 10, CancellationToken::new());
+        registry.remove(&key("a", 2));
         assert_eq!(registry.len(), 1);
-        registry.remove(&qn("q"), "a", 1);
+        registry.remove(&key("a", 1));
         assert_eq!(registry.len(), 0);
     }
 
@@ -396,8 +345,8 @@ mod tests {
     fn cancel_fires_the_token_of_every_claim_of_the_job_and_keeps_the_entries() {
         let registry = LeaseRegistry::new();
         let (first, second) = (CancellationToken::new(), CancellationToken::new());
-        registry.insert(&qn("q"), "a", 10, 1, first.clone());
-        registry.insert(&qn("q"), "a", 10, 2, second.clone());
+        registry.insert(key("a", 1), 10, first.clone());
+        registry.insert(key("a", 2), 10, second.clone());
 
         assert!(registry.cancel(&qn("q"), "a"));
         assert!(first.is_cancelled() && second.is_cancelled());
@@ -410,11 +359,11 @@ mod tests {
         let registry = LeaseRegistry::new();
         let first = CancellationToken::new();
         let second = CancellationToken::new();
-        registry.insert(&qn("q"), "a", 10, 1, first.clone());
+        registry.insert(key("a", 1), 10, first.clone());
         // The re-claim registers before the first claim's settlement reaches
         // its removal.
-        registry.insert(&qn("q"), "a", 40, 2, second.clone());
-        registry.remove(&qn("q"), "a", 1);
+        registry.insert(key("a", 2), 40, second.clone());
+        registry.remove(&key("a", 1));
 
         assert!(registry.cancel(&qn("q"), "a"));
         assert!(second.is_cancelled());
@@ -424,8 +373,8 @@ mod tests {
     #[test]
     fn each_claim_of_a_job_has_its_own_entry() {
         let registry = LeaseRegistry::new();
-        registry.insert(&qn("q"), "a", 10, 1, CancellationToken::new());
-        registry.insert(&qn("q"), "a", 30, 2, CancellationToken::new());
+        registry.insert(key("a", 1), 10, CancellationToken::new());
+        registry.insert(key("a", 2), 30, CancellationToken::new());
         assert_eq!(registry.leases(&qn("q"), "a"), vec![(10, 1), (30, 2)]);
         let due: Vec<_> = registry.take_due(10).iter().map(|d| d.claim_id).collect();
         assert_eq!(due, vec![1]);
@@ -628,10 +577,8 @@ mod tests {
         // Recreate the lagging entry and require the in-transaction record read
         // to reject the settlement.
         q.core.lease_registry.insert(
-            &qn("work"),
-            &claim.id,
+            claim.key(),
             clock.now_ms() + 30_000,
-            claim.claim_id(),
             claim.cancel_token().clone(),
         );
         assert!(matches!(

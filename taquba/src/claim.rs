@@ -4,7 +4,39 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::job::JobRecord;
+use crate::keys::{QueueName, claimed_key};
 use crate::txn::Durable;
+
+/// The identity of a claim: its queue, its job id and its claim id. The lease
+/// registry orders its entries by this key, and the range of a job's entries
+/// requires the field order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ClaimKey {
+    pub(crate) queue: QueueName,
+    pub(crate) id: String,
+    pub(crate) claim_id: u64,
+}
+
+impl ClaimKey {
+    pub(crate) fn new(queue: &QueueName, id: &str, claim_id: u64) -> Self {
+        Self {
+            queue: queue.clone(),
+            id: id.to_string(),
+            claim_id,
+        }
+    }
+
+    /// The key of the claim of `job`, a claimed record.
+    pub(crate) fn of(job: &JobRecord) -> Self {
+        let claim_id = job.claim_id.expect("a claimed record has a claim_id");
+        Self::new(&job.queue, &job.id, claim_id)
+    }
+
+    /// The key of the claimed record in the store.
+    pub(crate) fn record_key(&self) -> Vec<u8> {
+        claimed_key(&self.queue, &self.id, self.claim_id)
+    }
+}
 
 /// A held claim on a job: the record as it was delivered, the claim id that
 /// identifies this delivery and the delivery's cancellation token.
@@ -68,8 +100,8 @@ impl StagedClaim {
 }
 
 impl Claim {
-    pub(crate) fn claim_id(&self) -> u64 {
-        self.job.claim_id.expect("a claimed record has a claim_id")
+    pub(crate) fn key(&self) -> ClaimKey {
+        ClaimKey::of(&self.job)
     }
 
     /// The delivery's cooperative cancellation token, fired by
