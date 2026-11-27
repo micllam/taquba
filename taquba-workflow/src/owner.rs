@@ -672,7 +672,7 @@ mod tests {
                 submission_id: SubmissionId::detached(),
             },
             queue: Some(queue.clone()),
-            step: queue.lease_handle(&claim).fence().map(OwnerStep::new),
+            step: claim.lease().fence().map(OwnerStep::new),
         };
         let core = &members.inner.core;
 

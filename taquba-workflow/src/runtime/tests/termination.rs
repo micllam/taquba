@@ -443,7 +443,7 @@ async fn only_the_committed_outcome_is_reported() {
     // but the effects are dropped, as when the settlement loses the claim.
     let _ = runtime
         .inner
-        .process_step(&job, inline(&job), &queue.lease_handle(&job))
+        .process_step(&job, inline(&job), job.lease())
         .await
         .unwrap();
 
@@ -454,7 +454,7 @@ async fn only_the_committed_outcome_is_reported() {
         let queue = queue.clone();
         tokio::spawn(async move {
             let effects = inner
-                .process_step(&job, inline(&job), &queue.lease_handle(&job))
+                .process_step(&job, inline(&job), job.lease())
                 .await
                 .unwrap();
             queue.ack_with(&job, effects).await.unwrap();

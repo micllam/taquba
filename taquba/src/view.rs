@@ -879,7 +879,7 @@ mod tests {
         assert_eq!(ids(&page), vec![a.clone(), b.clone(), c.clone()]);
 
         // A renewal leaves the ordering alone.
-        q.lease_handle(&ca)
+        ca.lease()
             .ensure_at_least(Duration::from_secs(600))
             .unwrap();
         let page = q

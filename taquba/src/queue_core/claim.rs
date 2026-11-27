@@ -271,7 +271,7 @@ impl QueueCore {
         let durable = flush.wait().await?;
         Ok(staged
             .into_iter()
-            .map(|claim| claim.into_claim(&durable))
+            .map(|claim| claim.into_claim(&durable, &self.lease_registry, &self.clock))
             .collect())
     }
 }

@@ -271,8 +271,8 @@ mod tests {
                 .await
                 .unwrap();
             let claim = queue.claim_next("webhooks").await.unwrap().unwrap();
-            let lease = queue.lease_handle(&claim);
-            let outcome = match deliver(&worker, &claim, &[], &lease).await {
+            let lease = claim.lease();
+            let outcome = match deliver(&worker, &claim, &[], lease).await {
                 Ok(()) => "delivered",
                 Err(Error::PermanentDelivery(_)) => "permanent",
                 Err(Error::Delivery(_)) => "retryable",

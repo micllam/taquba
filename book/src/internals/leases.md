@@ -30,11 +30,12 @@ it. A settlement reads the record at that key, and finds it only while the claim
 is live. [The settlement fence](claiming.md#the-settlement-fence) describes the
 check.
 
-Every settlement takes a `&Claim`, and so does [`lease_handle`][lease_handle].
-Only the claim calls of `Queue` create a `Claim`. A `JobRecord` contains the
-claim id, but no settlement call takes a `JobRecord`. A worker can therefore
-settle only the claims it owns. A settlement that fails on a transient storage
-error keeps the `Claim` intact, so the caller retries with the same value.
+Every settlement takes a `&Claim`, and the `Claim` contains the
+[`LeaseHandle`][lease-handle] of its lease. Only the claim calls of `Queue`
+create a `Claim`. A `JobRecord` contains the claim id, but no settlement call
+takes a `JobRecord`. A worker can therefore settle only the claims it owns. A
+settlement that fails on a transient storage error keeps the `Claim` intact, so
+the caller retries with the same value.
 
 The cancellation token is the handle for cancelling the processing of a claimed
 job. [`Queue::cancel`][cancel] fires it while the claim is live, and a worker
@@ -114,12 +115,13 @@ worker task                          queue
 ┌─ Claim ─────────────────┐          ┌─ LeaseRegistry entry ─────────────┐
 │ record                  │          │ key: queue, id, claim id          │
 │ claim id ───────────────┼──────────┼ expiry                            │
-│ cancellation token ─────┼──────────┼ cancellation token                │
-└─────────────────────────┘          │ reaping mark                      │
-                                     └───────────────────────────────────┘
+│ ┌─ LeaseHandle ───────┐ │          │                                   │
+│ │ cancellation token ─┼─┼──────────┼ cancellation token                │
+│ └─────────────────────┘ │          │ reaping mark                      │
+└─────────────────────────┘          └───────────────────────────────────┘
 
 reached through the Claim:           reached through the entry:
-ack, nack, dead_letter, lease_handle the reaper, Queue::cancel
+ack, nack, dead_letter, renewal      the reaper, Queue::cancel
 ```
 
 The claim id is part of the entry's key, so each claim of a job has its own
@@ -185,7 +187,7 @@ manifest poll, whichever comes first. The poll runs every second.
 [claim-method]: https://docs.rs/taquba/latest/taquba/struct.Queue.html#method.claim
 [claim_batch]: https://docs.rs/taquba/latest/taquba/struct.Queue.html#method.claim_batch
 [claim-struct]: https://docs.rs/taquba/latest/taquba/struct.Claim.html
-[lease_handle]: https://docs.rs/taquba/latest/taquba/struct.Queue.html#method.lease_handle
+[lease-handle]: https://docs.rs/taquba/latest/taquba/struct.LeaseHandle.html
 [cancel]: https://docs.rs/taquba/latest/taquba/struct.Queue.html#method.cancel
 [lease_registry]: https://github.com/micllam/taquba/blob/master/taquba/src/lease_registry.rs
 [claim]: https://github.com/micllam/taquba/blob/master/taquba/src/claim.rs

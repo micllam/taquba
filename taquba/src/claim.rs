@@ -1,10 +1,15 @@
 //! The claim on a job: the value a worker settles a delivery with, and its
 //! staged form before the claim's commit is durable.
 
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
 
+use crate::clock::Clock;
 use crate::job::JobRecord;
 use crate::keys::{QueueName, claimed_key};
+use crate::lease::LeaseHandle;
+use crate::lease_registry::LeaseRegistry;
 use crate::txn::Durable;
 
 /// The identity of a claim: its queue, its job id and its claim id. The lease
@@ -39,7 +44,7 @@ impl ClaimKey {
 }
 
 /// A held claim on a job: the record as it was delivered, the claim id that
-/// identifies this delivery and the delivery's cancellation token.
+/// identifies this delivery and the [`LeaseHandle`] of the delivery.
 ///
 /// The record is in its stored form, so its [`Payload`](crate::Payload) has the
 /// bytes of an inline payload and the object name of an offloaded payload.
@@ -49,9 +54,8 @@ impl ClaimKey {
 /// Produced only by the `Queue::claim*` calls, and required by
 /// [`Queue::ack`](crate::Queue::ack),
 /// [`Queue::ack_with`](crate::Queue::ack_with),
-/// [`Queue::nack`](crate::Queue::nack),
-/// [`Queue::dead_letter`](crate::Queue::dead_letter) and
-/// [`Queue::lease_handle`](crate::Queue::lease_handle). A [`JobRecord`] read
+/// [`Queue::nack`](crate::Queue::nack) and
+/// [`Queue::dead_letter`](crate::Queue::dead_letter). A [`JobRecord`] read
 /// through [`QueueView::get_job`](crate::QueueView::get_job) or
 /// [`QueueView::list_jobs`](crate::QueueView::list_jobs) therefore cannot
 /// settle a delivery the caller does not hold.
@@ -65,7 +69,7 @@ impl ClaimKey {
 pub struct Claim {
     /// The claimed record, with its `claim_id`.
     job: JobRecord,
-    cancel: CancellationToken,
+    lease: LeaseHandle,
 }
 
 /// A claim committed in memory and not yet delivered. Only
@@ -90,11 +94,18 @@ impl StagedClaim {
     }
 
     /// The claim for delivery to a worker, once `_durable` shows that the
-    /// claim's commit is durable.
-    pub(crate) fn into_claim(self, _durable: &Durable) -> Claim {
+    /// claim's commit is durable. Its lease is the entry of `registry`.
+    pub(crate) fn into_claim(
+        self,
+        _durable: &Durable,
+        registry: &LeaseRegistry,
+        clock: &Arc<dyn Clock>,
+    ) -> Claim {
+        let key = ClaimKey::of(&self.job);
+        let lease = LeaseHandle::new(registry.clone(), clock.clone(), key, self.cancel);
         Claim {
             job: self.job,
-            cancel: self.cancel,
+            lease,
         }
     }
 }
@@ -107,12 +118,22 @@ impl Claim {
     /// The delivery's cooperative cancellation token, fired by
     /// [`Queue::cancel`](crate::Queue::cancel) while this claim is live, and
     /// already fired when the job was re-claimed with
-    /// [`JobRecord::cancel_requested`] persisted.
+    /// [`JobRecord::cancel_requested`] persisted. [`LeaseHandle::cancel_token`]
+    /// returns the same token.
     ///
     /// A caller can `select!` on it to stop early and settle the job as usual.
     /// The token is in-process state and is not persisted.
     pub fn cancel_token(&self) -> &CancellationToken {
-        &self.cancel
+        self.lease.cancel_token()
+    }
+
+    /// The handle on the lease of this claim, which extends the lease and
+    /// exposes the cancellation token but cannot settle the job. The worker
+    /// loops pass it to [`Worker::process`](crate::worker::Worker::process), so
+    /// a handler never has a claim and a queue together.
+    /// [`LeaseHandle::ensure_at_least`] is the only call that extends a lease.
+    pub fn lease(&self) -> &LeaseHandle {
+        &self.lease
     }
 
     /// The claimed job.

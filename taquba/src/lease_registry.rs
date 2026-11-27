@@ -401,7 +401,7 @@ mod tests {
             .unwrap();
         let original_expiry = q.lease_expiry(&job).unwrap();
 
-        q.lease_handle(&job)
+        job.lease()
             .ensure_at_least(Duration::from_secs(30))
             .unwrap();
         assert!(q.lease_expiry(&job).unwrap() > original_expiry);
@@ -441,7 +441,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let lease = q.lease_handle(&job);
+        let lease = job.lease();
         lease.ensure_at_least(Duration::from_secs(60)).unwrap();
 
         assert_eq!(q.cancel(&job.id).await.unwrap(), CancelOutcome::Requested);
@@ -526,7 +526,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        q.lease_handle(&job)
+        job.lease()
             .ensure_at_least(Duration::from_secs(60))
             .unwrap();
         let renewed = q.lease_expiry(&job).unwrap();
@@ -636,7 +636,8 @@ mod tests {
             .unwrap();
         assert_every_claim_has_a_lease_entry(&q).await;
 
-        q.lease_handle(&claims[0])
+        claims[0]
+            .lease()
             .ensure_at_least(Duration::from_secs(90))
             .unwrap();
         assert_every_claim_has_a_lease_entry(&q).await;
@@ -654,7 +655,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let lease = first.lease_handle(&claim);
+        let lease = claim.lease();
 
         let second = Queue::open(store, "test").await.unwrap();
         // A write takes the WAL path to the fence, which does not wait for the

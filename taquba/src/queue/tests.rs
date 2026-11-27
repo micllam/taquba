@@ -1530,7 +1530,7 @@ async fn a_claim_fence_applies_the_effects_only_while_the_claim_is_live() {
         .await
         .unwrap()
         .unwrap();
-    let fence = q.lease_handle(&claim).fence().expect("a claimed handle");
+    let fence = claim.lease().fence().expect("a claimed handle");
     let effects = |value: &[u8]| {
         SettlementEffects::default()
             .claim_fence(fence.clone())
@@ -1838,9 +1838,7 @@ async fn a_deadline_of_the_maximum_duration_saturates() {
 
     let claim = q.claim("q", Duration::MAX).await.unwrap().unwrap();
     assert_eq!(q.lease_expiry(&claim), Some(u64::MAX));
-    q.lease_handle(&claim)
-        .ensure_at_least(Duration::MAX)
-        .unwrap();
+    claim.lease().ensure_at_least(Duration::MAX).unwrap();
     clock.advance(Duration::from_secs(86_400));
     q.reap_now().await.unwrap();
     let job = q.view().get_job(&id).await.unwrap().unwrap();

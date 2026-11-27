@@ -473,8 +473,7 @@ async fn process_and_settle<W: Worker>(
 ) {
     let claim = &delivery.claim;
     let job_id = claim.id.clone();
-    let lease = queue_handle.lease_handle(claim);
-    let process = worker.process_with_effects(claim.job(), delivery.payload(), &lease);
+    let process = worker.process_with_effects(claim.job(), delivery.payload(), claim.lease());
     let outcome = tokio::select! {
         biased;
         _ = queue_handle.store_closed() => None,

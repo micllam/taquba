@@ -517,8 +517,7 @@ mod tests {
         ));
 
         assert!(matches!(
-            q.lease_handle(&stale)
-                .ensure_at_least(Duration::from_secs(30)),
+            stale.lease().ensure_at_least(Duration::from_secs(30)),
             Err(Error::ClaimLost)
         ));
 
@@ -598,8 +597,7 @@ mod tests {
         assert!(q.view().kv_get(b"k").await.unwrap().is_none());
 
         assert!(matches!(
-            q.lease_handle(&stale)
-                .ensure_at_least(Duration::from_secs(30)),
+            stale.lease().ensure_at_least(Duration::from_secs(30)),
             Err(Error::ClaimLost)
         ));
 

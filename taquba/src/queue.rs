@@ -431,21 +431,6 @@ impl Queue {
         self.core.configs.get(queue)
     }
 
-    /// Build the lease handle for a claim: the capability that extends the
-    /// lease and exposes the claim's cancellation token but cannot settle the
-    /// job. The worker loops pass it to
-    /// [`Worker::process`](crate::worker::Worker::process), so a handler never
-    /// has a claim and a queue together. A caller that claims jobs directly
-    /// renews a lease through this handle.
-    pub fn lease_handle(&self, claim: &Claim) -> crate::lease::LeaseHandle {
-        crate::lease::LeaseHandle::new(
-            self.core.lease_registry.clone(),
-            self.core.clock.clone(),
-            claim.key(),
-            claim.cancel_token().clone(),
-        )
-    }
-
     /// Wait until the store closes for any reason, including a fence by a
     /// second writer.
     pub(crate) async fn store_closed(&self) {

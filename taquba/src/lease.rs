@@ -22,8 +22,9 @@ pub(crate) const SETTLEMENT_MARGIN: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimFence(pub(crate) ClaimKey);
 
-/// A handle on one claim's lease and cancellation token, passed to
-/// [`crate::Worker::process`] by the worker loop.
+/// A handle on one claim's lease and cancellation token, which
+/// [`crate::Claim::lease`] returns and the worker loop passes to
+/// [`crate::Worker::process`].
 ///
 /// The handle extends the lease and exposes the delivery's cancellation token
 /// without exposing the claim or the queue. Through the handle, a handler

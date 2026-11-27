@@ -52,10 +52,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Queue::renew_lease` is removed, so `LeaseHandle::ensure_at_least` is the only
   call that extends a lease. A caller that claims jobs directly must now extend
-  the lease through `Queue::lease_handle` and read the new expiry with
+  the lease through `Claim::lease` and read the new expiry with
   `Queue::lease_expiry`.
 - `QueueView::job_record` is removed, because `QueueView::get_job` returns the
   same record without a fetch of the payload. A caller must now call `get_job`.
+- `Queue::lease_handle` is removed, and `Claim::lease` returns the `LeaseHandle`
+  of a claim, so a handle refers to the lease of its own queue. A caller must
+  now call `claim.lease()` in place of `queue.lease_handle(&claim)`.
 
 ### Fixed
 
