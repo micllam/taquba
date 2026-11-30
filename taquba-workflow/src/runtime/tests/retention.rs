@@ -192,7 +192,7 @@ async fn a_terminated_run_keeps_its_run_id_until_the_memo_sweep_removes_it() {
         .unwrap();
     let effects = runtime
         .inner
-        .process_step(&claim, &LeaseHandle::detached())
+        .process_step(&claim, inline(&claim), &LeaseHandle::detached())
         .await
         .unwrap();
     queue.ack_with(&claim, effects).await.unwrap();
@@ -253,7 +253,7 @@ async fn the_memo_sweep_deletes_the_run_kv_entries_with_the_run() {
         .unwrap();
     let effects = runtime
         .inner
-        .process_step(&claim, &LeaseHandle::detached())
+        .process_step(&claim, inline(&claim), &LeaseHandle::detached())
         .await
         .unwrap();
     queue.ack_with(&claim, effects).await.unwrap();

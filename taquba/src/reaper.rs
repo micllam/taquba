@@ -10,7 +10,7 @@ use crate::background::Periodic;
 use crate::error::{Error, Result};
 use crate::history::AttemptOutcome;
 use crate::inbox::InboxState;
-use crate::job::{JobRecord, JobStatus};
+use crate::job::{JobRecord, JobStatus, Payload};
 use crate::keys::{
     KeyTag, claimed_key, inbox_record_key, parse_inbox_expiry_entry, parse_key_timestamp,
     tag_prefix,
@@ -171,7 +171,7 @@ impl QueueCore {
         })
         .await?;
         if let Some((job, end)) = reaped {
-            self.finish_claim_end(&job, &end, claim_id, None).await;
+            self.finish_claim_end(&job, &end, claim_id).await;
             if end.is_terminal() {
                 crate::obs::dead_lettered(&job.queue);
             } else {
@@ -416,7 +416,7 @@ impl QueueCore {
             Commit::Committed(_) => {}
             Commit::Conflict => return Ok(false),
         }
-        if existed && let Some(payload_ref) = &victim.job.payload_ref {
+        if existed && let Payload::Offloaded(payload_ref) = &victim.job.payload {
             payload_refs.push(payload_ref.clone());
         }
         Ok(true)
@@ -1266,11 +1266,14 @@ mod tests {
             .unwrap();
         q.ack(&job).await.unwrap();
 
-        // The done record is kept, so the payload object stays and the record
-        // read materializes it.
+        // The done record is kept, so the payload object stays and a payload
+        // read fetches it.
         assert_eq!(object_count(&store, "test-payloads").await, 1);
         let done = q.view().get_job(&id).await.unwrap().unwrap();
-        assert_eq!(done.payload, payload);
+        assert_eq!(
+            q.view().payload(&done).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
 
         clock.advance(retention + Duration::from_millis(10));
         tokio::time::sleep(reaper_interval * 2).await;
@@ -1369,7 +1372,8 @@ mod tests {
             .await
             .unwrap();
         let dead = q.view().get_job(&id).await.unwrap().unwrap();
-        assert_eq!(dead.payload, vec![5u8; 256]);
+        let payload = q.view().payload(&dead).await.unwrap();
+        assert_eq!(payload.as_deref(), Some(&[5u8; 256][..]));
         q.close().await.unwrap();
     }
 
@@ -1404,8 +1408,10 @@ mod tests {
         let dead = q.view().dead_jobs("work", None, 10).await.unwrap();
         assert_eq!(dead.len(), 1);
         assert_eq!(dead[0].id, id);
-        let read = q.view().get_job(&id).await.unwrap().unwrap();
-        assert_eq!(read.payload, payload);
+        assert_eq!(
+            q.view().payload(&dead[0]).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
         assert_eq!(
             object_count(&store, "test-payloads").await,
             1,

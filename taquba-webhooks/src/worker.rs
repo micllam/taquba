@@ -93,9 +93,10 @@ impl Worker for WebhookWorker {
     async fn process(
         &self,
         job: &JobRecord,
+        payload: &[u8],
         lease: &LeaseHandle,
     ) -> std::result::Result<(), WorkerError> {
-        match deliver(self, job, lease).await {
+        match deliver(self, job, payload, lease).await {
             Ok(()) => Ok(()),
             Err(e) if e.is_permanent() => Err(PermanentFailure::new(e.to_string()).into()),
             Err(e) => Err(e.into()),
@@ -121,6 +122,7 @@ fn effective_timeout(
 async fn deliver(
     worker: &WebhookWorker,
     job: &JobRecord,
+    payload: &[u8],
     lease: &LeaseHandle,
 ) -> Result<(), Error> {
     let url = job
@@ -163,7 +165,7 @@ async fn deliver(
         .map_err(|e| Error::Delivery(format!("lease extension failed: {e}")))?;
 
     let response = req
-        .body(job.payload.clone())
+        .body(payload.to_vec())
         .send()
         .await
         .map_err(|e| Error::Delivery(format!("transport error: {e}")))?;
@@ -269,7 +271,8 @@ mod tests {
                 .await
                 .unwrap();
             let claim = queue.claim_next("webhooks").await.unwrap().unwrap();
-            let outcome = match deliver(&worker, &claim, &queue.lease_handle(&claim)).await {
+            let lease = queue.lease_handle(&claim);
+            let outcome = match deliver(&worker, &claim, &[], &lease).await {
                 Ok(()) => "delivered",
                 Err(Error::PermanentDelivery(_)) => "permanent",
                 Err(Error::Delivery(_)) => "retryable",

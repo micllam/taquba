@@ -270,7 +270,7 @@ mod tests {
         let job = q.view().get_job(&id).await.unwrap().expect("job exists");
 
         assert_eq!(job.queue, "webhooks");
-        assert_eq!(job.payload, b"body");
+        assert_eq!(job.payload.inline(), Some(&b"body"[..]));
         assert_eq!(
             job.headers.get(HEADER_URL).unwrap(),
             "https://example.com/hook"

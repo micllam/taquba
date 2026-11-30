@@ -2,10 +2,10 @@
 //!
 //! Payloads larger than [`crate::OpenOptions::payload_offload_threshold`] are
 //! written here as one object per payload, outside the job record. The record
-//! stores the object's name in [`crate::JobRecord::payload_ref`]. The object
-//! name is a ULID generated at enqueue, so two enqueue attempts never write the
-//! same object and a rejected duplicate-id enqueue cannot overwrite a live
-//! job's payload.
+//! stores the object's name in [`Payload::Offloaded`]. The object name is a
+//! ULID generated at enqueue, so two enqueue attempts never write the same
+//! object and a rejected duplicate-id enqueue cannot overwrite a live job's
+//! payload.
 //!
 //! Ordering invariant: the payload object is written before the transaction
 //! that writes the record, and deleted only after the removal of the record is
@@ -18,7 +18,7 @@ use slatedb::object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreE
 use ulid::Ulid;
 
 use crate::error::{Error, Result};
-use crate::job::JobRecord;
+use crate::job::{JobRecord, Payload};
 use crate::objects::delete_objects;
 
 /// The payload prefix of a queue opened at `path` without a payload path:
@@ -90,8 +90,8 @@ impl PayloadStore {
     }
 
     /// Offload `job`'s payload when it exceeds the threshold: the payload is
-    /// written once as an object named by a new ULID,
-    /// [`JobRecord::payload_ref`] is set and the inline payload is emptied.
+    /// written once as an object named by a new ULID, and
+    /// [`JobRecord::payload`] becomes [`Payload::Offloaded`] with that name.
     /// Runs before the transaction that writes the record, so a committed
     /// record never points at an unwritten object. The object name is unique to
     /// this call, so it cannot overwrite another job's object, including when a
@@ -100,13 +100,15 @@ impl PayloadStore {
         let Some(threshold) = self.offload_threshold else {
             return Ok(());
         };
-        if job.payload.len() <= threshold {
+        let Payload::Inline(bytes) = &mut job.payload else {
+            return Ok(());
+        };
+        if bytes.len() <= threshold {
             return Ok(());
         }
         let payload_ref = Ulid::new().to_string();
-        self.put(&payload_ref, std::mem::take(&mut job.payload))
-            .await?;
-        job.payload_ref = Some(payload_ref);
+        self.put(&payload_ref, std::mem::take(bytes)).await?;
+        job.payload = Payload::Offloaded(payload_ref);
         Ok(())
     }
 
@@ -129,21 +131,12 @@ impl PayloadStore {
         Ok(())
     }
 
-    /// Fetch an offloaded payload into `job.payload`. No-op for records whose
-    /// payload is inline.
-    pub(crate) async fn materialize(&self, job: &mut JobRecord) -> Result<()> {
-        if let Some(ref payload_ref) = job.payload_ref {
-            job.payload = self.get(payload_ref, &job.id).await?;
-        }
-        Ok(())
-    }
-
-    /// Delete the payload object of `job` when `payload_ref` is set, and log
-    /// any failure. Called only after the transaction that removed (or declined
-    /// to write) the record: an earlier deletion can leave a live record whose
-    /// payload is gone.
+    /// Delete the payload object of `job` when its payload is offloaded, and
+    /// log any failure. Called only after the transaction that removed (or
+    /// declined to write) the record: an earlier deletion can leave a live
+    /// record whose payload is gone.
     pub(crate) async fn delete_for(&self, job: &JobRecord) {
-        if let Some(ref payload_ref) = job.payload_ref {
+        if let Payload::Offloaded(payload_ref) = &job.payload {
             self.delete_best_effort(payload_ref, &job.id).await;
         }
     }
@@ -182,7 +175,7 @@ mod tests {
     use crate::test_util::*;
 
     #[tokio::test]
-    async fn offloaded_payload_round_trips_through_claim() {
+    async fn offloaded_payload_round_trips_through_a_claim_and_a_payload_read() {
         let store = make_store();
         let q = Queue::open_with_options(store.clone(), "test", offload_opts())
             .await
@@ -193,13 +186,19 @@ mod tests {
         assert_eq!(object_count(&store, "test-payloads").await, 1);
 
         let read = q.view().get_job(&id).await.unwrap().unwrap();
-        assert!(read.payload_ref.is_some());
-        assert_eq!(read.payload, payload);
+        assert!(matches!(read.payload, Payload::Offloaded(_)));
+        assert_eq!(
+            q.view().payload(&read).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
 
         let job = q.claim("work", Duration::from_secs(30)).await.unwrap();
         let job = job.unwrap();
-        assert!(job.payload_ref.is_some());
-        assert_eq!(job.payload, payload);
+        assert_eq!(job.payload, read.payload);
+        assert_eq!(
+            q.view().payload(&job).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
 
         q.ack(&job).await.unwrap();
         q.close().await.unwrap();
@@ -232,7 +231,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(job.payload, payload);
+        assert_eq!(
+            q.view().payload(&job).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
         q.ack(&job).await.unwrap();
         q.close().await.unwrap();
     }
@@ -337,6 +339,11 @@ mod tests {
             1,
             "a failed delete leaves an unreferenced object, the record having been removed first"
         );
+        // A read that finds the object does not read the record.
+        assert_eq!(
+            q.view().payload(&job).await.unwrap().as_deref(),
+            Some(&[4u8; 256][..])
+        );
         q.close().await.unwrap();
     }
 
@@ -358,9 +365,12 @@ mod tests {
 
         let dead = q.view().dead_jobs("work", None, 10).await.unwrap();
         assert_eq!(dead.len(), 1);
-        assert!(dead[0].payload.is_empty());
-        let read = q.view().get_job(&dead[0].id).await.unwrap().unwrap();
-        assert_eq!(read.payload, payload, "the object survives dead-lettering");
+        let read = q.view().payload(&dead[0]).await.unwrap();
+        assert_eq!(
+            read.as_deref(),
+            Some(payload.as_slice()),
+            "the object survives dead-lettering"
+        );
 
         q.requeue_dead_job(&dead[0].id).await.unwrap();
         let job = q
@@ -368,7 +378,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(job.payload, payload);
+        assert_eq!(
+            q.view().payload(&job).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
         q.ack(&job).await.unwrap();
         assert_eq!(object_count(&store, "test-payloads").await, 0);
         q.close().await.unwrap();
@@ -403,7 +416,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(job.payload, payload);
+        assert_eq!(
+            q.view().payload(&job).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
         q.ack(&job).await.unwrap();
         q.close().await.unwrap();
     }
@@ -442,8 +458,7 @@ mod tests {
         let id = q.enqueue("work", vec![0u8; 64]).await.unwrap();
         assert_eq!(object_count(&store, "test-payloads").await, 0);
         let job = q.view().get_job(&id).await.unwrap().unwrap();
-        assert!(job.payload_ref.is_none());
-        assert_eq!(job.payload.len(), 64);
+        assert_eq!(job.payload, Payload::Inline(vec![0u8; 64]));
         q.close().await.unwrap();
     }
 
@@ -461,7 +476,7 @@ mod tests {
         let id = q.enqueue("work", vec![0u8; 1024 * 1024]).await.unwrap();
         assert_eq!(object_count(&store, "test-payloads").await, 0);
         let job = q.view().get_job(&id).await.unwrap().unwrap();
-        assert!(job.payload_ref.is_none());
+        assert!(job.payload.inline().is_some());
         q.close().await.unwrap();
     }
 
@@ -503,7 +518,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(job.payload, payload);
+        assert_eq!(
+            q.view().payload(&job).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
         q.ack(&job).await.unwrap();
         assert_eq!(object_count(&payload_store, "blobs").await, 0);
         q.close().await.unwrap();
@@ -530,7 +548,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(job.payload, expected);
+            assert_eq!(
+                q.view().payload(&job).await.unwrap().as_deref(),
+                Some(expected.as_slice())
+            );
             q.ack(&job).await.unwrap();
         }
         assert_eq!(object_count(&store, "test-payloads").await, 0);
@@ -538,29 +559,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn external_payload_deletion_surfaces_payload_missing() {
-        use slatedb::object_store::ObjectStoreExt;
-
+    async fn a_missing_payload_object_fails_the_payload_read_of_a_claim() {
         let store = make_store();
         let q = Queue::open_with_options(store.clone(), "test", offload_opts())
             .await
             .unwrap();
-
         let id = q.enqueue("work", vec![1u8; 256]).await.unwrap();
-        let objects = store
-            .list_with_delimiter(Some(&slatedb::object_store::path::Path::from(
-                "test-payloads",
-            )))
+        delete_payload_objects(&store).await;
+
+        // The job read does not fetch the object.
+        let read = q.view().get_job(&id).await.unwrap().unwrap();
+        assert!(matches!(read.payload, Payload::Offloaded(_)));
+
+        let claim = q
+            .claim("work", Duration::from_secs(30))
             .await
             .unwrap()
-            .objects;
-        assert_eq!(objects.len(), 1);
-        store.delete(&objects[0].location).await.unwrap();
-
-        // The record is live, so the missing object is a real loss.
-        let err = q.view().get_job(&id).await.unwrap_err();
+            .unwrap();
+        let err = q.view().payload(&claim).await.unwrap_err();
         assert!(matches!(err, Error::PayloadMissing { id: ref e } if *e == id));
 
+        // The failed read leaves the claim with its holder.
+        q.nack(&claim, &err.to_string()).await.unwrap();
+        let job = q.view().get_job(&id).await.unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Pending);
+        assert_eq!(job.last_error, Some(err.to_string()));
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_payload_read_of_a_removed_job_returns_none() {
+        let store = make_store();
+        let q = Queue::open_with_options(store.clone(), "test", offload_opts())
+            .await
+            .unwrap();
+        let with_id = || EnqueueOptions {
+            id_override: Some("fixed-id".to_string()),
+            ..EnqueueOptions::default()
+        };
+        q.enqueue_with("work", vec![1u8; 256], with_id())
+            .await
+            .unwrap();
+        let listed = q.view().get_job("fixed-id").await.unwrap().unwrap();
+        assert_eq!(q.cancel("fixed-id").await.unwrap(), CancelOutcome::Removed);
+        assert_eq!(q.view().payload(&listed).await.unwrap(), None);
+
+        // A later job of the same id has another payload object.
+        q.enqueue_with("work", vec![2u8; 256], with_id())
+            .await
+            .unwrap();
+        assert_eq!(q.view().payload(&listed).await.unwrap(), None);
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_payload_store_failure_fails_the_payload_read_of_a_claim() {
+        let payloads = FaultStore::wrap();
+        let q =
+            Queue::open_with_options(make_store(), "test", faulty_payload_opts(payloads.clone()))
+                .await
+                .unwrap();
+        let payload = vec![1u8; 256];
+        q.enqueue("work", payload.clone()).await.unwrap();
+
+        // Every path ends with the empty suffix.
+        payloads.fail_reads_ending(Some(""));
+        let claim = q
+            .claim("work", Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        let err = q.view().payload(&claim).await.unwrap_err();
+        assert!(
+            matches!(err, Error::PayloadStore(StoreError::Generic { store, .. }) if store == "FaultStore"),
+            "unexpected error: {err:?}"
+        );
+
+        // The claim stays with its holder, which reads the payload once the
+        // store recovers.
+        payloads.fail_reads_ending(None);
+        assert_eq!(
+            q.view().payload(&claim).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
+        q.ack(&claim).await.unwrap();
         q.close().await.unwrap();
     }
 }

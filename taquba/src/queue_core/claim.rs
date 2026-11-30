@@ -24,8 +24,9 @@ fn new_claim_id() -> u64 {
 }
 
 impl QueueCore {
-    /// Claim up to `max_jobs` pending jobs of `queue` in one transaction, with
-    /// their offloaded payloads fetched. `max_jobs` must be at least 1.
+    /// Claim up to `max_jobs` pending jobs of `queue` in one transaction. The
+    /// record of each claim is in its stored form, without the bytes of an
+    /// offloaded payload. `max_jobs` must be at least 1.
     pub(crate) async fn claim_batch(
         &self,
         queue: &QueueName,
@@ -61,9 +62,7 @@ impl QueueCore {
 
     /// The scan-and-claim transaction of [`Self::claim_batch`] with the flush
     /// of its commit. Returns `None` when the queue is empty. The caller must
-    /// hold the queue's claim lock for the duration of the call. Offloaded
-    /// payloads are not fetched here, so the lock is never held across a
-    /// payload read.
+    /// hold the queue's claim lock for the duration of the call.
     async fn claim_batch_locked(
         &self,
         queue: &QueueName,
@@ -164,8 +163,8 @@ impl QueueCore {
                         self.claim_cursor.mark_empty(queue, &scan);
                     }
                     // The claim histogram measures the claim transaction. The
-                    // flush and the offloaded payload fetches happen after the
-                    // claim lock is released and are not included.
+                    // flush happens after the claim lock is released and is not
+                    // included.
                     crate::obs::claimed(queue, staged.len() as u64, timer);
                     debug!(queue = %queue, count = staged.len(), "jobs claimed");
                     return Ok(Some((staged, flush)));
@@ -178,8 +177,8 @@ impl QueueCore {
         }
     }
 
-    /// Claim one pending or scheduled job by id, with its offloaded payload
-    /// fetched.
+    /// Claim one pending or scheduled job by id. The record of the claim is in
+    /// its stored form, as in [`Self::claim_batch`].
     pub(crate) async fn claim_by_id(
         &self,
         id: &str,
@@ -263,34 +262,19 @@ impl QueueCore {
         Ok(StagedClaim::new(job, cancel))
     }
 
-    /// Wait for the flush that `staged` committed in and fetch the offloaded
-    /// payloads, then return the claims for delivery. The next open after a
-    /// crash therefore finds every delivered claim and counts its attempt. On a
-    /// failure the claims have already committed in memory: their jobs stay
-    /// claimed until their leases expire and are then redelivered. Their cancel
-    /// tokens stay registered, so a cancel during that window still fires the
-    /// token and persists the request.
-    async fn deliver(&self, mut staged: Vec<StagedClaim>, flush: Flush) -> Result<Vec<Claim>> {
-        let (durable, fetched) =
-            futures_util::future::join(flush.wait(), self.materialize_payloads(&mut staged)).await;
-        let durable = durable?;
-        fetched?;
+    /// Wait for the flush that `staged` committed in, then return the claims
+    /// for delivery. The next open after a crash therefore finds every
+    /// delivered claim and counts its attempt. On a failure the claims have
+    /// already committed in memory: their jobs stay claimed until their leases
+    /// expire and are then redelivered. Their cancel tokens stay registered, so
+    /// a cancel during that window still fires the token and persists the
+    /// request.
+    async fn deliver(&self, staged: Vec<StagedClaim>, flush: Flush) -> Result<Vec<Claim>> {
+        let durable = flush.wait().await?;
         Ok(staged
             .into_iter()
             .map(|claim| claim.into_claim(&durable))
             .collect())
-    }
-
-    /// Fetch the offloaded payloads of `jobs` concurrently. The slowest object
-    /// bounds the wall time of a batch, and the fetch times do not add up. Jobs
-    /// with inline payloads are untouched. On a fetch failure, one error is
-    /// returned after every fetch settles.
-    async fn materialize_payloads(&self, jobs: &mut [StagedClaim]) -> Result<()> {
-        let store = &self.payload_store;
-        let fetched =
-            futures_util::future::join_all(jobs.iter_mut().map(|c| store.materialize(c.job_mut())))
-                .await;
-        fetched.into_iter().collect()
     }
 }
 

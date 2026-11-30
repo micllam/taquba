@@ -515,7 +515,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(job.payload, b"job");
+        assert_eq!(job.payload, inline(b"job"));
         let results = q.ack_with(&job, effects()).await.unwrap();
         assert!(matches!(results[0], EnqueueResult::New(_)));
         assert_eq!(
@@ -527,7 +527,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(follow.payload, b"follow");
+        assert_eq!(follow.payload, inline(b"follow"));
         assert!(
             q.claim("next", Duration::from_secs(5))
                 .await
@@ -571,7 +571,7 @@ mod tests {
         assert!(matches!(results[0], EnqueueResult::New(_)));
 
         let follow_up = q.claim("next", lease).await.unwrap().unwrap();
-        assert_eq!(follow_up.payload, b"second");
+        assert_eq!(follow_up.payload, inline(b"second"));
         q.ack(&follow_up).await.unwrap();
         assert!(q.view().kv_get(b"runs/1").await.unwrap().is_none());
         assert_eq!(
@@ -699,7 +699,7 @@ mod tests {
             Some(b"failed".as_slice()),
         );
         let follow_up = q.claim("notify", lease).await.unwrap().unwrap();
-        assert_eq!(follow_up.payload, b"failed");
+        assert_eq!(follow_up.payload, inline(b"failed"));
         q.ack(&follow_up).await.unwrap();
         q.close().await.unwrap();
     }
@@ -782,7 +782,7 @@ mod tests {
             Some(b"failed".as_slice()),
         );
         let follow_up = q.claim("notify", lease).await.unwrap().unwrap();
-        assert_eq!(follow_up.payload, b"failed");
+        assert_eq!(follow_up.payload, inline(b"failed"));
         q.ack(&follow_up).await.unwrap();
         q.close().await.unwrap();
     }
@@ -816,7 +816,7 @@ mod tests {
         assert_eq!(q.view().stats("notify").await.unwrap().pending, 1);
         assert!(q.view().get_job(&id).await.unwrap().is_none());
         let follow_up = q.claim("notify", lease).await.unwrap().unwrap();
-        assert_eq!(follow_up.payload, b"cancelled");
+        assert_eq!(follow_up.payload, inline(b"cancelled"));
         q.ack(&follow_up).await.unwrap();
         q.close().await.unwrap();
     }
@@ -1121,7 +1121,8 @@ mod tests {
             _ => unreachable!(),
         };
         let follow_up = q.view().get_job(&follow_up_ids).await.unwrap().unwrap();
-        assert_eq!(follow_up.payload, vec![4u8; 256]);
+        let payload = q.view().payload(&follow_up).await.unwrap();
+        assert_eq!(payload.as_deref(), Some(&[4u8; 256][..]));
         q.close().await.unwrap();
     }
 }

@@ -17,8 +17,13 @@ use tokio::sync::oneshot;
 struct PrintWorker;
 
 impl Worker for PrintWorker {
-    async fn process(&self, job: &JobRecord, _lease: &LeaseHandle) -> Result<(), WorkerError> {
-        let payload = std::str::from_utf8(&job.payload).unwrap_or("<binary>");
+    async fn process(
+        &self,
+        job: &JobRecord,
+        payload: &[u8],
+        _lease: &LeaseHandle,
+    ) -> Result<(), WorkerError> {
+        let payload = std::str::from_utf8(payload).unwrap_or("<binary>");
         let now = chrono::Utc::now().format("%H:%M:%S UTC");
         println!(
             "[{now}] received cron job from queue '{}': {payload}",

@@ -3,15 +3,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use taquba::object_store::ObjectStore;
 use taquba::object_store::memory::InMemory;
-use taquba::{MockClock, OpenOptions, Queue, QueueConfig};
+use taquba::object_store::{ObjectStore, ObjectStoreExt};
+use taquba::{JobRecord, MockClock, OpenOptions, Queue, QueueConfig};
 
 use crate::keys::RunId;
 
 /// The run id `id`, which must be valid.
 pub(crate) fn rid(id: &str) -> RunId {
     RunId::new(id).unwrap()
+}
+
+/// The bytes of the payload of `job`, which must be inline.
+pub(crate) fn inline(job: &JobRecord) -> &[u8] {
+    job.payload.inline().expect("an inline payload")
 }
 
 /// A queue named `test` over an in-memory object store of its own, opened with
@@ -24,6 +29,15 @@ pub(crate) async fn open_queue_with(opts: OpenOptions) -> (Arc<Queue>, Arc<dyn O
             .unwrap(),
     );
     (queue, store)
+}
+
+/// Delete every payload object of the queue named `test` on `store`.
+pub(crate) async fn delete_payload_objects(store: &Arc<dyn ObjectStore>) {
+    let prefix = taquba::object_store::path::Path::from("test-payloads");
+    let objects = store.list_with_delimiter(Some(&prefix)).await.unwrap();
+    for object in objects.objects {
+        store.delete(&object.location).await.unwrap();
+    }
 }
 
 /// [`open_queue_with`] under the default options.

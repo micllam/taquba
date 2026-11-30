@@ -172,3 +172,51 @@ async fn a_step_dead_lettered_outside_the_worker_is_waited_for_until_reconciliat
         "the record is retained without memo retention",
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_dead_letter_of_a_step_job_without_its_payload_object_fails_the_run() {
+    let (queue, store, _clock) = open_queue_at_with(
+        1_700_000_000_000,
+        fast_options().payload_offload_threshold(Some(64)),
+    )
+    .await;
+    let runner = FixedRunner::new(Ok(StepOutcome::Succeed { result: Vec::new() }));
+    let calls = runner.calls.clone();
+    let runtime = WorkflowRuntime::builder(queue.clone(), store.clone(), runner)
+        .poll_interval(Duration::from_millis(10))
+        .build()
+        .unwrap();
+    let submitted = runtime
+        .submit(RunSpec {
+            run_id: Some(rid("big")),
+            input: vec![7u8; 512],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    delete_payload_objects(&store).await;
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            let shutdown = async move {
+                let _ = stopped.await;
+            };
+            runtime.run(shutdown).await
+        }
+    });
+    let outcome = wait_for(&runtime, &rid("big")).await;
+
+    assert_eq!(outcome.termination.status, TerminalStatus::Failed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let job = queue.view().get_job(&submitted.job_id).await.unwrap();
+    let job = job.unwrap();
+    assert_eq!((job.status, job.attempts), (JobStatus::Dead, 1));
+    let error = job.last_error.unwrap();
+    assert!(error.contains("offloaded payload missing"), "{error}");
+    // The missing object does not end the worker loops of `run`.
+    assert!(!running.is_finished());
+    let _ = stop.send(());
+    running.await.unwrap().unwrap();
+}

@@ -30,6 +30,21 @@ pub fn pct(sorted: &[u64], p: usize) -> u64 {
     sorted[(sorted.len() * p / 100).min(last)]
 }
 
+/// The enqueue timestamp, in microseconds, that a producer wrote into the first
+/// 8 bytes of the payload of the claimed `job`. An offloaded payload is fetched
+/// from the payload store, and a job removed before the fetch fails with
+/// [`taquba::Error::JobNotFound`].
+pub async fn enqueue_stamp_us(
+    queue: &taquba::Queue,
+    job: &taquba::JobRecord,
+) -> taquba::Result<u64> {
+    let removed = || taquba::Error::JobNotFound(job.id.clone());
+    let payload = queue.view().payload(job).await?.ok_or_else(removed)?;
+    Ok(u64::from_le_bytes(
+        payload[..8].try_into().expect("a slice of 8 bytes"),
+    ))
+}
+
 /// Object store for a bench run, selected by env vars.
 ///
 /// With `STORE_URL` set (`s3://bucket/prefix`, `gs://...`, `az://...`,

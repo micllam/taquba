@@ -78,7 +78,7 @@ async fn an_entry_is_applied_once_with_a_record_and_its_object_deleted() {
 
     q.apply_inbox_now().await.unwrap();
     let job = q.claim("work", LEASE).await.unwrap().unwrap();
-    assert_eq!(job.payload, b"hello");
+    assert_eq!(job.payload, inline(b"hello"));
     assert!(q.claim("work", LEASE).await.unwrap().is_none());
     assert_eq!(object_count(&store, "test-inbox/v1/work/enqueue").await, 0);
     let record = q.view().inbox_record(WORK, &id).await.unwrap().unwrap();
@@ -154,8 +154,8 @@ async fn the_entries_of_a_process_apply_in_send_order_across_senders_kinds_and_i
         InboxOutcome::Cancel(CancelOutcome::Removed)
     );
     let jobs = q.claim_batch("work", 2, LEASE).await.unwrap();
-    let payloads: Vec<&[u8]> = jobs.iter().map(|j| j.payload.as_slice()).collect();
-    assert_eq!(payloads, [b"kept".as_slice()]);
+    let payloads: Vec<Payload> = jobs.iter().map(|j| j.payload.clone()).collect();
+    assert_eq!(payloads, [inline(b"kept")]);
     q.close().await.unwrap();
 }
 
@@ -295,7 +295,7 @@ async fn an_entry_applies_before_an_object_name_of_its_id_without_a_ulid() {
 
     q.apply_inbox_now().await.unwrap();
     let job = q.claim("work", LEASE).await.unwrap().unwrap();
-    assert_eq!(job.payload, b"ordered");
+    assert_eq!(job.payload, inline(b"ordered"));
     assert_eq!(
         q.view()
             .inbox_record(WORK, "x")
@@ -1165,7 +1165,7 @@ async fn an_entry_whose_object_is_missing_at_its_read_is_skipped() {
     assert!(q.view().inbox_record(WORK, "a").await.unwrap().is_none());
     assert!(q.view().inbox_record(WORK, "b").await.unwrap().is_some());
     let job = q.claim("work", LEASE).await.unwrap().unwrap();
-    assert_eq!(job.payload, b"b");
+    assert_eq!(job.payload, inline(b"b"));
     q.close().await.unwrap();
 }
 

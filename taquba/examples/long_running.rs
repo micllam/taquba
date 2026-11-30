@@ -21,8 +21,13 @@ const PHASE: Duration = Duration::from_secs(1);
 struct LongRunningWorker;
 
 impl Worker for LongRunningWorker {
-    async fn process(&self, job: &JobRecord, lease: &LeaseHandle) -> Result<(), WorkerError> {
-        match job.payload.as_slice() {
+    async fn process(
+        &self,
+        job: &JobRecord,
+        payload: &[u8],
+        lease: &LeaseHandle,
+    ) -> Result<(), WorkerError> {
+        match payload {
             b"phased" => phased(job, lease).await,
             _ => bounded(job, lease).await,
         }

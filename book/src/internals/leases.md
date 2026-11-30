@@ -15,8 +15,9 @@ receives one `Claim` per job.
 A `Claim` is the worker's side of the delivery. It contains three things:
 
 - The job record, as it was at the moment of the claim. The `Claim` dereferences
-  to it, so a caller that only reads the payload and the headers treats it as a
-  `JobRecord`.
+  to it, so a caller that only reads the id and the headers treats it as a
+  `JobRecord`. [The payload](claiming.md#the-payload) describes the read of the
+  payload.
 - The claim id, which identifies this one delivery.
 - The cancellation token, through which the queue cancels the processing of a
   claimed job.
@@ -87,10 +88,10 @@ The `Claim` does not include the lease expiry. Renewal changes the expiry, so
 the queue reads it from the registry on request.
 
 In the worker loop the `Claim` stays with the loop. `Worker::process` receives
-the record and a `LeaseHandle` for renewal, and the loop settles the claim when
-`process` returns. User code therefore cannot settle the delivery mid-`process`,
-and the claim protocol of [Claiming and settling](claiming.md) is the loop's
-concern.
+the record, the payload bytes and a `LeaseHandle` for renewal, and the loop
+settles the claim when `process` returns. User code therefore cannot settle the
+delivery mid-`process`, and the claim protocol of
+[Claiming and settling](claiming.md) is the loop's concern.
 
 ## The lease registry
 

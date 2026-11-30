@@ -46,9 +46,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .expect("queue not empty");
     assert_eq!(job_a.id, id_a); // FIFO order
+    let payload = q.view().payload(&job_a).await?.expect("the claim is held");
     println!(
         "claimed '{}' (attempt {}/{})",
-        String::from_utf8_lossy(&job_a.payload),
+        String::from_utf8_lossy(&payload),
         job_a.attempts,
         job_a.max_attempts
     );

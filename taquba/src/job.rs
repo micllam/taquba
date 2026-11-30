@@ -24,23 +24,11 @@ pub struct JobRecord {
     pub id: String,
     /// Logical queue this job belongs to.
     pub queue: QueueName,
-    /// Application-defined payload.
-    ///
-    /// Populated on a record returned by a claim or by
-    /// [`QueueView::get_job`](crate::QueueView::get_job). When
-    /// [`Self::payload_ref`] is `Some`, the payload was offloaded to the
-    /// payload object store at enqueue and is fetched from there on each claim
-    /// or `get_job`. The persisted record does not store payload bytes, and a
-    /// listing returns the record in that form. Stored as a MessagePack binary
-    /// string.
-    #[serde(with = "serde_bytes")]
-    pub payload: Vec<u8>,
-    /// Name of this job's payload object in the payload object store. `Some`
-    /// only when the payload exceeded
-    /// [`crate::OpenOptions::payload_offload_threshold`] at enqueue. Managed by
-    /// the queue, and callers never set it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload_ref: Option<String>,
+    /// Application-defined payload, in the form the record stores it. Every
+    /// read of a record returns this form, and
+    /// [`QueueView::payload`](crate::QueueView::payload) reads the bytes of
+    /// either form.
+    pub payload: Payload,
     /// Optional string-keyed metadata stored alongside the payload. Useful for
     /// data that benefits from being separable from the opaque body, such as
     /// HTTP headers or a target URL for a webhook delivery, or a schedule name
@@ -158,8 +146,7 @@ impl JobRecord {
         JobRecord {
             id,
             queue,
-            payload,
-            payload_ref: None,
+            payload: Payload::Inline(payload),
             headers: HashMap::new(),
             status: JobStatus::Pending,
             claim_id: None,
@@ -223,47 +210,10 @@ impl JobRecord {
         }
     }
 
-    /// Serialize the record in its stored form: when the payload is offloaded
-    /// ([`Self::payload_ref`] is `Some`), the inline payload is excluded so
-    /// state transitions never rewrite payload bytes. Every record write
-    /// serializes through this method.
+    /// Serialize the record in its stored form. Every record write serializes
+    /// through this method.
     pub(crate) fn stored_bytes(&self) -> Vec<u8> {
-        if self.payload_ref.is_none() {
-            return encode(self);
-        }
-        encode(&self.stored_clone())
-    }
-
-    /// Clone the record in its stored form: identical to [`Clone`] except that
-    /// an offloaded payload is not copied into the clone.
-    pub(crate) fn stored_clone(&self) -> JobRecord {
-        JobRecord {
-            payload: if self.payload_ref.is_some() {
-                Vec::new()
-            } else {
-                self.payload.clone()
-            },
-            id: self.id.clone(),
-            queue: self.queue.clone(),
-            payload_ref: self.payload_ref.clone(),
-            headers: self.headers.clone(),
-            status: self.status,
-            claim_id: self.claim_id,
-            attempts: self.attempts,
-            max_attempts: self.max_attempts,
-            enqueued_at: self.enqueued_at,
-            claimed_at: self.claimed_at,
-            run_at: self.run_at,
-            signal: self.signal.clone(),
-            signal_wait: self.signal_wait,
-            count_wait: self.count_wait.clone(),
-            priority: self.priority,
-            last_error: self.last_error.clone(),
-            dedup_key: self.dedup_key.clone(),
-            completed_at: self.completed_at,
-            failed_at: self.failed_at,
-            cancel_requested: self.cancel_requested,
-        }
+        encode(self)
     }
 }
 
@@ -275,6 +225,47 @@ impl JobStatus {
     /// The state of a record before [`JobRecord::decode`] sets it.
     fn initial() -> JobStatus {
         JobStatus::Pending
+    }
+}
+
+/// The payload of a [`JobRecord`], in the form the record stores it.
+///
+/// The queue offloads a payload above
+/// [`OpenOptions::payload_offload_threshold`](crate::OpenOptions::payload_offload_threshold)
+/// at enqueue, and the record of the job then contains the name of the payload
+/// object without the bytes. A reader of the bytes must therefore match on the
+/// form or call [`QueueView::payload`](crate::QueueView::payload):
+///
+/// ```
+/// # fn bytes(job: &taquba::JobRecord) -> Option<&[u8]> {
+/// job.payload.inline()
+/// # }
+/// ```
+///
+/// The field does not dereference to the bytes:
+///
+/// ```compile_fail,E0308
+/// # fn bytes(job: &taquba::JobRecord) -> &[u8] {
+/// &job.payload
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Payload {
+    /// The bytes of a payload that the record contains.
+    Inline(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// The name of the object of an offloaded payload in the payload object
+    /// store. The queue writes the object at enqueue and deletes it with the
+    /// record.
+    Offloaded(String),
+}
+
+impl Payload {
+    /// The bytes of an inline payload, or `None` for an offloaded payload.
+    pub fn inline(&self) -> Option<&[u8]> {
+        match self {
+            Payload::Inline(bytes) => Some(bytes),
+            Payload::Offloaded(_) => None,
+        }
     }
 }
 
@@ -324,8 +315,44 @@ mod tests {
         let signal: Vec<u8> = payload.iter().rev().copied().collect();
         assert!(stored.windows(signal.len()).any(|w| w == signal.as_slice()));
         let decoded = JobRecord::decode(&pending_key(&qn("q"), 0, 0, "j"), &stored).unwrap();
-        assert_eq!(decoded.payload, payload);
+        assert_eq!(decoded.payload, Payload::Inline(payload));
         assert_eq!(decoded.signal.as_deref(), Some(signal.as_slice()));
+    }
+
+    #[test]
+    fn inline_returns_the_bytes_of_an_inline_payload_alone() {
+        assert_eq!(Payload::Inline(b"p".to_vec()).inline(), Some(&b"p"[..]));
+        assert_eq!(Payload::Offloaded("01JOBJECT".into()).inline(), None);
+    }
+
+    #[test]
+    fn a_payload_is_stored_as_a_map_of_its_variant() {
+        let mut inline = vec![0xa7];
+        inline.extend(b"payload");
+        inline.extend([0x81, 0xa6]);
+        inline.extend(b"Inline");
+        inline.extend([0xc4, 8]);
+        inline.extend(b"inline \xff");
+        let mut offloaded = vec![0xa7];
+        offloaded.extend(b"payload");
+        offloaded.extend([0x81, 0xa9]);
+        offloaded.extend(b"Offloaded");
+        offloaded.extend([0xb0]);
+        offloaded.extend(b"01JPAYLOADOBJECT");
+        let key = pending_key(&qn("work"), 100, 1_700_000_000_000, "01J");
+        for (payload, expected) in [
+            (Payload::Inline(b"inline \xff".to_vec()), inline),
+            (Payload::Offloaded("01JPAYLOADOBJECT".into()), offloaded),
+        ] {
+            let mut job = record();
+            job.payload = payload.clone();
+            let stored = job.stored_bytes();
+            assert!(
+                stored.windows(expected.len()).any(|w| w == expected),
+                "{stored:x?}"
+            );
+            assert_eq!(JobRecord::decode(&key, &stored).unwrap().payload, payload);
+        }
     }
 
     fn record() -> JobRecord {

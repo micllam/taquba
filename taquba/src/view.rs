@@ -2,6 +2,7 @@
 //! [`Handle`], the enum of the two store handles a view reads through (the
 //! writer's [`Db`] or a [`DbReader`]).
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use slatedb::{Db, DbIterator, DbReader, IsolationLevel, IterationOrder};
 use crate::error::{Error, Result};
 use crate::history::{JobAttempt, decode_history};
 use crate::inbox::record::InboxRecord;
-use crate::job::{JobRecord, JobStatus};
+use crate::job::{JobRecord, JobStatus, Payload};
 use crate::keys::{
     KeyTag, QueueName, attempt_history_key, claimed_prefix, dead_key, dead_prefix, heartbeat_key,
     inbox_record_key, job_index_key, parse_stats_key, pending_prefix, stats_key, tag_prefix,
@@ -136,8 +137,8 @@ impl QueueView {
     /// - `Pending`: claim order (priority, then enqueue order).
     /// - `Scheduled`: `run_at` order, soonest first.
     /// - `Claimed`: enqueue order, as in [`QueueView::dead_jobs`].
-    /// - `Done`: completion-time order, oldest first. Done records exist
-    ///   only on queues with
+    /// - `Done`: completion-time order, oldest first. Done records exist only
+    ///   on queues with
     ///   [`QueueConfig::keep_done_jobs`](crate::QueueConfig::keep_done_jobs)
     ///   set.
     /// - `Dead`: enqueue order, as in [`QueueView::dead_jobs`].
@@ -153,10 +154,11 @@ impl QueueView {
     /// job that changes state between page reads is absent from every page or
     /// appears on two pages.
     ///
-    /// A listed record is in its stored form: an inline payload is included,
-    /// and an offloaded payload is not, with [`JobRecord::payload_ref`] set.
-    /// [`QueueView::get_job`] returns the record with its payload. The listing
-    /// is exhausted when [`JobPage::next_cursor`] is `None`.
+    /// A listed record is in its stored form, as every record that the queue
+    /// returns: its [`Payload`] has the bytes of an inline payload and the
+    /// object name of an offloaded payload. [`QueueView::payload`] reads the
+    /// payload of a listed record. The listing is exhausted when
+    /// [`JobPage::next_cursor`] is `None`.
     ///
     /// The pending, claimed and dead key spaces group by queue, so those scans
     /// cover only the requested queue. The scheduled and done listings scan a
@@ -265,56 +267,64 @@ impl QueueView {
     /// Look up a job by ID regardless of its current state.
     ///
     /// Returns `None` for an ID that was never enqueued or whose records are
-    /// removed. The writer's view reads the index and the record from one
-    /// snapshot, and a reader's view reads them as two plain reads of its
-    /// lagging view.
+    /// removed. The record is in the stored form of [`QueueView::list_jobs`].
+    /// The writer's view reads the index and the record from one snapshot, and
+    /// a reader's view reads them as two plain reads of its lagging view.
     pub async fn get_job(&self, id: &str) -> Result<Option<JobRecord>> {
-        let Some((index_key, mut job)) = self.indexed_job(id).await? else {
-            return Ok(None);
-        };
-        match self.payloads.materialize(&mut job).await {
-            Ok(()) => Ok(Some(job)),
-            Err(Error::PayloadMissing { id }) if matches!(self.handle, Handle::Writer(_)) => {
-                // A record read before a record-removing transaction commits
-                // can have its object fetched after that commit deletes the
-                // object. The index is re-checked so a job removed in that
-                // window is reported as absent.
-                if self.handle.get(&index_key).await?.is_none() {
-                    Ok(None)
-                } else {
-                    Err(Error::PayloadMissing { id })
-                }
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Look up a job by ID as [`QueueView::get_job`] does, in the stored form
-    /// of [`QueueView::list_jobs`]: an offloaded payload is not fetched, and
-    /// the record has an empty payload with [`JobRecord::payload_ref`] set.
-    pub async fn job_record(&self, id: &str) -> Result<Option<JobRecord>> {
-        Ok(self.indexed_job(id).await?.map(|(_, job)| job))
-    }
-
-    /// The stored record of `id` with its index key.
-    async fn indexed_job(&self, id: &str) -> Result<Option<(Vec<u8>, JobRecord)>> {
         match &self.handle {
             Handle::Reader(reader) => {
-                let index_key = job_index_key(id);
-                let Some(current_key) = reader.get(&index_key).await? else {
+                let Some(current_key) = reader.get(&job_index_key(id)).await? else {
                     return Ok(None);
                 };
                 let Some(bytes) = reader.get(&current_key).await? else {
                     return Ok(None);
                 };
-                Ok(Some((index_key, JobRecord::decode(&current_key, &bytes)?)))
+                Ok(Some(JobRecord::decode(&current_key, &bytes)?))
             }
             Handle::Writer(db) => {
                 let txn = db.begin(IsolationLevel::Snapshot)?;
                 let found = get_indexed_job(&txn, id).await?;
                 txn.rollback();
-                Ok(found.map(|(index_key, _, job)| (index_key, job)))
+                Ok(found.map(|(_, _, job)| job))
             }
+        }
+    }
+
+    /// The payload bytes of `job`, a record that a claim, a listing or a job
+    /// read returned. An inline payload is borrowed from the record, and an
+    /// offloaded payload is fetched from the payload store.
+    ///
+    /// The writer's view reports a missing payload object in two ways. The call
+    /// returns `None` when the job is removed: the queue no longer has a record
+    /// of the id with that object, so a claim of the job has ended. The call
+    /// fails with [`Error::PayloadMissing`] when the record still has the
+    /// object's name, which reports an external deletion of the object. The
+    /// view reads the record only after the payload store reports the object as
+    /// missing.
+    ///
+    /// A reader's view lags the writer and cannot distinguish the two cases. It
+    /// fails with [`Error::PayloadMissing`] in both, and it does not read the
+    /// record again. Once the view advances past a removal, [`Self::get_job`]
+    /// returns `None` for the removed job.
+    ///
+    /// Fails with [`Error::PayloadStore`] when the read of the payload store
+    /// fails.
+    pub async fn payload<'a>(&self, job: &'a JobRecord) -> Result<Option<Cow<'a, [u8]>>> {
+        let name = match &job.payload {
+            Payload::Inline(bytes) => return Ok(Some(Cow::Borrowed(bytes))),
+            Payload::Offloaded(name) => name,
+        };
+        match self.payloads.get(name, &job.id).await {
+            Ok(bytes) => Ok(Some(Cow::Owned(bytes))),
+            Err(missing @ Error::PayloadMissing { .. })
+                if matches!(self.handle, Handle::Writer(_)) =>
+            {
+                match self.get_job(&job.id).await? {
+                    Some(current) if current.payload == job.payload => Err(missing),
+                    _ => Ok(None),
+                }
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -998,29 +1008,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_jobs_returns_an_offloaded_record_without_its_payload() {
-        let q = Queue::open_with_options(make_store(), "test", offload_opts())
-            .await
-            .unwrap();
-        let payload = vec![9u8; 512];
-        let id = q.enqueue("work", payload.clone()).await.unwrap();
-
-        let page = q
-            .view()
-            .list_jobs("work", JobStatus::Pending, None, 10)
-            .await
-            .unwrap();
-        assert_eq!(page.jobs.len(), 1);
-        assert_eq!(page.jobs[0].id, id);
-        assert!(page.jobs[0].payload_ref.is_some());
-        assert!(page.jobs[0].payload.is_empty());
-        let job = q.view().get_job(&id).await.unwrap().unwrap();
-        assert_eq!(job.payload, payload);
-        q.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn job_record_returns_an_offloaded_record_without_its_payload() {
+    async fn a_listing_and_a_job_read_return_an_offloaded_payload_as_its_object_name() {
         let store = make_store();
         let q = Queue::open_with_options(store.clone(), "test", offload_opts())
             .await
@@ -1029,11 +1017,37 @@ mod tests {
 
         let reader = QueueReader::open(store, "test").await.unwrap();
         for view in [q.view(), reader.view()] {
-            let job = view.job_record(&id).await.unwrap().expect("enqueued");
+            let job = view.get_job(&id).await.unwrap().expect("enqueued");
             assert_eq!(job.id, id);
-            assert!(job.payload_ref.is_some());
-            assert!(job.payload.is_empty());
-            assert!(view.job_record("unknown").await.unwrap().is_none());
+            assert!(matches!(job.payload, Payload::Offloaded(_)));
+            let page = view
+                .list_jobs("work", JobStatus::Pending, None, 10)
+                .await
+                .unwrap();
+            assert_eq!(page.jobs.len(), 1);
+            assert_eq!(page.jobs[0].payload, job.payload);
+            assert!(view.get_job("unknown").await.unwrap().is_none());
+        }
+        reader.close().await.unwrap();
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_payload_read_of_an_inline_payload_borrows_the_record() {
+        let store = make_store();
+        let q = Queue::open_with_options(store.clone(), "test", offload_opts())
+            .await
+            .unwrap();
+        let id = q.enqueue("work", b"inline".to_vec()).await.unwrap();
+
+        let reader = QueueReader::open(store, "test").await.unwrap();
+        for view in [q.view(), reader.view()] {
+            let job = view.get_job(&id).await.unwrap().expect("enqueued");
+            let read = view.payload(&job).await.unwrap();
+            assert!(
+                matches!(read, Some(Cow::Borrowed(bytes)) if bytes == b"inline"),
+                "{read:?}"
+            );
         }
         reader.close().await.unwrap();
         q.close().await.unwrap();

@@ -51,12 +51,17 @@ impl EmailWorker {
 }
 
 impl Worker for EmailWorker {
-    async fn process(&self, job: &JobRecord, _lease: &LeaseHandle) -> Result<(), WorkerError> {
+    async fn process(
+        &self,
+        job: &JobRecord,
+        payload: &[u8],
+        _lease: &LeaseHandle,
+    ) -> Result<(), WorkerError> {
         let n = self
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        let (to, subject) = decode(&job.payload);
+        let (to, subject) = decode(payload);
 
         if self.fail_every > 0 && n.is_multiple_of(self.fail_every) {
             eprintln!(
@@ -221,7 +226,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!();
             println!("Dead-letter ({queue}):");
             for job in dead {
-                let (to, subject) = decode(&job.payload);
+                // `None` for a job that was removed after the listing.
+                let Some(payload) = q.view().payload(&job).await? else {
+                    continue;
+                };
+                let (to, subject) = decode(&payload);
                 println!(
                     "  {} - '{}' -> {} - {:?}",
                     job.id, subject, to, job.last_error

@@ -296,11 +296,11 @@ impl WorkflowView {
         durable::kv_record(&self.queue, &step_kv_key(run_id)).await
     }
 
-    /// The current step of `run_id` with its queue job in the stored form of
-    /// [`QueueView::job_record`], or `None` when the run is not active. The
-    /// pointer and the job change in one transaction, so a pointer that moved
-    /// between the two reads is followed. When a second read returns the
-    /// pointer unchanged and its job is still absent, the call fails with
+    /// The current step of `run_id` with its queue job, or `None` when the run
+    /// is not active. The call does not fetch an offloaded payload. The pointer
+    /// and the job change in one transaction, so a pointer that moved between
+    /// the two reads is followed. When a second read returns the pointer
+    /// unchanged and its job is still absent, the call fails with
     /// [`Error::InconsistentRunState`]. The runtime does not write a pointer
     /// without its job.
     pub(crate) async fn current_job(
@@ -312,7 +312,7 @@ impl WorkflowView {
             let Some(current) = self.current_step_if_active(run_id).await? else {
                 return Ok(None);
             };
-            if let Some(job) = self.queue.job_record(&current.job_id).await? {
+            if let Some(job) = self.queue.get_job(&current.job_id).await? {
                 return Ok(Some((current, job)));
             }
             if absent.as_deref() == Some(current.job_id.as_str()) {
@@ -415,7 +415,7 @@ fn scheduled_state(job: &JobRecord) -> RunState {
 pub struct StepRef {
     /// The zero-based step number.
     pub number: u32,
-    /// The id of the step's queue job, which [`taquba::QueueView::job_record`]
+    /// The id of the step's queue job, which [`taquba::QueueView::get_job`]
     /// reads while the queue retains the job.
     pub job_id: String,
 }

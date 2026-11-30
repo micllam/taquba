@@ -242,8 +242,7 @@ pub struct Queue {
 ///
 /// The terminal variants identify the transition that ended the job. A
 /// transition observed while waiting delivers the final [`JobRecord`] as the
-/// settlement wrote it, with the payload inline, whether or not the queue
-/// retains the record afterwards:
+/// settlement wrote it, whether or not the queue retains the record afterwards:
 ///
 /// | Transition                                             | Outcome |
 /// |--------------------------------------------------------|---------|
@@ -256,6 +255,13 @@ pub struct Queue {
 /// A job that was already terminal when the call began is reported from its
 /// retained record (`Done` only under [`QueueConfig::keep_done_jobs`], `Dead`
 /// always). A job whose record was deleted before the call began is `NotFound`.
+///
+/// The record of an outcome is in its stored form, as
+/// [`QueueView::list_jobs`](crate::QueueView::list_jobs) describes it, so an
+/// offloaded payload is not included.
+/// [`QueueView::payload`](crate::QueueView::payload) reads the payload while
+/// the queue retains the record. An ack that does not keep the record deletes
+/// the payload object.
 #[derive(Debug, Clone)]
 pub enum WaitOutcome {
     /// The job was acknowledged.
@@ -653,6 +659,11 @@ impl Queue {
     /// wait for the flush, so the worker receives `lease_duration` less that
     /// wait.
     ///
+    /// The record of the claim is in its stored form, without the bytes of an
+    /// offloaded payload. The caller must read the bytes of either form with
+    /// [`QueueView::payload`](crate::QueueView::payload), and a failed read
+    /// does not end the claim.
+    ///
     /// A claim future dropped before it returns leaves its jobs claimed until
     /// their leases expire, with the attempt consumed. A timeout around a claim
     /// must therefore exceed one flush interval and the write latency of the
@@ -691,8 +702,9 @@ impl Queue {
     /// to local workers contends far less on a busy queue than one
     /// [`Self::claim`] call per job.
     /// [`run_worker_concurrent`](crate::run_worker_concurrent) is that pattern
-    /// built in: it claims batches sized to its free capacity. Durability,
-    /// serialisation and cursor semantics are those of [`Self::claim`].
+    /// built in: it claims batches sized to its free capacity. Durability, the
+    /// form of the records, serialisation and cursor semantics are those of
+    /// [`Self::claim`].
     #[instrument(skip(self), fields(queue, max_jobs))]
     pub async fn claim_batch(
         &self,
@@ -719,8 +731,8 @@ impl Queue {
     /// `run_at`. The claim consumes an attempt, releases the job's dedup key
     /// and registers its lease exactly as a scan claim does, so the reaper
     /// requeues it when the lease expires and the next open requeues it after a
-    /// crash. The call returns once the claim is durable, as [`Self::claim`]
-    /// does.
+    /// crash. The call returns once the claim is durable, with the record in
+    /// its stored form, as [`Self::claim`] does.
     ///
     /// Exactly one caller wins the transition: a concurrent scan claim,
     /// scheduler promotion, [`Self::cancel`] and this call conflict on the

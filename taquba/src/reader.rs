@@ -162,10 +162,13 @@ impl Default for ReaderOptions {
 /// writer process, so the reader does not offer a lease view, and a claimed
 /// record can belong to a process that no longer runs.
 ///
-/// [`Error::PayloadMissing`] from a reader can be transient: a job removal
-/// deletes the payload object after its record, so a reader whose view still
-/// contains the record can find the object gone. The condition clears once the
-/// view advances past the removal, bounded by the reader's lag.
+/// [`Error::PayloadMissing`] from a reader is ambiguous: a job removal deletes
+/// the payload object after its record, so a reader whose view still contains
+/// the record can find the object gone. [`QueueView::payload`] therefore never
+/// reports a removed job through a reader. A caller tells the two cases apart
+/// by reading the record again after the reader's lag: a removed job is gone
+/// from the view, and a record that the view still contains has an object that
+/// was deleted externally.
 ///
 /// # Compatibility and failure modes
 ///
@@ -332,7 +335,7 @@ mod tests {
         let reader = QueueReader::open(store, "test").await.unwrap();
         let job = reader.view().get_job(&id).await.unwrap().unwrap();
         assert_eq!(job.id, id);
-        assert_eq!(job.payload, b"payload");
+        assert_eq!(job.payload.inline(), Some(&b"payload"[..]));
         assert_eq!(job.status, JobStatus::Pending);
 
         let page = reader
@@ -601,7 +604,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reader_reports_a_missing_payload_object() {
+    async fn a_reader_reads_an_offloaded_payload_and_reports_a_removed_job_as_a_missing_object() {
         let store = make_store();
         let opts = OpenOptions {
             payload_offload_threshold: Some(64),
@@ -610,33 +613,24 @@ mod tests {
         let q = Queue::open_with_options(store.clone(), "test", opts)
             .await
             .unwrap();
-        let id = q.enqueue("work", vec![7u8; 512]).await.unwrap();
-        let payload_ref = q
-            .view()
-            .get_job(&id)
-            .await
-            .unwrap()
-            .unwrap()
-            .payload_ref
-            .unwrap();
-        store
-            .delete(&Path::from(format!("test-payloads/{payload_ref}")))
-            .await
-            .unwrap();
+        let payload = vec![7u8; 512];
+        let id = q.enqueue("work", payload.clone()).await.unwrap();
 
-        let reader = QueueReader::open(store, "test").await.unwrap();
+        let reader = QueueReader::open(store.clone(), "test").await.unwrap();
+        let job = reader.view().get_job(&id).await.unwrap().unwrap();
+        assert_eq!(
+            reader.view().payload(&job).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
+
+        // The writer reports the removal. The reader reports the missing
+        // object, whether or not its view has advanced past the removal.
+        q.cancel(&id).await.unwrap();
+        assert_eq!(q.view().payload(&job).await.unwrap(), None);
         assert!(matches!(
-            reader.view().get_job(&id).await,
+            reader.view().payload(&job).await,
             Err(Error::PayloadMissing { .. })
         ));
-        // A listing does not fetch the object.
-        let page = reader
-            .view()
-            .list_jobs("work", JobStatus::Pending, None, 10)
-            .await
-            .unwrap();
-        assert_eq!(page.jobs.len(), 1);
-        assert!(page.jobs[0].payload.is_empty());
 
         reader.close().await.unwrap();
         q.close().await.unwrap();

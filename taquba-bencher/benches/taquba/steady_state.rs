@@ -81,7 +81,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use taquba::{OpenOptions, Queue, QueueConfig};
-use taquba_bencher::{env_var, init_tracing, pct, store_from_env};
+use taquba_bencher::{enqueue_stamp_us, env_var, init_tracing, pct, store_from_env};
 
 /// Lease held while a worker has a job claimed. Long enough that an idle
 /// scheduler tick during the bench never lets a lease expire.
@@ -333,8 +333,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             claim_start.elapsed().as_micros() as u64
                         };
                         for job in &jobs {
-                            let enq_start_us =
-                                u64::from_le_bytes(job.payload[..8].try_into().unwrap());
+                            let enq_start_us = match enqueue_stamp_us(&queue, job).await {
+                                Ok(stamp) => stamp,
+                                Err(e) => {
+                                    let message =
+                                        format!("worker {worker_idx}: payload error: {e}");
+                                    eprintln!("{message}");
+                                    record_error(&task_error, message);
+                                    break 'poll;
+                                }
+                            };
                             let ack_start = Instant::now();
                             if let Err(e) = queue.ack(job).await {
                                 let message = format!("worker {worker_idx}: ack error: {e}");

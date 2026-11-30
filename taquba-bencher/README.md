@@ -238,6 +238,9 @@ per-operation latencies, all in microseconds. `pending` is the queue depth
 sampled once that second. A depth that grows across windows means the offered
 rate exceeds what the queue sustains.
 
+A worker fetches a payload above the offload threshold of the queue after its
+claim. `e2e_*` then includes the fetch, and `claim_p99_us` does not.
+
 For `cold_start`:
 
 ```
@@ -262,7 +265,8 @@ claims the sweep has not yet requeued and `storm_pending` counts requeued ones,
 so the sweep's progress and rate read directly off those two columns. The
 remaining columns describe the live queue: acks completed in that second,
 enqueue-to-ack latency and per-claim latency, all in microseconds. Rows before
-the first reaper tick give the undisturbed baseline to compare against.
+the first reaper tick give the undisturbed baseline to compare against. The
+latencies count the fetch of an offloaded payload as in `steady_state`.
 
 For `sharding`:
 
@@ -293,6 +297,8 @@ backlog under that load and do not measure clean round-trip latency. For that
 latency, use `steady_state` with `PAYLOAD_BYTES`. Per size, a cumulative
 `store_amp` is logged to stderr each second, in addition to the final per-size
 value, so its convergence (compaction amortising over a long run) is visible.
+The `e2e_*` columns include the fetch of an offloaded payload, which a worker
+makes after its claim.
 
 For `step_transitions`:
 

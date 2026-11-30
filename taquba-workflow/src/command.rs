@@ -50,8 +50,9 @@ pub enum Command {
     Cancel(CancelCommand),
 }
 
-/// The state of a command, as [`WorkflowView::command`](crate::WorkflowView::command)
-/// reads it from the record of its inbox entry and from its job.
+/// The state of a command, as
+/// [`WorkflowView::command`](crate::WorkflowView::command) reads it from the
+/// record of its inbox entry and from its job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandState {
     /// The command job waits for the control worker, or for a retry after the
@@ -173,8 +174,13 @@ pub(crate) struct CommandWorker {
 }
 
 impl taquba::Worker for CommandWorker {
-    async fn process(&self, job: &JobRecord, _lease: &LeaseHandle) -> Result<(), WorkerError> {
-        let command = decode(&job.payload)
+    async fn process(
+        &self,
+        job: &JobRecord,
+        payload: &[u8],
+        _lease: &LeaseHandle,
+    ) -> Result<(), WorkerError> {
+        let command = decode(payload)
             .map_err(|err| PermanentFailure::new(format!("malformed command: {err}")))?;
         match command {
             Command::Submit(submit) => {
@@ -270,7 +276,8 @@ impl CommandWorker {
         for status in [JobStatus::Pending, JobStatus::Scheduled, JobStatus::Claimed] {
             let mut jobs = std::pin::pin!(view.jobs(queue, status, SCAN_PAGE));
             while let Some(job) = jobs.try_next().await? {
-                if let Ok(Command::Submit(submit)) = decode(&job.payload)
+                if let Some(payload) = job.payload.inline()
+                    && let Ok(Command::Submit(submit)) = decode(payload)
                     && submit.run_id == *run_id
                 {
                     submissions.push((job, submit));
@@ -311,6 +318,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use taquba::object_store::ObjectStore;
+    use taquba::object_store::memory::InMemory;
     use taquba::{
         CancelEntry, DEFAULT_INBOX_RECORD_RETENTION, EnqueueResult, InboxOptions, InboxOutcome,
         InboxSender, JobStatus, MockClock, OpenOptions, Queue, QueueConfig,
@@ -322,7 +331,7 @@ mod tests {
     use crate::runner::{Step, StepError, StepOutcome, StepRunner};
     use crate::runtime::{DEFAULT_QUEUE_NAME, WorkflowRuntime};
     use crate::terminal::TerminalStatus;
-    use crate::test_util::{advance, open_queue_at_with, rid};
+    use crate::test_util::{advance, delete_payload_objects, open_queue_at_with, rid};
 
     const CONTROL: &str = "workflow-steps.control";
     const INITIAL: u64 = 1_700_000_000_000;
@@ -354,10 +363,15 @@ mod tests {
     /// A queue with a mock clock and an inbox for [`CONTROL`], and a runtime
     /// with that control queue and a memo retention of a minute.
     async fn open() -> (Arc<Queue>, InboxSender, WorkflowRuntime<Echo>, MockClock) {
+        open_with(OpenOptions::default()).await
+    }
+
+    /// [`open`] with `opts` as the base of the queue's options.
+    async fn open_with(
+        opts: OpenOptions,
+    ) -> (Arc<Queue>, InboxSender, WorkflowRuntime<Echo>, MockClock) {
         let inbox = InboxOptions::new([CONTROL]).touch_poll_interval(None);
-        let opts = OpenOptions::default()
-            .inbox(inbox)
-            .queue_config(CONTROL, control_config());
+        let opts = opts.inbox(inbox).queue_config(CONTROL, control_config());
         let (queue, store, clock) = open_queue_at_with(INITIAL, opts).await;
         let runtime = WorkflowRuntime::builder(queue.clone(), store.clone(), Echo)
             .poll_interval(Duration::from_millis(20))
@@ -684,6 +698,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_view_reads_the_state_of_a_dead_command_job_without_its_payload_object() {
+        let payloads: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let opts = OpenOptions::default()
+            .payload_offload_threshold(Some(64))
+            .payload_store(Some(payloads.clone()));
+        let (queue, sender, runtime, _clock) = open_with(opts).await;
+        let submit = Command::Submit(SubmitCommand::new(rid("run-8"), [7u8; 512]));
+        let submitted = sender
+            .send(CONTROL, EnqueueEntry::from(submit))
+            .await
+            .unwrap();
+        queue.apply_inbox_now().await.unwrap();
+        delete_payload_objects(&payloads).await;
+        let shutdown = spawn(&runtime);
+
+        // The worker dead-letters the job at its first claim.
+        let mut state = None;
+        for _ in 0..500 {
+            state = runtime.view().command(CONTROL, &submitted).await.unwrap();
+            if matches!(state, Some(CommandState::Failed(_))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let Some(CommandState::Failed(reason)) = state else {
+            panic!("the command job is not dead: {state:?}");
+        };
+        assert!(reason.contains("offloaded payload missing"), "{reason}");
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_submission_applied_for_a_cancellation_terminates_at_the_claim_of_its_first_step() {
         let (_queue, _sender, runtime, _clock) = open().await;
         // The step worker claims the first step before a cancellation removes
@@ -724,7 +770,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            decode(&claimed.job().payload),
+            decode(claimed.payload.inline().unwrap()),
             Ok(Command::Submit(_))
         ));
 

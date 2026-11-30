@@ -12,7 +12,7 @@ pub(crate) use slatedb::object_store::Error as StoreError;
 pub(crate) use crate::claim::Claim;
 pub(crate) use crate::clock::{Clock, MockClock};
 pub(crate) use crate::effects::SettlementEffects;
-pub(crate) use crate::job::{JobRecord, JobStatus};
+pub(crate) use crate::job::{JobRecord, JobStatus, Payload};
 pub(crate) use crate::keys::{KeyTag, QueueName, tag_prefix};
 pub(crate) use crate::lease::LeaseHandle;
 pub(crate) use crate::options::{
@@ -23,6 +23,11 @@ pub(crate) use crate::queue::{CancelOutcome, NackOutcome, Queue, WaitOutcome, Wa
 /// The validated form of a literal queue name.
 pub(crate) fn qn(name: &str) -> QueueName {
     name.parse().unwrap()
+}
+
+/// The inline payload of `bytes`.
+pub(crate) fn inline(bytes: &[u8]) -> Payload {
+    Payload::Inline(bytes.to_vec())
 }
 
 pub(crate) fn make_store() -> Arc<dyn ObjectStore> {
@@ -68,6 +73,21 @@ pub(crate) async fn object_count(store: &Arc<dyn ObjectStore>, prefix: &str) -> 
         .len()
 }
 
+/// Delete every payload object of the queue opened at `"test"` on `store`.
+pub(crate) async fn delete_payload_objects(store: &Arc<dyn ObjectStore>) {
+    use slatedb::object_store::ObjectStoreExt;
+
+    let prefix = slatedb::object_store::path::Path::from("test-payloads");
+    let objects = store
+        .list_with_delimiter(Some(&prefix))
+        .await
+        .unwrap()
+        .objects;
+    for object in objects {
+        store.delete(&object.location).await.unwrap();
+    }
+}
+
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 use slatedb::object_store::{
@@ -77,46 +97,11 @@ use slatedb::object_store::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// A point that stops the next request to pass it after [`Self::hold_next`],
-/// until the test releases the request.
-#[derive(Debug, Default)]
-pub(crate) struct Gate {
-    hold_next: AtomicBool,
-    reached: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-}
-
-impl Gate {
-    /// Hold the next request that passes the gate.
-    pub(crate) fn hold_next(&self) {
-        self.hold_next.store(true, Ordering::SeqCst);
-    }
-
-    /// Wait until a held request has reached the gate.
-    pub(crate) async fn reached(&self) {
-        self.reached.notified().await;
-    }
-
-    /// Release the held request.
-    pub(crate) fn release(&self) {
-        self.release.notify_one();
-    }
-
-    async fn pass(&self) {
-        if self.hold_next.swap(false, Ordering::SeqCst) {
-            self.reached.notify_one();
-            self.release.notified().await;
-        }
-    }
-}
-
 /// In-memory object store whose `put` and `delete` requests fail with a
 /// synthetic service-unavailable error while the corresponding flag is set. A
 /// read fails only at a path that ends with the suffix of
 /// [`Self::fail_reads_ending`], and a list is held only after
-/// [`Self::hold_next_list`]. The gate [`Self::read_gate`] stops a read before
-/// the store returns its object, and [`Self::delete_gate`] stops a delete after
-/// the store applies it.
+/// [`Self::hold_next_list`].
 #[derive(Debug)]
 pub(crate) struct FaultStore {
     inner: Arc<dyn ObjectStore>,
@@ -130,8 +115,6 @@ pub(crate) struct FaultStore {
     hold_list: AtomicBool,
     list_release: Arc<tokio::sync::Notify>,
     lists: AtomicUsize,
-    pub(crate) read_gate: Gate,
-    pub(crate) delete_gate: Arc<Gate>,
 }
 
 impl FaultStore {
@@ -145,8 +128,6 @@ impl FaultStore {
             hold_list: AtomicBool::new(false),
             list_release: Arc::new(tokio::sync::Notify::new()),
             lists: AtomicUsize::new(0),
-            read_gate: Gate::default(),
-            delete_gate: Arc::new(Gate::default()),
         })
     }
 
@@ -246,7 +227,6 @@ impl ObjectStore for FaultStore {
         if failing.is_some_and(|suffix| location.as_ref().ends_with(&suffix)) {
             return Err(Self::synthetic_503());
         }
-        self.read_gate.pass().await;
         self.inner.get_opts(location, options).await
     }
 
@@ -261,17 +241,7 @@ impl ObjectStore for FaultStore {
                 .map(|location| location.and(Err(Self::synthetic_503())))
                 .boxed();
         }
-        let gate = self.delete_gate.clone();
-        self.inner
-            .delete_stream(locations)
-            .then(move |deleted| {
-                let gate = gate.clone();
-                async move {
-                    gate.pass().await;
-                    deleted
-                }
-            })
-            .boxed()
+        self.inner.delete_stream(locations)
     }
 
     fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, StoreResult<ObjectMeta>> {

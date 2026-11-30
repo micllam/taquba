@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `JobRecord::claim_id`: the id of the claim of a claimed record, which
   identifies a delivery, and `None` in every other state. A struct literal of
   `JobRecord` must now add `claim_id: None`.
+- `QueueView::payload`: reads the payload bytes of a record that a claim, a
+  listing or a job read returned, and fetches an offloaded payload from the
+  payload store. The writer's view returns `None` for a job that was removed
+  after the read of the record.
 
 ### Changed
 
@@ -27,6 +31,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   claim above one `OpenOptions::flush_interval` plus the write latency of the
   store.
 - Updated slatedb from 0.18.0 to 0.18.1.
+- `JobRecord::payload` is a `Payload`, which has the bytes of an inline payload
+  or the object name of an offloaded payload, and `JobRecord::payload_ref` is
+  removed. A reader of `job.payload` must now match on the `Payload`, call
+  `Payload::inline` or read the bytes of either form with `QueueView::payload`.
+- `Queue::claim`, `Queue::claim_batch`, `Queue::claim_with_wait`,
+  `Queue::claim_by_id`, `QueueView::get_job`, `WaitOutcome::Done` and
+  `WaitOutcome::Dead` return a record without the bytes of an offloaded payload.
+  A caller that previously read the payload of such a record must now read it
+  with `QueueView::payload` while the queue keeps the record.
+- `Worker::process` and `Worker::process_with_effects` receive the payload bytes
+  of the job as the parameter `payload`, after the record. An implementation
+  must now add the parameter `payload: &[u8]` and read it in place of
+  `job.payload`.
+- A stored job record has its payload in the single key `payload`, so this
+  release cannot read a record that 0.17.0 wrote. An upgrade must open a new
+  store and enqueue in it each job of the old store that must still run.
 
 ### Removed
 
@@ -34,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   call that extends a lease. A caller that claims jobs directly must now extend
   the lease through `Queue::lease_handle` and read the new expiry with
   `Queue::lease_expiry`.
+- `QueueView::job_record` is removed, because `QueueView::get_job` returns the
+  same record without a fetch of the payload. A caller must now call `get_job`.
 
 ### Fixed
 
@@ -41,9 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   winning claim. In 0.17.0, the losing claim replaced it: the winner's
   settlement failed with `Error::ClaimLost`, a cancel fired the loser's token,
   and the reaper requeued the job at the loser's expiry.
-- `run_worker_concurrent` lets its in-flight jobs finish after a claim error and
-  then returns the error. In 0.17.0 it dropped them, and each job lost an
-  attempt at the expiry of its lease.
+- `run_worker_concurrent` lets its in-flight jobs finish after a claim error or
+  a failure of the payload store and then returns the error. In 0.17.0 it
+  dropped them, and each job lost an attempt at the expiry of its lease.
 - The dead retention sweep keeps a job that `Queue::requeue_dead_job` revived
   and that was dead-lettered again during the sweep. In 0.17.0 the sweep removed
   its new dead record, its attempt history and its payload object.
@@ -58,6 +80,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LeaseHandle::ensure_at_least` fails with `Error::ClaimLost` for a cancelled
   job whose claim ended or whose lease the reaper took. In 0.17.0 it failed with
   `Error::CancelRequested`, which reports the claim as still held.
+- A missing payload object or a failure of the payload store fails only the
+  payload read of its job. In 0.17.0 it failed the claim call, and every job of
+  the batch stayed claimed until its lease expired.
+- `run_worker` and `run_worker_concurrent` dead-letter a job whose payload
+  object is missing and claim the next job. In 0.17.0 the loop ended with
+  `Error::PayloadMissing`.
+- `QueueView::get_job` returns a job whose payload object is missing, and
+  `Queue::wait_for_completion` returns `WaitOutcome::Dead` for such a dead job.
+  In 0.17.0 both failed with `Error::PayloadMissing`.
 
 ## [0.17.0] - 2026-11-06
 

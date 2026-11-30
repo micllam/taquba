@@ -27,12 +27,17 @@ impl PrintWorker {
 }
 
 impl Worker for PrintWorker {
-    async fn process(&self, job: &JobRecord, _lease: &LeaseHandle) -> Result<(), WorkerError> {
+    async fn process(
+        &self,
+        job: &JobRecord,
+        payload: &[u8],
+        _lease: &LeaseHandle,
+    ) -> Result<(), WorkerError> {
         let n = self
             .count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        let payload = String::from_utf8_lossy(&job.payload);
+        let payload = String::from_utf8_lossy(payload);
 
         if self.fail_every > 0 && n.is_multiple_of(self.fail_every) {
             println!(

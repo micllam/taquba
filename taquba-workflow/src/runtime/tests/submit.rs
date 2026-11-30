@@ -315,15 +315,7 @@ async fn submit_applies_the_deletes_expiry_entries_and_count_changes_of_the_spec
         )
         .await
         .unwrap();
-    let status = || async {
-        queue
-            .view()
-            .job_record(&waiter)
-            .await
-            .unwrap()
-            .unwrap()
-            .status
-    };
+    let status = || async { queue.view().get_job(&waiter).await.unwrap().unwrap().status };
     assert_eq!(status().await, JobStatus::Scheduled);
     queue
         .commit_effects(SettlementEffects::default().count_down("app/submitted"))

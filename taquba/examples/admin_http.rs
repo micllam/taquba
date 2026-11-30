@@ -61,7 +61,8 @@ use taquba::{
 
 /// Admin-facing view of a [`JobRecord`]: serde renders the raw-byte `payload`
 /// as a JSON array of numbers, so this view substitutes a bounded,
-/// human-readable preview.
+/// human-readable preview. The view does not fetch an offloaded payload, so it
+/// has the length and the preview of an inline payload only.
 #[derive(Serialize)]
 struct JobView {
     id: String,
@@ -86,19 +87,26 @@ struct JobView {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     headers: HashMap<String, String>,
     cancel_requested: bool,
-    payload_len: usize,
     payload_offloaded: bool,
-    payload_preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_len: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_preview: Option<String>,
 }
 
 impl JobView {
     fn build(q: &Queue, job: JobRecord) -> Self {
         const PREVIEW_MAX: usize = 128;
-        let cut = job.payload.len().min(PREVIEW_MAX);
-        let mut payload_preview = String::from_utf8_lossy(&job.payload[..cut]).into_owned();
-        if job.payload.len() > PREVIEW_MAX {
-            payload_preview.push('…');
-        }
+        let inline = job.payload.inline();
+        let payload_len = inline.map(<[u8]>::len);
+        let payload_preview = inline.map(|bytes| {
+            let cut = bytes.len().min(PREVIEW_MAX);
+            let mut preview = String::from_utf8_lossy(&bytes[..cut]).into_owned();
+            if bytes.len() > PREVIEW_MAX {
+                preview.push('…');
+            }
+            preview
+        });
         // `Some` only for a job claimed by this process.
         let lease_expires_at = q.lease_expiry(&job);
         Self {
@@ -117,8 +125,8 @@ impl JobView {
             last_error: job.last_error,
             headers: job.headers,
             cancel_requested: job.cancel_requested,
-            payload_len: job.payload.len(),
-            payload_offloaded: job.payload_ref.is_some(),
+            payload_offloaded: payload_len.is_none(),
+            payload_len,
             payload_preview,
         }
     }
@@ -298,13 +306,18 @@ async fn requeue_job(
 struct EmailWorker;
 
 impl Worker for EmailWorker {
-    async fn process(&self, job: &JobRecord, lease: &LeaseHandle) -> Result<(), WorkerError> {
-        if job.payload.starts_with(b"boom") {
+    async fn process(
+        &self,
+        job: &JobRecord,
+        payload: &[u8],
+        lease: &LeaseHandle,
+    ) -> Result<(), WorkerError> {
+        if payload.starts_with(b"boom") {
             return Err(PermanentFailure::new("simulated permanent SMTP rejection").into());
         }
         // "flaky" mails fail transiently until the third attempt, so
         // /jobs/{id}/history shows Retried entries before the outcome.
-        if job.payload.starts_with(b"flaky") && job.attempts < 3 {
+        if payload.starts_with(b"flaky") && job.attempts < 3 {
             return Err(format!(
                 "simulated transient SMTP timeout (attempt {})",
                 job.attempts

@@ -40,10 +40,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let lease = std::time::Duration::from_secs(30);
         while let Some(job) = q.claim(QUEUE_NAME, lease).await? {
-            let payload = String::from_utf8_lossy(&job.payload);
+            let payload = match q.view().payload(&job).await {
+                Ok(Some(payload)) => payload,
+                // The job was removed, so its claim has ended.
+                Ok(None) => continue,
+                // A later attempt reads the same object, so the job is
+                // dead-lettered.
+                Err(missing @ taquba::Error::PayloadMissing { .. }) => {
+                    q.dead_letter(&job, &missing.to_string()).await?;
+                    continue;
+                }
+                // The claim stays until its lease expires.
+                Err(e) => return Err(e.into()),
+            };
             println!(
                 "  processing '{}' (attempt {}/{})",
-                payload, job.attempts, job.max_attempts
+                String::from_utf8_lossy(&payload),
+                job.attempts,
+                job.max_attempts
             );
             q.ack(&job).await?;
         }

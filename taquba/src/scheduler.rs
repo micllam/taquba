@@ -464,14 +464,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(j1.payload, b"high");
+        assert_eq!(j1.payload, inline(b"high"));
 
         let j2 = q
             .claim("jobs", Duration::from_secs(30))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(j2.payload, b"normal");
+        assert_eq!(j2.payload, inline(b"normal"));
 
         q.close().await.unwrap();
     }
@@ -539,7 +539,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduled_job_offloads_and_materializes_after_promotion() {
+    async fn scheduled_job_offloads_and_keeps_its_object_across_promotion() {
         let initial = 1_700_000_000_000;
         let clock = MockClock::new(initial);
         let store = make_store();
@@ -571,20 +571,24 @@ mod tests {
         assert_eq!(object_count(&store, "test-payloads").await, 1);
         let scheduled = q.view().get_job(&id).await.unwrap().unwrap();
         assert_eq!(scheduled.status, JobStatus::Scheduled);
-        assert_eq!(scheduled.payload, payload);
+        let read = q.view().payload(&scheduled).await.unwrap();
+        assert_eq!(read.as_deref(), Some(payload.as_slice()));
 
         clock.advance(Duration::from_millis(60_001));
         q.promote_scheduled_now().await.unwrap();
 
-        // Promotion moves the record without touching the object, and the claim
-        // materializes the payload.
+        // Promotion moves the record without touching the object, and the
+        // payload read of the claim fetches it.
         assert_eq!(object_count(&store, "test-payloads").await, 1);
         let job = q
             .claim("work", Duration::from_secs(30))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(job.payload, payload);
+        assert_eq!(
+            q.view().payload(&job).await.unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
         q.ack(&job).await.unwrap();
         assert_eq!(object_count(&store, "test-payloads").await, 0);
         q.close().await.unwrap();

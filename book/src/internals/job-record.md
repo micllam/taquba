@@ -124,23 +124,29 @@ Four pieces of state describe a job and are not in its record:
 
 A payload is stored in one of two places, decided at enqueue by its size. Below
 [`OpenOptions::payload_offload_threshold`][threshold] (256 KiB by default) it is
-stored in the record. Above it, the bytes are written to the payload object
-store and the record contains the object's name in `payload_ref`.
+stored in the record. Above it, `PayloadStore::offload` writes the bytes to the
+payload object store, and the record contains the object's name
+([payload_store.rs][payload_store]).
+
+[`Payload`][Payload], the type of `JobRecord::payload`, has a variant for each
+place: `Inline` with the bytes and `Offloaded` with the object's name. The key
+`payload` of the stored record has a map of one entry, from the name of the
+variant to the bytes or to the object's name.
 
 ```text
 inline payload
 
-  record ┌────────────────────┐
-         │ id, queue, ...     │
-         │ payload: the bytes │
-         └────────────────────┘
+  record ┌─────────────────────────┐
+         │ id, queue, ...          │
+         │ payload: Inline(bytes)  │
+         └─────────────────────────┘
 
 offloaded payload
 
-  record ┌────────────────────┐        payload store
-         │ id, queue, ...     │        ┌────────────────────┐
-         │ payload_ref: name  │───────▶│ <prefix>/<ulid>    │
-         └────────────────────┘        └────────────────────┘
+  record ┌─────────────────────────┐        payload store
+         │ id, queue, ...          │        ┌────────────────────┐
+         │ payload: Offloaded(name)│───────▶│ <prefix>/<ulid>    │
+         └─────────────────────────┘        └────────────────────┘
          the payload bytes are not in the record
 ```
 
@@ -150,19 +156,16 @@ part of that write, so a large one is written again at every step of the job's
 life. An offloaded payload is written once, and the transitions that follow move
 a small record.
 
-`JobRecord::stored_bytes` implements the split. Every record write goes through
-it, and it leaves the inline payload out when `payload_ref` is set.
-`JobRecord::stored_clone` applies the same exclusion when a record is copied. A
-threshold of `None` disables offloading, and every payload then stays inline
+A threshold of `None` disables offloading, and every payload then stays inline
 regardless of its size.
 
-A record returned by a claim or by `get_job` has `payload` populated:
-`PayloadStore::materialize` fills it from the object when `payload_ref` is set
-([payload_store.rs][payload_store]). A listing and `job_record` return the
-record as stored, without the bytes of an offloaded payload. The object exists
-for the whole life of the record. It is written before the transaction that
-writes the record, and deleted only after the transaction that removes the
-record commits.
+Every read returns the record as stored. A claim, a listing, `get_job` and a
+`WaitOutcome` return an offloaded payload as its object name, without the bytes.
+[`QueueView::payload`][payload] reads the bytes of a record in either form.
+
+The object exists for the whole life of the record. It is written before the
+transaction that writes the record, and deleted only after the transaction that
+removes the record commits.
 
 ## The fields a transition sets
 
@@ -201,10 +204,12 @@ re-enters the state does not wait. The queue then rejects a signal to its id,
 and a count that reaches zero leaves the job as it is.
 
 [JobRecord]: https://docs.rs/taquba/latest/taquba/struct.JobRecord.html
+[Payload]: https://docs.rs/taquba/latest/taquba/enum.Payload.html
 [EnqueueOptions]: https://docs.rs/taquba/latest/taquba/struct.EnqueueOptions.html
 [QueueConfig]: https://docs.rs/taquba/latest/taquba/struct.QueueConfig.html
 [threshold]: https://docs.rs/taquba/latest/taquba/struct.OpenOptions.html#structfield.payload_offload_threshold
 [requeue]: https://docs.rs/taquba/latest/taquba/struct.Queue.html#method.requeue_dead_job
+[payload]: https://docs.rs/taquba/latest/taquba/struct.QueueView.html#method.payload
 [job]: https://github.com/micllam/taquba/blob/master/taquba/src/job.rs
 [payload_store]: https://github.com/micllam/taquba/blob/master/taquba/src/payload_store.rs
 [reaper]: https://github.com/micllam/taquba/blob/master/taquba/src/reaper.rs

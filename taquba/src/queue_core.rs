@@ -11,7 +11,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::background::Shutdown;
-use crate::claim::Claim;
 use crate::claim_cursor::ClaimCursor;
 use crate::clock::Clock;
 use crate::completion::CompletionWaiters;
@@ -105,45 +104,27 @@ impl QueueCore {
         job: &JobRecord,
         end: &ClaimEnd<'_>,
         claim_id: u64,
-        claim: Option<&Claim>,
     ) {
         self.lease_registry.remove(&job.queue, &job.id, claim_id);
-        self.settle_claim_end(job, end, claim).await;
+        self.settle_claim_end(job, end);
         if let ClaimEnd::Done { keep: false } = end {
             self.payload_store.delete_for(job).await;
         }
     }
 
     /// Deliver the outcome of a terminal claim end to the job's completion
-    /// waiters. The delivered record includes its payload inline, taken from
-    /// `claim` when one is given and otherwise fetched from the payload store,
-    /// only when the job has waiters.
-    async fn settle_claim_end(&self, job: &JobRecord, end: &ClaimEnd<'_>, claim: Option<&Claim>) {
-        if !end.is_terminal() || !self.completion_waiters.has_waiters(&job.id) {
+    /// waiters, with the stored record `job`.
+    fn settle_claim_end(&self, job: &JobRecord, end: &ClaimEnd<'_>) {
+        if !end.is_terminal() {
             return;
         }
-        let mut delivered = job.clone();
-        if delivered.payload_ref.is_some() {
-            match claim {
-                Some(claim) => delivered.payload = claim.job().payload.clone(),
-                None => {
-                    if let Err(e) = self.payload_store.materialize(&mut delivered).await {
-                        tracing::warn!(
-                            queue = %job.queue,
-                            job_id = %job.id,
-                            error = %e,
-                            "payload of a terminal job could not be fetched for its waiters"
-                        );
-                    }
-                }
-            }
-        }
-        let outcome = match job.status {
-            JobStatus::Dead => WaitOutcome::Dead(Box::new(delivered)),
-            _ => WaitOutcome::Done(Box::new(delivered)),
-        };
-        self.completion_waiters.settle(&job.id, || outcome);
+        self.completion_waiters
+            .settle(&job.id, || match job.status {
+                JobStatus::Dead => WaitOutcome::Dead(Box::new(job.clone())),
+                _ => WaitOutcome::Done(Box::new(job.clone())),
+            });
     }
+
     /// One job transition addressed by id. The job's current record is read
     /// inside a retried transaction and passed to `transition` with the key it
     /// is stored at. The transition stages the next state and returns the

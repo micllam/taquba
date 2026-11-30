@@ -58,15 +58,6 @@ impl CompletionWaiters {
         }
     }
 
-    /// Whether any task is waiting on `id`.
-    pub(crate) fn has_waiters(&self, id: &str) -> bool {
-        self.inner
-            .lock()
-            .expect("completion waiters lock")
-            .waiters
-            .contains_key(id)
-    }
-
     /// Deliver the terminal outcome of `id` to its waiters, if any.
     pub(crate) fn settle(&self, id: &str, outcome: impl FnOnce() -> WaitOutcome) {
         let waiters = {
@@ -202,7 +193,7 @@ mod tests {
                 assert_eq!(record.id, id);
                 assert_eq!(record.status, JobStatus::Done);
                 assert!(record.completed_at.is_some());
-                assert_eq!(record.payload, b"payload");
+                assert_eq!(record.payload, inline(b"payload"));
             }
             other => panic!("expected Done(record), got {other:?}"),
         }
@@ -284,9 +275,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_wait_for_completion_returns_immediately_when_already_terminal() {
-        let q = Queue::open(make_store(), "test").await.unwrap();
-        q.enqueue("work", b"payload".to_vec()).await.unwrap();
+    async fn test_wait_for_completion_returns_immediately_for_a_dead_job_without_its_payload_object()
+     {
+        let store = make_store();
+        let q = Queue::open_with_options(store.clone(), "test", offload_opts())
+            .await
+            .unwrap();
+        q.enqueue("work", vec![7u8; 256]).await.unwrap();
         let job = q
             .claim("work", Duration::from_secs(30))
             .await
@@ -294,11 +289,13 @@ mod tests {
             .unwrap();
         let id = job.id.clone();
         q.dead_letter(&job, "permanent").await.unwrap();
+        delete_payload_objects(&store).await;
 
         match q.wait_for_completion(&id).await.unwrap() {
             WaitOutcome::Dead(record) => {
                 assert_eq!(record.id, id);
                 assert_eq!(record.status, JobStatus::Dead);
+                assert_eq!(record.last_error.as_deref(), Some("permanent"));
             }
             other => panic!("expected Dead(record), got {other:?}"),
         }
@@ -337,9 +334,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_wait_for_completion_delivers_offloaded_payloads_inline() {
+    async fn test_wait_for_completion_delivers_the_stored_record_of_an_offloaded_job() {
         // Covers the three settlements that hold a stored record: ack, worker
         // dead-letter and reaper dead-letter.
+        fn assert_stored(record: &JobRecord) {
+            assert!(matches!(record.payload, Payload::Offloaded(_)));
+        }
+
         let clock = Arc::new(MockClock::new(1_000_000));
         let opts = OpenOptions {
             reaper_interval: Duration::from_secs(3600),
@@ -364,10 +365,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(job.payload_ref.is_some());
         q.ack(&job).await.unwrap();
         match waiter.await.unwrap() {
-            WaitOutcome::Done(record) => assert_eq!(record.payload, payload),
+            WaitOutcome::Done(record) => assert_stored(&record),
             other => panic!("expected Done(record), got {other:?}"),
         }
 
@@ -382,7 +382,7 @@ mod tests {
             .unwrap();
         q.dead_letter(&job, "permanent").await.unwrap();
         match waiter.await.unwrap() {
-            WaitOutcome::Dead(record) => assert_eq!(record.payload, payload),
+            WaitOutcome::Dead(record) => assert_stored(&record),
             other => panic!("expected Dead(record), got {other:?}"),
         }
 
@@ -400,7 +400,7 @@ mod tests {
         q.reap_now().await.unwrap();
         match waiter.await.unwrap() {
             WaitOutcome::Dead(record) => {
-                assert_eq!(record.payload, payload);
+                assert_stored(&record);
                 assert_eq!(record.last_error.as_deref(), Some("lease expired"));
             }
             other => panic!("expected Dead(record), got {other:?}"),
@@ -420,51 +420,5 @@ mod tests {
             Some(WaitOutcome::Cancelled)
         ));
         assert!(q.core.completion_waiters.inner_is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_completion_reports_an_ack_that_deletes_the_payload_during_the_read() {
-        let payloads = FaultStore::wrap();
-        let opts = OpenOptions {
-            payload_store: Some(payloads.clone()),
-            ..offload_opts()
-        };
-        let q = Arc::new(
-            Queue::open_with_options(make_store(), "test", opts)
-                .await
-                .unwrap(),
-        );
-        let payload = vec![7u8; 256];
-        let id = q.enqueue("work", payload.clone()).await.unwrap();
-        let job = q
-            .claim("work", Duration::from_secs(10))
-            .await
-            .unwrap()
-            .unwrap();
-
-        // The wait reads the claimed record and stops at the fetch of its
-        // payload. The ack then commits and deletes the object, and stops after
-        // the delete, before it returns.
-        payloads.read_gate.hold_next();
-        let waiter = tokio::spawn({
-            let q = q.clone();
-            async move { q.wait_for_completion(&id).await }
-        });
-        payloads.read_gate.reached().await;
-        payloads.delete_gate.hold_next();
-        let ack = tokio::spawn({
-            let q = q.clone();
-            async move { q.ack(&job).await }
-        });
-        payloads.delete_gate.reached().await;
-        payloads.read_gate.release();
-        let outcome = waiter.await.unwrap().unwrap();
-        payloads.delete_gate.release();
-        ack.await.unwrap().unwrap();
-
-        match outcome {
-            WaitOutcome::Done(record) => assert_eq!(record.payload, payload),
-            other => panic!("expected Done(record), got {other:?}"),
-        }
     }
 }

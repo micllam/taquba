@@ -126,7 +126,7 @@ async fn test_enqueue_and_claim() {
     assert_eq!(job.id, id);
     Ulid::from_string(&id).expect("a generated id is a ULID");
     assert_eq!(job.queue, "email");
-    assert_eq!(job.payload, b"hello");
+    assert_eq!(job.payload, inline(b"hello"));
     assert_eq!(job.status, JobStatus::Claimed);
     assert_eq!(job.attempts, 1);
     assert!(job.claimed_at.is_some());
@@ -251,7 +251,7 @@ async fn test_enqueue_with_duplicate_id_override_rejected() {
         .unwrap()
         .unwrap();
     assert_eq!(job.id, "duplicate-id");
-    assert_eq!(job.payload, b"first");
+    assert_eq!(job.payload, inline(b"first"));
     assert!(
         q.claim("email", Duration::from_secs(30))
             .await
@@ -298,7 +298,7 @@ async fn enqueue_with_effects_with_a_duplicate_id_override_applies_no_effects() 
         .unwrap()
         .unwrap();
     assert_eq!(job.id, "duplicate-kv-id");
-    assert_eq!(job.payload, b"first");
+    assert_eq!(job.payload, inline(b"first"));
 
     q.close().await.unwrap();
 }
@@ -1362,7 +1362,7 @@ async fn enqueue_with_effects_applies_the_effects_with_a_new_job() {
         .unwrap()
         .unwrap();
     assert_eq!(claimed.id, id);
-    assert_eq!(claimed.payload, b"payload");
+    assert_eq!(claimed.payload, inline(b"payload"));
     assert_eq!(
         q.view().kv_get(b"runs/abc").await.unwrap().as_deref(),
         Some(b"submitted".as_slice())
@@ -1724,7 +1724,7 @@ async fn claim_by_id_claims_the_named_pending_job_and_consumes_an_attempt() {
     assert_eq!(claim.id, second);
     assert_eq!(claim.status, JobStatus::Claimed);
     assert_eq!(claim.attempts, 1);
-    assert_eq!(claim.payload, b"second");
+    assert_eq!(claim.payload, inline(b"second"));
     let stats = q.view().stats("q").await.unwrap();
     assert_eq!((stats.pending, stats.claimed), (1, 1));
     // The dedup key is released by the claim.
@@ -1859,5 +1859,5 @@ async fn a_deadline_of_the_maximum_duration_saturates() {
             q.enqueue("q", b"next".to_vec()).await.unwrap();
         }
     );
-    assert_eq!(waited.unwrap().unwrap().payload, b"next");
+    assert_eq!(waited.unwrap().unwrap().payload, inline(b"next"));
 }

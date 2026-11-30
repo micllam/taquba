@@ -9,7 +9,8 @@ use crate::keys::{HEADER_RUN_ID, HEADER_STEP, step_kv_key};
 use crate::runner::{Step, StepError, StepErrorKind, StepOutcome, Trigger};
 use crate::terminal::{CancelOrigin, RunTermination, TerminalStatus};
 use crate::test_util::{
-    advance, fast_options, open_queue, open_queue_at, open_queue_at_with, open_queue_with, rid,
+    advance, delete_payload_objects, fast_options, inline, open_queue, open_queue_at,
+    open_queue_at_with, open_queue_with, rid,
 };
 use crate::view::{RunFilter, WorkflowView};
 use crate::view::{RunState, StepRef};

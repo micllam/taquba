@@ -9,6 +9,11 @@ use crate::txn::Durable;
 /// A held claim on a job: the record as it was delivered, the claim id that
 /// identifies this delivery and the delivery's cancellation token.
 ///
+/// The record is in its stored form, so its [`Payload`](crate::Payload) has the
+/// bytes of an inline payload and the object name of an offloaded payload.
+/// [`QueueView::payload`](crate::QueueView::payload) reads the payload of
+/// either form.
+///
 /// Produced only by the `Queue::claim*` calls, and required by
 /// [`Queue::ack`](crate::Queue::ack),
 /// [`Queue::ack_with`](crate::Queue::ack_with),
@@ -19,8 +24,8 @@ use crate::txn::Durable;
 /// [`QueueView::list_jobs`](crate::QueueView::list_jobs) therefore cannot
 /// settle a delivery the caller does not hold.
 ///
-/// Dereferences to the claimed [`JobRecord`], so a caller reads `claim.payload`
-/// and `claim.id` directly.
+/// Dereferences to the claimed [`JobRecord`], so a caller reads `claim.id` and
+/// `claim.headers` directly.
 ///
 /// Not [`Clone`]: a claim is the sole handle able to settle its delivery. The
 /// record itself is reachable through [`Claim::job`] and [`Claim::into_job`].
@@ -50,10 +55,6 @@ impl StagedClaim {
 
     pub(crate) fn job(&self) -> &JobRecord {
         &self.job
-    }
-
-    pub(crate) fn job_mut(&mut self) -> &mut JobRecord {
-        &mut self.job
     }
 
     /// The claim for delivery to a worker, once `_durable` shows that the

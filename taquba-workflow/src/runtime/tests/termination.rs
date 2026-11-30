@@ -195,7 +195,7 @@ async fn a_result_written_by_a_settlement_that_did_not_commit_is_not_reported() 
     // does not commit, and the queue dead-letters the step.
     runtime
         .inner
-        .process_step(&claim, &LeaseHandle::detached())
+        .process_step(&claim, inline(&claim), &LeaseHandle::detached())
         .await
         .unwrap();
     let memos = &runtime.inner.core.memo_store;
@@ -239,7 +239,7 @@ async fn settled_success(result: &[u8]) -> (WorkflowRuntime<FixedRunner>, String
         .unwrap();
     let effects = runtime
         .inner
-        .process_step(&claim, &LeaseHandle::detached())
+        .process_step(&claim, inline(&claim), &LeaseHandle::detached())
         .await
         .unwrap();
     queue.ack_with(&claim, effects).await.unwrap();
@@ -443,7 +443,7 @@ async fn only_the_committed_outcome_is_reported() {
     // but the effects are dropped, as when the settlement loses the claim.
     let _ = runtime
         .inner
-        .process_step(&job, &queue.lease_handle(&job))
+        .process_step(&job, inline(&job), &queue.lease_handle(&job))
         .await
         .unwrap();
 
@@ -454,7 +454,7 @@ async fn only_the_committed_outcome_is_reported() {
         let queue = queue.clone();
         tokio::spawn(async move {
             let effects = inner
-                .process_step(&job, &queue.lease_handle(&job))
+                .process_step(&job, inline(&job), &queue.lease_handle(&job))
                 .await
                 .unwrap();
             queue.ack_with(&job, effects).await.unwrap();
@@ -512,7 +512,7 @@ async fn staged_hook_effects_commit_on_every_termination_path() {
         .unwrap();
     let effects = runtime
         .inner
-        .process_step(&job, &LeaseHandle::detached())
+        .process_step(&job, inline(&job), &LeaseHandle::detached())
         .await
         .unwrap();
     queue.ack_with(&job, effects).await.unwrap();
@@ -612,7 +612,7 @@ async fn the_webhook_hook_delivers_each_termination_in_its_settlement() {
     let [succeeded, failed, runner_cancelled, without_url] = deliveries.try_into().unwrap();
 
     let succeeded = succeeded.expect("the delivery committed with the termination");
-    assert_eq!(succeeded.payload.as_slice(), b"payload");
+    assert_eq!(inline(&succeeded), b"payload");
     assert_eq!(
         succeeded.headers.get("webhook.url").unwrap(),
         "https://example.com/done"
@@ -633,7 +633,7 @@ async fn the_webhook_hook_delivers_each_termination_in_its_settlement() {
     );
 
     let failed = failed.unwrap();
-    assert_eq!(failed.payload.as_slice(), b"rejected");
+    assert_eq!(inline(&failed), b"rejected");
     assert_eq!(
         failed.headers.get("http.Workflow-Run-Id").unwrap(),
         "failed"
@@ -644,7 +644,7 @@ async fn the_webhook_hook_delivers_each_termination_in_its_settlement() {
     );
 
     let runner_cancelled = runner_cancelled.unwrap();
-    assert_eq!(runner_cancelled.payload.as_slice(), b"obsolete");
+    assert_eq!(inline(&runner_cancelled), b"obsolete");
     assert_eq!(
         runner_cancelled
             .headers
@@ -684,7 +684,7 @@ async fn the_webhook_hook_delivers_each_termination_in_its_settlement() {
         .await
         .unwrap()
         .expect("the delivery committed with the removal");
-    assert_eq!(webhook.payload.as_slice(), b"operator");
+    assert_eq!(inline(&webhook), b"operator");
     assert_eq!(
         webhook
             .headers
@@ -722,7 +722,7 @@ async fn submit_and_settle_step_0<R: StepRunner>(
         .unwrap();
     let effects = runtime
         .inner
-        .process_step(&job, &LeaseHandle::detached())
+        .process_step(&job, inline(&job), &LeaseHandle::detached())
         .await
         .unwrap();
     queue.ack_with(&job, effects).await.unwrap();

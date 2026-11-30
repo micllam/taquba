@@ -65,7 +65,7 @@ async fn a_cancellation_survives_a_restart() {
 
     let effects = after
         .inner
-        .process_step(&claim, &queue.lease_handle(&claim))
+        .process_step(&claim, inline(&claim), &queue.lease_handle(&claim))
         .await
         .unwrap();
     queue.ack_with(&claim, effects).await.unwrap();
@@ -112,7 +112,7 @@ async fn a_cancellation_after_the_settlement_read_reaches_the_next_step() {
         .expect("step 0 is claimable");
     let effects = runtime
         .inner
-        .process_step(&step0, &queue.lease_handle(&step0))
+        .process_step(&step0, inline(&step0), &queue.lease_handle(&step0))
         .await
         .unwrap();
     assert_eq!(
@@ -128,7 +128,7 @@ async fn a_cancellation_after_the_settlement_read_reaches_the_next_step() {
         .expect("step 1 is claimable");
     let effects = runtime
         .inner
-        .process_step(&step1, &queue.lease_handle(&step1))
+        .process_step(&step1, inline(&step1), &queue.lease_handle(&step1))
         .await
         .unwrap();
     queue.ack_with(&step1, effects).await.unwrap();
@@ -476,7 +476,7 @@ async fn cancel_reports_not_active_for_a_run_that_terminates_after_the_request_i
 
     let effects = runtime
         .inner
-        .process_step(&claim, &queue.lease_handle(&claim))
+        .process_step(&claim, inline(&claim), &queue.lease_handle(&claim))
         .await
         .unwrap();
     queue.ack_with(&claim, effects).await.unwrap();

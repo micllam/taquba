@@ -206,9 +206,11 @@ pub struct OpenOptions {
     pub liveness_heartbeat: Option<Duration>,
     /// Payload size in bytes above which an enqueued payload is offloaded:
     /// written once as an object in the payload object store, with the record
-    /// storing [`JobRecord::payload_ref`](crate::JobRecord::payload_ref) in
-    /// place of inline bytes. State transitions then rewrite only the small
-    /// record, and claims fetch the payload from the object store. Defaults to
+    /// storing the object's name as
+    /// [`Payload::Offloaded`](crate::Payload::Offloaded) in place of inline
+    /// bytes. State transitions then rewrite only the small record, and
+    /// [`QueueView::payload`](crate::QueueView::payload) and the worker loops
+    /// fetch the payload from the object store. Defaults to
     /// [`DEFAULT_PAYLOAD_OFFLOAD_THRESHOLD`]. `None` disables offloading, and
     /// every payload stays inline regardless of size.
     ///

@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 
 use taquba::object_store::ObjectStore;
 use taquba::{OpenOptions, Queue, QueueConfig};
-use taquba_bencher::{CountingStore, env_var, init_tracing, pct, store_from_env};
+use taquba_bencher::{CountingStore, enqueue_stamp_us, env_var, init_tracing, pct, store_from_env};
 
 /// How often the watcher samples stats for the drain check.
 const WATCHER_TICK: Duration = Duration::from_secs(1);
@@ -173,8 +173,13 @@ async fn run_one(
                     }
                     Ok(jobs) => {
                         for job in &jobs {
-                            let enq_start_us =
-                                u64::from_le_bytes(job.payload[..8].try_into().unwrap());
+                            let enq_start_us = match enqueue_stamp_us(&queue, job).await {
+                                Ok(stamp) => stamp,
+                                Err(e) => {
+                                    eprintln!("worker {worker_idx}: payload error: {e}");
+                                    break 'poll;
+                                }
+                            };
                             let ack_start = Instant::now();
                             if let Err(e) = queue.ack(job).await {
                                 eprintln!("worker {worker_idx}: ack error: {e}");

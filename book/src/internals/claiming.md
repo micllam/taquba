@@ -55,10 +55,10 @@ Claiming is one [transaction](store.md#transactions). It reads jobs from the
 pending space and writes them into the claimed space, so either the whole batch
 is claimed or none of it is.
 
-A claim changes five key spaces, listed in the table under [The claimed
-record](#the-claimed-record). All of the changes commit together. That keeps a
-job from existing in two key spaces at once or in neither. It also keeps the
-index from referring to a key that does not exist.
+A claim changes five key spaces, listed in the table under
+[The claimed record](#the-claimed-record). All of the changes commit together.
+That keeps a job from existing in two key spaces at once or in neither. It also
+keeps the index from referring to a key that does not exist.
 
 The claim transaction sees the pending space as it was when the transaction
 began. A job enqueued, promoted by the scheduler or requeued by the reaper while
@@ -157,6 +157,32 @@ job to `Pending` with the attempt counted, or dead-letters it after its last
 attempt. A job is therefore dead-lettered even when each of its deliveries ends
 the process, such as through an abort or an out-of-memory kill.
 
+### The payload
+
+A claim delivers each record as the store contains it. For a job with an
+[offloaded payload](job-record.md#payload-offload), the record contains the name
+of the payload object and not the payload. The holder of the claim reads the
+payload with [`QueueView::payload`][payload], which fetches the object. A failed
+read does not end the claim.
+
+When the payload store reports the object as missing, the writer's view reads
+the record of the job again. A job without a record of that object is removed,
+and the read returns `None`: the claim has ended. A record that still has the
+object's name fails the read with `Error::PayloadMissing`, which reports an
+external deletion of the object.
+
+`run_worker` and `run_worker_concurrent` read the payload before they call
+`Worker::process`, and they pass it the record and the payload bytes. The loop
+handles a failed read by its cause:
+
+- **A missing payload object.** The loop dead-letters the job at once, because a
+  later attempt reads the same payload path.
+- **A removed job.** The loop continues without a settlement, as after a lost
+  claim.
+- **A failure of the payload store.** The loop ends with the error. At the
+  expiry of the lease, the reaper returns the job to the queue, or dead-letters
+  it with `lease expired` after its last attempt.
+
 ## Settlement
 
 A settlement ends the claim and writes the outcome. `Txn::stage_claim_end`
@@ -197,5 +223,6 @@ retry begins from a fresh snapshot. A settlement that fails any of them returns
 it next.
 
 [ClaimLost]: https://docs.rs/taquba/latest/taquba/enum.Error.html#variant.ClaimLost
+[payload]: https://docs.rs/taquba/latest/taquba/struct.QueueView.html#method.payload
 [queue]: https://github.com/micllam/taquba/blob/master/taquba/src/queue.rs
 [txn]: https://github.com/micllam/taquba/blob/master/taquba/src/txn.rs

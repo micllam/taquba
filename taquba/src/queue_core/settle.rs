@@ -51,8 +51,7 @@ impl QueueCore {
         let staged = settled.as_mut().ok().and_then(|(.., staged)| staged.take());
         let results = self.finish_effects(prepared, staged).await;
         let (job, end, _) = settled?;
-        self.finish_claim_end(&job, &end, claim_id, Some(claim))
-            .await;
+        self.finish_claim_end(&job, &end, claim_id).await;
         Ok((job, results))
     }
 

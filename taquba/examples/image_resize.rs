@@ -37,8 +37,13 @@ impl ResizeTask {
 struct ResizeWorker;
 
 impl Worker for ResizeWorker {
-    async fn process(&self, job: &JobRecord, _lease: &LeaseHandle) -> Result<(), WorkerError> {
-        let task = ResizeTask::decode(&job.payload);
+    async fn process(
+        &self,
+        job: &JobRecord,
+        payload: &[u8],
+        _lease: &LeaseHandle,
+    ) -> Result<(), WorkerError> {
+        let task = ResizeTask::decode(payload);
 
         // A real worker calls an image library here. This example simulates the
         // work with a short sleep.

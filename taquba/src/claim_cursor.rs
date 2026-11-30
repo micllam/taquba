@@ -723,7 +723,7 @@ mod tests {
         q.enqueue("work", b"job".to_vec()).await.unwrap();
 
         let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, b"job");
+        assert_eq!(job.payload, inline(b"job"));
         q.ack(&job).await.unwrap();
         q.close().await.unwrap();
     }
@@ -743,7 +743,7 @@ mod tests {
             .unwrap();
 
         let second = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(second.payload, b"second");
+        assert_eq!(second.payload, inline(b"second"));
         q.ack(&second).await.unwrap();
         q.close().await.unwrap();
     }
@@ -859,11 +859,8 @@ mod tests {
 
         let first = q.claim_batch("work", 3, lease).await.unwrap();
         assert_eq!(
-            first
-                .iter()
-                .map(|j| j.payload.as_slice())
-                .collect::<Vec<_>>(),
-            [b"a", b"b", b"c"],
+            first.iter().map(|j| j.payload.clone()).collect::<Vec<_>>(),
+            [inline(b"a"), inline(b"b"), inline(b"c")],
         );
         for job in &first {
             assert_eq!(job.status, JobStatus::Claimed);
@@ -873,10 +870,8 @@ mod tests {
 
         let rest = q.claim_batch("work", 3, lease).await.unwrap();
         assert_eq!(
-            rest.iter()
-                .map(|j| j.payload.as_slice())
-                .collect::<Vec<_>>(),
-            [b"d", b"e"],
+            rest.iter().map(|j| j.payload.clone()).collect::<Vec<_>>(),
+            [inline(b"d"), inline(b"e")],
         );
 
         for job in first.iter().chain(rest.iter()) {
@@ -918,7 +913,7 @@ mod tests {
 
         q.enqueue("work", b"next".to_vec()).await.unwrap();
         let next = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(next.payload, b"next");
+        assert_eq!(next.payload, inline(b"next"));
 
         q.ack(&batch[0]).await.unwrap();
         q.ack(&next).await.unwrap();
@@ -938,7 +933,7 @@ mod tests {
         q.nack(&job, "retry").await.unwrap();
 
         let retried = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(retried.payload, b"job");
+        assert_eq!(retried.payload, inline(b"job"));
         assert_eq!(retried.attempts, 2);
         q.ack(&retried).await.unwrap();
         q.close().await.unwrap();
@@ -979,7 +974,7 @@ mod tests {
         );
 
         let second = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(second.payload, b"second");
+        assert_eq!(second.payload, inline(b"second"));
         q.ack(&second).await.unwrap();
         q.close().await.unwrap();
     }
@@ -1000,7 +995,7 @@ mod tests {
 
         q.enqueue("work", b"revives".to_vec()).await.unwrap();
         let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, b"revives");
+        assert_eq!(job.payload, inline(b"revives"));
         q.ack(&job).await.unwrap();
         q.close().await.unwrap();
     }
@@ -1031,7 +1026,7 @@ mod tests {
         .unwrap();
 
         let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, b"urgent");
+        assert_eq!(job.payload, inline(b"urgent"));
         q.ack(&job).await.unwrap();
         q.close().await.unwrap();
     }
@@ -1065,7 +1060,7 @@ mod tests {
             "the undecodable record is deleted",
         );
         let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, b"only");
+        assert_eq!(job.payload, inline(b"only"));
         q.ack(&job).await.unwrap();
         q.close().await.unwrap();
     }
@@ -1123,10 +1118,10 @@ mod tests {
         .await
         .unwrap();
         let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, b"urgent");
+        assert_eq!(job.payload, inline(b"urgent"));
         q.ack(&job).await.unwrap();
         let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, b"normal-2");
+        assert_eq!(job.payload, inline(b"normal-2"));
         q.ack(&job).await.unwrap();
         q.close().await.unwrap();
     }

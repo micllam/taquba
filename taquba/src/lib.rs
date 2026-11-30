@@ -175,7 +175,7 @@ pub use inbox::{
     DEFAULT_INBOX_INTERVAL, DEFAULT_INBOX_RECORD_RETENTION, DEFAULT_INBOX_TOUCH_POLL_INTERVAL,
     INBOX_UNREADABLE_AFTER, InboxOptions, default_inbox_path,
 };
-pub use job::{JobRecord, JobStatus};
+pub use job::{JobRecord, JobStatus, Payload};
 pub use keys::{MAX_QUEUE_NAME_LEN, QueueName};
 pub use kv::{KvOrder, KvPage, KvRange, MAX_KV_VALUE_SIZE};
 pub use lease::{ClaimFence, LeaseHandle};

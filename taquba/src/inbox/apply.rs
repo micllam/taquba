@@ -3,6 +3,7 @@
 use crate::error::Result;
 use crate::inbox::entry::{CancelEntry, EnqueueEntry, InboxEntry, SignalEntry};
 use crate::inbox::record::{InboxOutcome, InboxRecordHandle, Rejection};
+use crate::job::Payload;
 use crate::queue::EnqueueResult;
 use crate::queue_core::QueueCore;
 use crate::queue_core::control::stage_cancel;
@@ -92,8 +93,10 @@ impl QueueCore {
                 Ok((txn, Attempt::Commit((outcome, staged))))
             })
             .await?;
-        if let Some(removed) = staged.and_then(|staged| self.finish_cancel(staged)) {
-            payload_refs.extend(removed.payload_ref);
+        if let Some(removed) = staged.and_then(|staged| self.finish_cancel(staged))
+            && let Payload::Offloaded(payload_ref) = removed.payload
+        {
+            payload_refs.push(payload_ref);
         }
         Ok(outcome)
     }

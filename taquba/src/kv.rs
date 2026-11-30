@@ -743,7 +743,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(claimed.payload, b"payload");
+        assert_eq!(claimed.payload, inline(b"payload"));
 
         // The user-visible key still reads back fine.
         let v = q

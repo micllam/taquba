@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use taquba::{OpenOptions, Queue, QueueConfig};
-use taquba_bencher::{env_var, init_tracing, pct, store_from_env};
+use taquba_bencher::{enqueue_stamp_us, env_var, init_tracing, pct, store_from_env};
 
 const LIVE_QUEUE: &str = "live";
 const STORM_QUEUE: &str = "storm";
@@ -203,7 +203,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match queue.claim(LIVE_QUEUE, LIVE_LEASE).await {
                     Ok(Some(job)) => {
                         let claim_us = claim_start.elapsed().as_micros() as u64;
-                        let enq_start_us = u64::from_le_bytes(job.payload[..8].try_into().unwrap());
+                        let enq_start_us = match enqueue_stamp_us(&queue, &job).await {
+                            Ok(stamp) => stamp,
+                            Err(e) => {
+                                eprintln!("worker {worker_idx}: payload error: {e}");
+                                break;
+                            }
+                        };
                         if let Err(e) = queue.ack(&job).await {
                             eprintln!("worker {worker_idx}: ack error: {e}");
                             break;

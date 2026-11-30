@@ -45,10 +45,11 @@ struct OrderWorker;
 impl Worker for OrderWorker {
     async fn process_with_effects(
         &self,
-        job: &JobRecord,
+        _job: &JobRecord,
+        payload: &[u8],
         _lease: &LeaseHandle,
     ) -> Result<SettlementEffects, WorkerError> {
-        let order_id = std::str::from_utf8(&job.payload)?.to_string();
+        let order_id = std::str::from_utf8(payload)?.to_string();
         println!("[orders]        processing order {order_id}");
 
         // ... charge the customer, reserve stock and so on ...
@@ -73,10 +74,11 @@ struct ConfirmationWorker;
 impl Worker for ConfirmationWorker {
     async fn process_with_effects(
         &self,
-        job: &JobRecord,
+        _job: &JobRecord,
+        payload: &[u8],
         _lease: &LeaseHandle,
     ) -> Result<SettlementEffects, WorkerError> {
-        let order_id = std::str::from_utf8(&job.payload)?.to_string();
+        let order_id = std::str::from_utf8(payload)?.to_string();
         println!("[confirmations] confirming order {order_id}");
 
         let mut effects = SettlementEffects::default();

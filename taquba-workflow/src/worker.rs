@@ -31,9 +31,10 @@ impl<R: StepRunner + 'static> Worker for StepWorker<R> {
     async fn process_with_effects(
         &self,
         job: &JobRecord,
+        payload: &[u8],
         lease: &LeaseHandle,
     ) -> Result<SettlementEffects, WorkerError> {
-        self.inner.process_step(job, lease).await
+        self.inner.process_step(job, payload, lease).await
     }
 }
 
@@ -287,12 +288,13 @@ pub(crate) struct ExternalCancel {
 }
 
 impl<R: StepRunner> RuntimeInner<R> {
-    /// Process one claimed step job of the runtime's queue. The step runs
-    /// through the runner, or its stored outcome is replayed, and the job is
-    /// settled with the effects of the outcome.
+    /// Process one claimed step job of the runtime's queue, whose payload bytes
+    /// are `payload`. The step runs through the runner, or its stored outcome
+    /// is replayed, and the job is settled with the effects of the outcome.
     pub(crate) async fn process_step(
         &self,
         job: &JobRecord,
+        payload: &[u8],
         lease: &LeaseHandle,
     ) -> Result<SettlementEffects, WorkerError> {
         if let Some(owner) = job.headers.get(HEADER_OWNED) {
@@ -354,13 +356,13 @@ impl<R: StepRunner> RuntimeInner<R> {
                 },
             },
             step_number,
-            payload: job.payload.clone(),
+            payload: payload.to_vec(),
             signal: job.signal.clone(),
         };
 
         let replayed = if self.core.step_output_replay {
             self.core
-                .load_step_output(run_id, step_number, &job.payload)
+                .load_step_output(run_id, step_number, payload)
                 .await
                 .map_err(worker_error)?
         } else {
@@ -418,7 +420,7 @@ impl<R: StepRunner> RuntimeInner<R> {
             && let Ok(ref outcome) = outcome
         {
             self.core
-                .store_step_output(run_id, step_number, &job.payload, outcome, &caller_effects)
+                .store_step_output(run_id, step_number, payload, outcome, &caller_effects)
                 .await
                 .map_err(worker_error)?;
         }

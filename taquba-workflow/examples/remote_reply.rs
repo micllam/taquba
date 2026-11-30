@@ -108,8 +108,13 @@ struct RequestForwarder {
 }
 
 impl Worker for RequestForwarder {
-    async fn process(&self, job: &JobRecord, _lease: &LeaseHandle) -> Result<(), WorkerError> {
-        let payload = String::from_utf8_lossy(&job.payload);
+    async fn process(
+        &self,
+        _job: &JobRecord,
+        payload: &[u8],
+        _lease: &LeaseHandle,
+    ) -> Result<(), WorkerError> {
+        let payload = String::from_utf8_lossy(payload);
         let (wait_id, text) = payload.split_once('\n').ok_or("malformed request")?;
         self.remote
             .send(Request {

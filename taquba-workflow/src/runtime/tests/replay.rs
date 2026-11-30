@@ -36,7 +36,7 @@ async fn step_output_replay_skips_runner_after_crash_before_ack() {
     // nothing is enqueued.
     let _ = runtime
         .inner
-        .process_step(&job, &LeaseHandle::detached())
+        .process_step(&job, inline(&job), &LeaseHandle::detached())
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -45,7 +45,7 @@ async fn step_output_replay_skips_runner_after_crash_before_ack() {
     // without invoking the runner a second time.
     let effects = runtime
         .inner
-        .process_step(&job, &LeaseHandle::detached())
+        .process_step(&job, inline(&job), &LeaseHandle::detached())
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -56,7 +56,7 @@ async fn step_output_replay_skips_runner_after_crash_before_ack() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(next.payload.as_slice(), b"step1-payload");
+    assert_eq!(inline(&next), b"step1-payload");
     assert_eq!(next.headers.get(HEADER_RUN_ID).unwrap(), "replay-run");
     assert_eq!(next.headers.get(HEADER_STEP).unwrap(), "1");
     assert!(
@@ -103,13 +103,13 @@ async fn corrupt_step_output_replay_entry_falls_back_to_runner() {
         .inner
         .core
         .memo_store
-        .put_step_output(&rid("corrupt-run"), 0, &job.payload, b"not msgpack")
+        .put_step_output(&rid("corrupt-run"), 0, inline(&job), b"not msgpack")
         .await
         .unwrap();
 
     runtime
         .inner
-        .process_step(&job, &LeaseHandle::detached())
+        .process_step(&job, inline(&job), &LeaseHandle::detached())
         .await
         .unwrap();
     assert_eq!(
@@ -122,7 +122,7 @@ async fn corrupt_step_output_replay_entry_falls_back_to_runner() {
     // replays it without invoking the runner again.
     runtime
         .inner
-        .process_step(&job, &LeaseHandle::detached())
+        .process_step(&job, inline(&job), &LeaseHandle::detached())
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -188,7 +188,7 @@ async fn a_replayed_terminal_outcome_terminates_the_run_without_the_runner() {
 
         runtime
             .inner
-            .process_step(&job, &LeaseHandle::detached())
+            .process_step(&job, inline(&job), &LeaseHandle::detached())
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -197,7 +197,7 @@ async fn a_replayed_terminal_outcome_terminates_the_run_without_the_runner() {
         // run without invoking the runner again.
         let effects = runtime
             .inner
-            .process_step(&job, &LeaseHandle::detached())
+            .process_step(&job, inline(&job), &LeaseHandle::detached())
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -264,13 +264,13 @@ async fn a_replayed_continue_keeps_the_original_schedule() {
         // ack.
         let _ = runtime
             .inner
-            .process_step(&job, &LeaseHandle::detached())
+            .process_step(&job, inline(&job), &LeaseHandle::detached())
             .await
             .unwrap();
         advance(&clock, Duration::from_secs(20)).await;
         let effects = runtime
             .inner
-            .process_step(&job, &LeaseHandle::detached())
+            .process_step(&job, inline(&job), &LeaseHandle::detached())
             .await
             .unwrap();
         queue.ack_with(&job, effects).await.unwrap();
@@ -347,7 +347,7 @@ async fn a_replayed_step_outcome_restores_its_staged_effects() {
     // between the replay-record write and the settlement.
     let _ = runtime
         .inner
-        .process_step(&job, &LeaseHandle::detached())
+        .process_step(&job, inline(&job), &LeaseHandle::detached())
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -364,7 +364,7 @@ async fn a_replayed_step_outcome_restores_its_staged_effects() {
     // into the settlement without invoking the runner.
     let effects = runtime
         .inner
-        .process_step(&job, &LeaseHandle::detached())
+        .process_step(&job, inline(&job), &LeaseHandle::detached())
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
