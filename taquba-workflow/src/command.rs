@@ -265,7 +265,8 @@ impl CommandWorker {
     }
 
     /// The submissions of `run_id` that are pending, scheduled or claimed on
-    /// `queue`, with their jobs.
+    /// `queue`, with their jobs. The scan skips a job that was removed after
+    /// its listing and a job whose payload object is missing.
     async fn submissions(
         &self,
         queue: &str,
@@ -276,8 +277,14 @@ impl CommandWorker {
         for status in [JobStatus::Pending, JobStatus::Scheduled, JobStatus::Claimed] {
             let mut jobs = std::pin::pin!(view.jobs(queue, status, SCAN_PAGE));
             while let Some(job) = jobs.try_next().await? {
-                if let Some(payload) = job.payload.inline()
-                    && let Ok(Command::Submit(submit)) = decode(payload)
+                let payload = match view.payload(&job).await {
+                    Ok(Some(payload)) => payload,
+                    // A job removed after the scan read its record, or a job
+                    // without its payload object, which never starts a run.
+                    Ok(None) | Err(taquba::Error::PayloadMissing { .. }) => continue,
+                    Err(err) => return Err(err),
+                };
+                if let Ok(Command::Submit(submit)) = decode(&payload)
                     && submit.run_id == *run_id
                 {
                     submissions.push((job, submit));
@@ -320,6 +327,7 @@ mod tests {
 
     use taquba::object_store::ObjectStore;
     use taquba::object_store::memory::InMemory;
+    use taquba::object_store::throttle::{ThrottleConfig, ThrottledStore};
     use taquba::{
         CancelEntry, DEFAULT_INBOX_RECORD_RETENTION, EnqueueResult, InboxOptions, InboxOutcome,
         InboxSender, JobStatus, MockClock, OpenOptions, Queue, QueueConfig,
@@ -695,6 +703,83 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(runtime.status(&rid("run-3")).await.unwrap().is_none());
         let _ = shutdown.send(());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_cancels_the_run_of_a_waiting_submission_with_an_offloaded_payload() {
+        let opts = OpenOptions::default().payload_offload_threshold(Some(64));
+        let (queue, sender, runtime, _clock) = open_with(opts).await;
+        let shutdown = spawn(&runtime);
+        let mut submit = EnqueueEntry::from(Command::Submit(SubmitCommand::new(
+            rid("run-7"),
+            [7u8; 512],
+        )));
+        submit.options.run_at = Some(UNIX_EPOCH + Duration::from_millis(INITIAL + 3_600_000));
+        let cancel = Command::Cancel(CancelCommand {
+            reason: Some("operator".to_string()),
+            ..CancelCommand::new(rid("run-7"))
+        });
+        let submitted = sender.send(CONTROL, submit).await.unwrap();
+        sender
+            .send(CONTROL, EnqueueEntry::from(cancel))
+            .await
+            .unwrap();
+        queue.apply_inbox_now().await.unwrap();
+
+        let mut state = None;
+        for _ in 0..500 {
+            state = runtime.view().command(CONTROL, &submitted).await.unwrap();
+            if state == Some(CommandState::Applied) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state, Some(CommandState::Applied));
+        let end = runtime
+            .view()
+            .terminated_run(&rid("run-7"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.termination.status, TerminalStatus::Cancelled);
+        assert_eq!(end.termination.error.as_deref(), Some("operator"));
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_skips_a_submission_without_its_payload_object_or_removed_after_its_listing() {
+        // A read of a payload object takes ten seconds, so the removal
+        // completes while the scan reads the payload of the first listed job.
+        let throttle = ThrottleConfig {
+            wait_get_per_call: Duration::from_secs(10),
+            ..ThrottleConfig::default()
+        };
+        let payloads: Arc<dyn ObjectStore> =
+            Arc::new(ThrottledStore::new(InMemory::new(), throttle));
+        let opts = OpenOptions::default()
+            .payload_offload_threshold(Some(64))
+            .payload_store(Some(payloads.clone()));
+        let (queue, _sender, runtime, _clock) = open_with(opts).await;
+        let submit = Command::Submit(SubmitCommand::new(rid("run-9"), [7u8; 512]));
+        let payload = EnqueueEntry::from(submit).payload;
+        queue.enqueue(CONTROL, payload.clone()).await.unwrap();
+        delete_payload_objects(&payloads).await;
+        let kept = queue.enqueue(CONTROL, payload.clone()).await.unwrap();
+        let removed = queue.enqueue(CONTROL, payload).await.unwrap();
+
+        let worker = CommandWorker {
+            core: runtime.inner.core.clone(),
+        };
+        let run_id = rid("run-9");
+        let removal = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            queue.cancel(&removed).await.unwrap()
+        };
+        let (found, outcome) = tokio::join!(worker.submissions(CONTROL, &run_id), removal);
+
+        assert_eq!(outcome, taquba::CancelOutcome::Removed);
+        let found: Vec<String> = found.unwrap().into_iter().map(|(job, _)| job.id).collect();
+        assert_eq!(found, [kept]);
     }
 
     #[tokio::test(start_paused = true)]

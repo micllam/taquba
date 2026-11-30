@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `WorkflowView::command` returns the state of a command job whose payload
   object is missing. In 0.16.0 it failed with `Error::Queue` of
   `taquba::Error::PayloadMissing`.
+- A `CancelCommand` for an inactive run cancels the run of a waiting submission
+  whose payload the queue offloaded. In 0.16.0 the command left that submission
+  on the control queue, and the run started when the worker applied it.
 
 ## [0.16.0] - 2026-11-06
 
