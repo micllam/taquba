@@ -1,31 +1,28 @@
 //! The transitions of [`QueueCore`] that write a new job, or commit settlement
 //! effects without a job transition.
 
-use crate::effects::{PreparedEffects, PreparedJob, SettlementEffects};
+use crate::effects::{PreparedEffects, PreparedJob};
 use crate::error::Result;
 use crate::queue::EnqueueResult;
 use crate::queue_core::QueueCore;
-use crate::txn::{Attempt, Durability};
+use crate::txn::{Attempt, Durability, Transition};
 
 impl QueueCore {
-    /// Body of `commit_effects`: the transaction loop over the prepared
-    /// effects.
+    /// Body of `commit_effects`: the transition over the prepared effects.
     pub(crate) async fn commit_effects(
         &self,
-        effects: SettlementEffects,
+        mut prepared: PreparedEffects,
     ) -> Result<Vec<EnqueueResult>> {
-        let prepared = self.prepare_effects(effects).await?;
-        let mut committed = {
-            let prepared = &prepared;
-            self.retry(Durability::Awaited, |mut txn| async move {
-                let staged = self.stage_effects(&mut txn, prepared).await?;
-                Ok((txn, Attempt::Commit(staged)))
+        let offloads = self.offload(prepared.jobs_mut()).await?;
+        let prepared = &prepared;
+        let committed = self
+            .transition(Durability::Awaited, offloads, || async move {
+                let mut txn = self.begin()?;
+                let results = self.stage_effects(&mut txn, prepared).await?;
+                Ok(Attempt::Commit(txn, results))
             })
-            .await
-        };
-        let staged = committed.as_mut().ok().map(std::mem::take);
-        let results = self.finish_effects(prepared, staged).await;
-        committed.map(|_| results.unwrap_or_default())
+            .await?;
+        Ok(committed.into_value())
     }
 
     /// Persist a prepared [`JobRecord`](crate::JobRecord) with its prepared
@@ -38,66 +35,38 @@ impl QueueCore {
     /// [`Error::DuplicateJobId`](crate::Error::DuplicateJobId) if `id_override`
     /// was used and the id is already indexed. Otherwise writes the record, the
     /// job index, the dedup index (when set) and the effects, and returns
-    /// [`EnqueueResult::New`] with the results of the effects' enqueues. Every
-    /// branch ends with [`QueueCore::finish_effects`].
+    /// [`EnqueueResult::New`] with the results of the effects' enqueues.
+    ///
+    /// The count changes of the effects are staged before the job, so a job
+    /// that waits for a count reads the changed count.
     pub(crate) async fn write_job(
         &self,
         mut prepared: PreparedJob,
-        effects: PreparedEffects,
+        mut effects: PreparedEffects,
     ) -> Result<(EnqueueResult, Vec<EnqueueResult>)> {
-        let offloaded = self.payload_store.offload(&mut prepared.job).await;
+        let mut jobs = effects.jobs_mut();
+        jobs.push(&mut prepared.job);
+        let offloads = self.offload(jobs).await?;
         let timer = crate::obs::start();
-        let written = match offloaded {
-            Ok(()) => self.write_job_txn(&prepared, &effects).await,
-            Err(err) => Err(err),
-        };
-        let (outcome, staged) = match written {
-            Ok(Ok((id, staged))) => (Ok(EnqueueResult::New(id)), Some(staged)),
-            Ok(Err(existing)) => (Ok(EnqueueResult::AlreadyEnqueued(existing)), None),
-            Err(err) => (Err(err), None),
-        };
-        self.finish_job_write(&prepared, staged.is_some(), timer)
-            .await;
-        let results = self.finish_effects(effects, staged).await;
-        outcome.map(|outcome| (outcome, results.unwrap_or_default()))
-    }
-
-    /// The transaction loop of [`Self::write_job`], after any payload offload.
-    /// The inner `Ok` is the id of the new job with the enqueue results of the
-    /// effects, and the inner `Err` is the id of the pending or scheduled job
-    /// that a dedup key matched, as `stage_job_writes` reports it.
-    async fn write_job_txn(
-        &self,
-        prepared: &PreparedJob,
-        effects: &PreparedEffects,
-    ) -> Result<std::result::Result<(String, Vec<EnqueueResult>), String>> {
-        self.retry(Durability::Awaited, |mut txn| async move {
-            let id = match self.stage_job_writes(&mut txn, prepared).await? {
-                Ok(id) => id,
-                Err(already_enqueued) => {
-                    return Ok((txn, Attempt::Abort(Err(already_enqueued))));
-                }
-            };
-            let results = self.stage_effects(&mut txn, effects).await?;
-            Ok((txn, Attempt::Commit(Ok((id, results)))))
-        })
-        .await
-    }
-
-    /// Complete the write of `prepared` after its transaction. A new record
-    /// records the enqueue latency from `timer`. Without a new record, after a
-    /// dedup hit or an error, the offloaded payload object is deleted, because
-    /// only a committed record makes it live.
-    pub(crate) async fn finish_job_write(
-        &self,
-        prepared: &PreparedJob,
-        new: bool,
-        timer: crate::obs::Timer,
-    ) {
-        if new {
+        let (prepared, effects) = (&prepared, &effects);
+        let written = self
+            .transition(Durability::Awaited, offloads, || async move {
+                let mut txn = self.begin()?;
+                self.stage_effect_counts(&mut txn, effects).await?;
+                let id = match self.stage_job_writes(&mut txn, prepared).await? {
+                    Ok(id) => id,
+                    Err(existing) => {
+                        let hit = (EnqueueResult::AlreadyEnqueued(existing), Vec::new());
+                        return Ok(Attempt::Abort(hit));
+                    }
+                };
+                let results = self.stage_effect_writes(&mut txn, effects).await?;
+                Ok(Attempt::Commit(txn, (EnqueueResult::New(id), results)))
+            })
+            .await?;
+        if let Transition::Committed(..) = &written {
             crate::obs::enqueue_committed(&prepared.job.queue, timer);
-        } else {
-            self.payload_store.delete_for(&prepared.job).await;
         }
+        Ok(written.into_value())
     }
 }

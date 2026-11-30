@@ -12,7 +12,7 @@ use slatedb::DbTransaction;
 use crate::error::{Error, Result};
 use crate::keys::user_scoped_key;
 use crate::queue::Queue;
-use crate::txn::{Attempt, Durability};
+use crate::txn::{Attempt, Durability, Offloads};
 
 /// Maximum size of a single value in the user KV namespace.
 ///
@@ -201,8 +201,7 @@ impl Queue {
     /// unconditional [`Self::kv_delete`] can delete a newer value than the one
     /// read.
     pub async fn kv_compare_delete(&self, key: &[u8], expected: &[u8]) -> Result<bool> {
-        self.kv_compare_then(key, Some(expected), |txn, scoped| txn.delete(scoped))
-            .await
+        self.kv_compare_then(key, Some(expected), None).await
     }
 
     /// Write a value to the user KV namespace only if its current state matches
@@ -233,30 +232,35 @@ impl Queue {
         value: &[u8],
     ) -> Result<bool> {
         validate_kv_value_size(value)?;
-        self.kv_compare_then(key, expected, |txn, scoped| txn.put(scoped, value))
-            .await
+        self.kv_compare_then(key, expected, Some(value)).await
     }
 
     /// Compare the current state of the user KV key against `expected` (`None`
-    /// requires absence) and, when it matches, stage `write` in the same
-    /// transaction and commit durably. Returns whether the state matched, and
-    /// retries conflicts.
+    /// requires absence) and, when it matches, write `value` or delete the key
+    /// for `None` in the same transaction and commit durably. Returns whether
+    /// the state matched, and retries conflicts.
     async fn kv_compare_then(
         &self,
         key: &[u8],
         expected: Option<&[u8]>,
-        write: impl Fn(&DbTransaction, &[u8]) -> std::result::Result<(), slatedb::Error>,
+        value: Option<&[u8]>,
     ) -> Result<bool> {
-        let (scoped, write) = (&user_scoped_key(key), &write);
-        self.core
-            .retry(Durability::Awaited, |txn| async move {
+        let scoped = &user_scoped_key(key);
+        let scope = &self.core;
+        let matched = scope
+            .transition(Durability::Awaited, Offloads::none(), || async move {
+                let txn = scope.begin()?;
                 if !kv_state_matches(&txn, scoped, expected).await? {
-                    return Ok((txn, Attempt::Abort(false)));
+                    return Ok(Attempt::Abort(false));
                 }
-                write(&txn, scoped)?;
-                Ok((txn, Attempt::Commit(true)))
+                match value {
+                    Some(value) => txn.put(scoped, value)?,
+                    None => txn.delete(scoped)?,
+                }
+                Ok(Attempt::Commit(txn, true))
             })
-            .await
+            .await?;
+        Ok(matched.into_value())
     }
 }
 
@@ -393,15 +397,16 @@ mod tests {
 
         // Each transaction requires the absence of the key the other writes, so
         // both commits would be a write skew.
-        let first = q.core.begin().unwrap();
-        let second = q.core.begin().unwrap();
+        let scope = &q.core;
+        let first = scope.begin().unwrap();
+        let second = scope.begin().unwrap();
         assert!(kv_state_matches(&first, &a, None).await.unwrap());
         assert!(kv_state_matches(&second, &b, None).await.unwrap());
         first.put(&b, b"1").unwrap();
         second.put(&a, b"2").unwrap();
 
-        let first = q.core.commit(first, Durability::Awaited).await.unwrap();
-        let second = q.core.commit(second, Durability::Awaited).await.unwrap();
+        let first = scope.commit(first, Durability::Awaited).await.unwrap();
+        let second = scope.commit(second, Durability::Awaited).await.unwrap();
         assert!(matches!(
             (first, second),
             (Commit::Committed(_), Commit::Conflict)

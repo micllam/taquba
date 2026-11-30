@@ -4,6 +4,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::committer::AtCommit;
+
 /// A lower bound on the times of the live keys of one key space whose keys lead
 /// with the time of their event.
 ///
@@ -27,7 +29,7 @@ impl TimeBound {
     /// Lowers the bound to `at_ms` for a key at that time, after the commit
     /// that writes the key. A scan that ends between a call before the commit
     /// and the commit raises the bound past the key.
-    pub(crate) fn lower(&self, at_ms: u64) {
+    pub(crate) fn lower(&self, _at_commit: &AtCommit, at_ms: u64) {
         self.bound.fetch_min(at_ms, Ordering::SeqCst);
     }
 
@@ -115,7 +117,7 @@ mod tests {
         bound.begin(0, 0).unwrap().complete();
         assert!(bound.begin(5_000, 1_000).is_none());
 
-        bound.lower(1_000);
+        bound.lower(&AtCommit::for_test(), 1_000);
         assert!(bound.begin(1_999, 1_000).is_none());
         let scan = bound.begin(2_000, 1_000).unwrap();
         assert_eq!(scan.from(), 1_000);
@@ -138,7 +140,7 @@ mod tests {
     fn a_dropped_scan_leaves_the_bound_where_it_began() {
         let bound = TimeBound::new();
         bound.begin(0, 0).unwrap().complete();
-        bound.lower(1_000);
+        bound.lower(&AtCommit::for_test(), 1_000);
         let mut scan = bound.begin(2_000, 0).unwrap();
         scan.retain(1_500);
         drop(scan);
@@ -149,7 +151,7 @@ mod tests {
     fn a_lower_call_during_a_scan_is_kept_by_the_completion() {
         let bound = TimeBound::new();
         let mut scan = bound.begin(2_000, 0).unwrap();
-        bound.lower(1_500);
+        bound.lower(&AtCommit::for_test(), 1_500);
         scan.retain(1_800);
         scan.complete();
         assert_eq!(bound.begin(2_000, 0).unwrap().from(), 1_500);

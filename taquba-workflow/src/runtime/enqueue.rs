@@ -91,15 +91,11 @@ impl RuntimeCore {
         self.enqueue_run(&run_id, spec, None, Some(request)).await
     }
 
-    /// Check `spec`'s headers and effects, and return the run id, generated
-    /// when the spec does not include one.
+    /// Check `spec`'s headers and effects, and return its run id.
     fn validate_spec(&self, spec: &RunSpec) -> Result<RunId> {
         check_headers(&spec.options.headers)?;
         check_effects(&spec.effects, &self.queue_name)?;
-        Ok(spec
-            .run_id
-            .clone()
-            .unwrap_or_else(|| RunId::generate(&self.queue)))
+        Ok(spec.run_id.clone())
     }
 
     /// Enqueue step 0 of `run_id` unless the run is known. The run record is

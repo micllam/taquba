@@ -11,7 +11,9 @@
 //! ```no_run
 //! use std::sync::Arc;
 //! use taquba::{Queue, object_store::memory::InMemory};
-//! use taquba_workflow::{RunSpec, Step, StepError, StepOutcome, StepRunner, WorkflowRuntime};
+//! use taquba_workflow::{
+//!     RunId, RunSpec, Step, StepError, StepOutcome, StepRunner, WorkflowRuntime,
+//! };
 //!
 //! struct Summarize;
 //!
@@ -45,10 +47,8 @@
 //!
 //! let worker = runtime.spawn(std::future::pending::<()>());
 //!
-//! let submitted = runtime.submit(RunSpec {
-//!     input: b"a long document".to_vec(),
-//!     ..Default::default()
-//! }).await?;
+//! let spec = RunSpec::new(RunId::new("summary-1")?, b"a long document");
+//! let submitted = runtime.submit(spec).await?;
 //! let run = runtime.wait(&submitted.run_id).await?;
 //! println!("run {} {}", run.run_id, run.termination.status);
 //! worker.shutdown().await?;

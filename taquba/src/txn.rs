@@ -2,22 +2,32 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::ops::Deref;
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use slatedb::{DbTransaction, IsolationLevel, WriteHandle};
-
+use slatedb::{DbTransaction, ErrorKind, IsolationLevel};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::claim::ClaimKey;
+use crate::claim_cursor::ClaimScanStart;
+use crate::committer::AtCommit;
+use crate::completion::CompletionWaiters;
+use crate::durable_log::{DurableEffect, Resolution};
+use crate::effects::PreparedEffects;
 use crate::error::{Error, Result};
 use crate::expiry::ExpiryIndex;
 use crate::history::{AttemptOutcome, JobAttempt, append_attempt};
 use crate::inbox::record::StagedRecord;
-use crate::job::{JobRecord, JobStatus};
+use crate::job::{JobRecord, JobStatus, Payload};
 use crate::keys::{
     KeyTag, QueueName, attempt_history_key, dedup_index_key, inbox_expiry_key, inbox_record_key,
     job_index_key,
 };
+use crate::lease_registry::LeaseRegistry;
+use crate::queue::{EnqueueResult, WaitOutcome};
 use crate::queue_core::QueueCore;
 use crate::stats::update_stats;
 
@@ -33,6 +43,68 @@ pub(crate) struct Txn {
     notes: CommitNotes,
     /// The change of each counter, by queue and state.
     stats: HashMap<(QueueName, JobStatus), i64>,
+    /// The consequences that apply once the commit is durable, which the commit
+    /// passes to the [`DurableLog`](crate::durable_log::DurableLog).
+    effects: Vec<DurableEffect>,
+    /// The payload objects of the offloaded records that the transaction
+    /// inserts. A commit makes these objects live.
+    offloaded: Vec<String>,
+    /// The lease entries of the claims that the transaction stages.
+    staged_leases: StagedLeases,
+    /// The registry of the marks of the terminal transitions.
+    waiters: Arc<CompletionWaiters>,
+}
+
+/// The lease entries of the claims that a [`Txn`] stages, each without an
+/// expiry. A drop removes the entries, so a transaction that does not commit
+/// leaves the lease registry as it found it.
+struct StagedLeases {
+    registry: LeaseRegistry,
+    claims: Vec<ClaimKey>,
+}
+
+impl StagedLeases {
+    /// Keep the entries: the store applied the claims, or it can have applied
+    /// them.
+    fn keep(mut self) {
+        self.claims.clear();
+    }
+}
+
+impl Drop for StagedLeases {
+    fn drop(&mut self) {
+        for claim in &self.claims {
+            self.registry.remove(claim);
+        }
+    }
+}
+
+/// The payload objects that an operation wrote for the records of a transition,
+/// from [`QueueCore::offload`]. [`QueueCore::transition`] deletes each object
+/// that its commit does not make live.
+#[derive(Default)]
+pub(crate) struct Offloads(Vec<String>);
+
+impl Offloads {
+    /// The offloads of an operation that does not write a payload object.
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+
+    /// Record the object `payload_ref`, written for a record.
+    pub(crate) fn push(&mut self, payload_ref: String) {
+        self.0.push(payload_ref);
+    }
+
+    /// Keep the objects of `live`, which a commit wrote into its records.
+    fn keep(&mut self, live: &[String]) {
+        self.0.retain(|payload_ref| !live.contains(payload_ref));
+    }
+
+    /// Take the objects that no record contains.
+    pub(crate) fn take(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.0)
+    }
 }
 
 /// The process state that the writes of a [`Txn`] update.
@@ -41,6 +113,8 @@ struct CommitNotes {
     /// Per queue, the smallest pending key written and the count of pending
     /// records written, for the claim cursor.
     pending: BTreeMap<QueueName, (Vec<u8>, usize)>,
+    /// The scan of a claim transaction, for the claim cursor.
+    claimed_scan: Option<ClaimedScan>,
     /// The earliest `run_at` of a scheduled record written.
     scheduled: Option<u64>,
     /// The earliest `completed_at` of a done record written.
@@ -51,6 +125,22 @@ struct CommitNotes {
     enqueued: Vec<(QueueName, String)>,
     /// The earliest `applied_at` of an inbox record written.
     inbox: Option<u64>,
+    /// The claims that the transaction ends, whose lease entries the commit
+    /// removes.
+    ended_claims: Vec<ClaimKey>,
+    /// The jobs whose cancellation the transaction writes, as their queue and
+    /// id. The commit fires the token of each of their claims.
+    cancelled: Vec<(QueueName, String)>,
+}
+
+/// The scan of a claim transaction: the cursor state that the scan began with
+/// and the last pending key that the transaction claims.
+pub(crate) struct ClaimedScan {
+    pub(crate) queue: QueueName,
+    pub(crate) last_key: Bytes,
+    pub(crate) scan: ClaimScanStart,
+    /// Whether the scan ended without filling the batch.
+    pub(crate) drained: bool,
 }
 
 impl Deref for Txn {
@@ -66,6 +156,9 @@ impl Txn {
     /// counter.
     pub(crate) fn insert_job(&mut self, job: &JobRecord) -> Result<()> {
         self.put_job(&job.stored_key(), job)?;
+        if let Payload::Offloaded(payload_ref) = &job.payload {
+            self.offloaded.push(payload_ref.clone());
+        }
         self.count_move(&job.queue, None, Some(job.status));
         self.notes
             .enqueued
@@ -102,8 +195,14 @@ impl Txn {
     /// its job index entry, its attempt history and, when the job has a dedup
     /// key, the dedup index entry. A `job` in the done state counts a
     /// completion. Every path that removes a job's last record stages it here,
-    /// so the history shares the record's lifetime by construction.
+    /// so the history shares the record's lifetime by construction. The payload
+    /// object of an offloaded record is deleted once the commit is durable.
     pub(crate) fn stage_remove(&mut self, key: &[u8], job: &JobRecord) -> Result<()> {
+        if let Payload::Offloaded(payload_ref) = &job.payload {
+            self.effects.push(DurableEffect::DeleteObject {
+                payload_ref: payload_ref.clone(),
+            });
+        }
         self.txn.delete(key)?;
         self.txn.delete(job_index_key(&job.id))?;
         self.txn.delete(attempt_history_key(&job.id))?;
@@ -113,6 +212,43 @@ impl Txn {
         let completed = (job.status == JobStatus::Done).then_some(JobStatus::Done);
         self.count_move(&job.queue, Some(key_status(key)), completed);
         Ok(())
+    }
+
+    /// Mark the terminal transition of the job `id`, and deliver `outcome` to
+    /// its completion waiters once the commit is durable. A transaction that
+    /// does not become durable ends the mark without a settlement.
+    pub(crate) fn stage_settle(&mut self, id: &str, outcome: WaitOutcome) {
+        let mark = self.waiters.mark(id);
+        self.effects.push(DurableEffect::Settle { mark, outcome });
+    }
+
+    /// Insert the lease entry of the staged claim `claim` with its token
+    /// `cancel`, without an expiry. A cancel that races the commit therefore
+    /// finds the token. The entry is removed when the claim does not commit.
+    /// The lease of `lease` starts once the commit is durable.
+    pub(crate) fn stage_lease(
+        &mut self,
+        claim: ClaimKey,
+        cancel: CancellationToken,
+        lease: Duration,
+    ) {
+        let leases = &mut self.staged_leases;
+        leases.registry.insert_pending(claim.clone(), cancel);
+        leases.claims.push(claim.clone());
+        self.effects
+            .push(DurableEffect::StartLease { claim, lease });
+    }
+
+    /// Note the cancellation of the job `id` of `queue`, written in this
+    /// transaction. The commit fires the token of each claim of the job.
+    pub(crate) fn note_cancelled(&mut self, queue: &QueueName, id: &str) {
+        self.notes.cancelled.push((queue.clone(), id.to_string()));
+    }
+
+    /// Note the scan of this claim transaction. The commit advances the claim
+    /// cursor past the last claimed key.
+    pub(crate) fn note_claim_scan(&mut self, claimed: ClaimedScan) {
+        self.notes.claimed_scan = Some(claimed);
     }
 
     /// Note the entry of `index` at `at_ms`, written in this transaction.
@@ -230,13 +366,18 @@ pub(crate) async fn read_claim(
     txn: &DbTransaction,
     claim: &ClaimKey,
 ) -> Result<(Vec<u8>, JobRecord)> {
+    find_claim(txn, claim).await?.ok_or(Error::ClaimLost)
+}
+
+/// [`read_claim`] with `None` for a claim that has ended.
+async fn find_claim(txn: &DbTransaction, claim: &ClaimKey) -> Result<Option<(Vec<u8>, JobRecord)>> {
     let key = claim.record_key();
     txn.mark_read([&key])?;
     let Some(raw) = txn.get(&key).await? else {
-        return Err(Error::ClaimLost);
+        return Ok(None);
     };
     let job = JobRecord::decode(&key, &raw)?;
-    Ok((key, job))
+    Ok(Some((key, job)))
 }
 
 /// Whether a commit waits for its WAL flush before returning.
@@ -249,43 +390,87 @@ pub(crate) enum Durability {
     Deferred,
 }
 
-/// Outcome of a commit without a storage error.
+/// Outcome of a commit that reached the store. An error of
+/// [`QueueCore::commit`] means that the store did not apply the transaction.
 pub(crate) enum Commit {
     /// The transaction committed, with the state of its WAL flush.
     Committed(Flush),
     /// Another transaction committed a conflicting write, and the caller
-    /// retries against fresh state.
+    /// retries against fresh state. The store did not apply the transaction.
     Conflict,
+    /// The store closed during the commit or before the awaited flush. The
+    /// transaction can be applied, and a final flush can make it durable.
+    Unknown(Error),
 }
 
-/// The WAL flush of a committed transaction, which only [`QueueCore::commit`]
-/// creates. The flush is outstanding while the handle is present. It is
-/// complete when the transaction wrote nothing or its commit awaited the flush.
-pub(crate) struct Flush(Option<WriteHandle>);
+/// The WAL flush of a committed transaction, which only the committer creates
+/// and the durable task resolves. The flush is outstanding while the receiver
+/// is present. It is complete when the transaction wrote nothing or its commit
+/// awaited the flush.
+pub(crate) struct Flush(Option<oneshot::Receiver<Resolution>>);
 
 impl Flush {
-    /// Wait until the writes are durable. Fails with the store's error when the
-    /// store closes first, including a fence by a second writer.
+    /// Wait until the writes are durable, and return the proof. The durable
+    /// task has applied the durable effects of the commit by then. Fails with
+    /// the store's error when the store closes first, including a fence by a
+    /// second writer. The commit can still be durable after that error.
     pub(crate) async fn wait(self) -> Result<Durable> {
-        if let Some(handle) = self.0 {
-            handle.await_durable().await?;
+        let Some(resolution) = self.0 else {
+            return Ok(Durable(()));
+        };
+        match resolution.await {
+            Ok(resolution) => resolution,
+            // The durable task ended with the queue.
+            Err(_) => Err(slatedb::Error::closed(
+                "the queue ended before the commit was durable".to_string(),
+                slatedb::CloseReason::Clean,
+            )
+            .into()),
         }
-        Ok(Durable(()))
     }
 }
 
-/// The proof that the writes of a commit are durable, which only
-/// [`Flush::wait`] creates.
+/// The proof that the writes of a commit are durable, which only the durable
+/// task and a [`Flush`] without a write create.
+#[derive(Debug)]
 pub(crate) struct Durable(());
 
-/// The decision of one attempt of a body run by [`QueueCore::retry`], which the
-/// body returns with its transaction.
-pub(crate) enum Attempt<T> {
+impl Durable {
+    /// The proof of the durable task, for an entry at or below the durable
+    /// sequence number of the store.
+    pub(crate) fn proof() -> Self {
+        Durable(())
+    }
+}
+
+/// The decision of one attempt of a body run by [`QueueCore::transition`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "an attempt lives for one commit, and a boxed transaction adds an allocation to each"
+)]
+pub(crate) enum Attempt<C, A = C> {
     /// Commit the transaction, then return the value.
-    Commit(T),
-    /// Return the value without a commit. Dropping the transaction rolls it
-    /// back.
-    Abort(T),
+    Commit(Txn, C),
+    /// Return the value without a commit. The body drops its transaction, which
+    /// rolls it back.
+    Abort(A),
+}
+
+/// The end of a [`QueueCore::transition`].
+pub(crate) enum Transition<C, A = C> {
+    /// The body committed, with its value and the flush of the commit.
+    Committed(C, Flush),
+    /// The body aborted with this value, without a write.
+    Aborted(A),
+}
+
+impl<T> Transition<T, T> {
+    /// The value of the body, whether it committed or aborted.
+    pub(crate) fn into_value(self) -> T {
+        match self {
+            Self::Committed(value, _) | Self::Aborted(value) => value,
+        }
+    }
 }
 
 impl QueueCore {
@@ -295,83 +480,315 @@ impl QueueCore {
             txn: self.db.begin(IsolationLevel::Snapshot)?,
             notes: CommitNotes::default(),
             stats: HashMap::new(),
+            effects: Vec::new(),
+            offloaded: Vec::new(),
+            staged_leases: StagedLeases {
+                registry: self.lease_registry.clone(),
+                claims: Vec::new(),
+            },
+            waiters: self.completion_waiters.clone(),
         })
     }
 
-    /// Write the counters of `txn` and commit it with `durability`. Once the
-    /// commit returns, update the claim cursor, the time bounds and the enqueue
-    /// counter for the writes of `txn`.
-    pub(crate) async fn commit(&self, txn: Txn, durability: Durability) -> Result<Commit> {
-        let Txn { txn, notes, stats } = txn;
+    /// Commit `txn` through the committer and, for [`Durability::Awaited`],
+    /// wait for the flush of the commit. A caller dropped before the committer
+    /// takes the transaction leaves the store as it was. Once the committer has
+    /// taken it, the commit runs to its end with its consequences, and a
+    /// dropped caller loses only the outcome and the enqueue counter.
+    pub(crate) async fn commit(&self, mut txn: Txn, durability: Durability) -> Result<Commit> {
+        let enqueued = std::mem::take(&mut txn.notes.enqueued);
+        let flush = match self.committer.commit(txn).await? {
+            Commit::Committed(flush) => flush,
+            other => return Ok(other),
+        };
+        count_enqueued(&enqueued);
+        Ok(match durability {
+            Durability::Deferred => Commit::Committed(flush),
+            Durability::Awaited => match flush.wait().await {
+                Ok(_) => Commit::Committed(Flush(None)),
+                Err(e) => Commit::Unknown(e),
+            },
+        })
+    }
+}
+
+impl QueueCore {
+    /// Write the counters of `txn`, commit it and apply its consequences, in
+    /// the committer. The call applies the notes of `txn`: it updates the claim
+    /// cursor and the time bounds for its writes, removes the lease entry of
+    /// each claim that it ended and fires the tokens of each job that it
+    /// cancelled. The durable effects of `txn` then enter the durable log under
+    /// the sequence number of the commit. The call does not have an await point
+    /// after the commit.
+    pub(crate) async fn commit_txn(&self, at_commit: &AtCommit, txn: Txn) -> Result<Commit> {
+        let Txn {
+            txn,
+            notes,
+            stats,
+            effects,
+            offloaded: _,
+            staged_leases,
+            waiters: _,
+        } = txn;
         for ((queue, status), delta) in &stats {
             if *delta != 0 {
                 update_stats(&txn, queue, *status, *delta)?;
             }
         }
+        // A return before the commit, a conflict and a rejection drop
+        // `staged_leases`, which removes the entries of the staged claims. Each
+        // return without a push to the durable log drops `effects`, which ends
+        // each mark without a settlement.
         let handle = match txn.commit().await {
             Ok(handle) => handle,
-            Err(e) if e.kind() == slatedb::ErrorKind::Transaction => return Ok(Commit::Conflict),
-            Err(e) => return Err(e.into()),
-        };
-        let flush = match (handle, durability) {
-            (Some(handle), Durability::Deferred) => Flush(Some(handle)),
-            (Some(handle), Durability::Awaited) => {
-                handle.await_durable().await?;
-                Flush(None)
+            Err(e) => {
+                return match e.kind() {
+                    ErrorKind::Transaction => Ok(Commit::Conflict),
+                    // The store rejects the batch before it applies a write.
+                    // Its writer continues after a refused merge operand and
+                    // ends after an `InvalidClockTick`.
+                    ErrorKind::Invalid => Err(e.into()),
+                    _ => {
+                        staged_leases.keep();
+                        Ok(Commit::Unknown(e.into()))
+                    }
+                };
             }
-            (None, _) => Flush(None),
         };
+        staged_leases.keep();
+        #[cfg(test)]
+        self.durable.panics.hit("committer");
+        for claim in &notes.ended_claims {
+            self.lease_registry.remove(claim);
+        }
+        for (queue, id) in &notes.cancelled {
+            self.lease_registry.cancel(queue, id);
+        }
+        if let Some(claimed) = notes.claimed_scan {
+            let cursor = &self.claim_cursor;
+            cursor.advance(at_commit, &claimed.queue, claimed.last_key, &claimed.scan);
+            if claimed.drained {
+                cursor.mark_empty(&claimed.queue, &claimed.scan);
+            }
+        }
         for (queue, (min_key, count)) in &notes.pending {
             self.claim_cursor
-                .note_pending_inserts(queue, min_key, *count);
+                .note_pending_inserts(at_commit, queue, min_key, *count);
         }
         if let Some(run_at) = notes.scheduled {
-            self.scheduled_bound.lower(run_at);
+            self.scheduled_bound.lower(at_commit, run_at);
         }
         if let Some(completed_at) = notes.done {
-            self.done_bound.lower(completed_at);
+            self.done_bound.lower(at_commit, completed_at);
         }
         for (index, at_ms) in &notes.expiry {
-            index.written(*at_ms);
+            index.written(at_commit, *at_ms);
         }
         if let (Some(applied_at), Some(inbox)) = (notes.inbox, &self.inbox) {
-            inbox.bound.lower(applied_at);
+            inbox.bound.lower(at_commit, applied_at);
         }
-        let mut enqueued: BTreeMap<&QueueName, u64> = BTreeMap::new();
-        for (queue, id) in &notes.enqueued {
-            *enqueued.entry(queue).or_default() += 1;
-            debug!(queue = %queue, job_id = %id, "job enqueued");
+        // The durable effects enter the log after the notes, so the durable
+        // task applies them to the process state that the notes left.
+        Ok(Commit::Committed(match handle {
+            Some(handle) => Flush(Some(self.durable.push(at_commit, handle.seqnum(), effects))),
+            None => {
+                debug_assert!(effects.is_empty(), "a durable effect follows a write");
+                Flush(None)
+            }
+        }))
+    }
+}
+
+/// Count the jobs of `enqueued` in the enqueue counter of their queues.
+fn count_enqueued(enqueued: &[(QueueName, String)]) {
+    let mut counts: BTreeMap<&QueueName, u64> = BTreeMap::new();
+    for (queue, id) in enqueued {
+        *counts.entry(queue).or_default() += 1;
+        debug!(queue = %queue, job_id = %id, "job enqueued");
+    }
+    for (queue, count) in counts {
+        crate::obs::enqueued(queue, count);
+    }
+}
+
+impl Txn {
+    /// The payload objects of the offloaded records that the transaction
+    /// inserts.
+    pub(crate) fn offloaded(&self) -> &[String] {
+        &self.offloaded
+    }
+}
+
+impl QueueCore {
+    /// Offload the oversized payloads of `jobs`, in order, before the
+    /// transaction that writes their records. Returns the objects written,
+    /// which the caller passes to [`Self::transition`]. On a failure the call
+    /// deletes each object that it wrote.
+    pub(crate) async fn offload(&self, jobs: Vec<&mut JobRecord>) -> Result<Offloads> {
+        let mut offloads = Offloads::none();
+        for job in jobs {
+            match self.payload_store.offload(job).await {
+                Ok(Some(payload_ref)) => offloads.push(payload_ref),
+                Ok(None) => {}
+                Err(err) => {
+                    self.payload_store.delete_all(offloads.take()).await;
+                    return Err(err);
+                }
+            }
         }
-        for (queue, count) in enqueued {
-            crate::obs::enqueued(queue, count);
-        }
-        Ok(Commit::Committed(flush))
+        Ok(offloads)
     }
 
-    /// Run `body` against a fresh transaction until its commit does not
-    /// conflict. A [`Commit::Conflict`] begins a new transaction and runs
-    /// `body` again against fresh state. An [`Attempt::Abort`] drops the
-    /// transaction and returns the value. `body` takes the transaction by value
-    /// and returns it with its decision, so its future does not borrow from the
-    /// call and is `Send` wherever its captures are.
-    pub(crate) async fn retry<T, F, Fut>(&self, durability: Durability, body: F) -> Result<T>
+    /// Run `body` until its commit does not conflict, and return its value with
+    /// the flush of the commit. `body` begins a transaction, stages its writes
+    /// and returns the transaction with its decision, so its future does not
+    /// borrow from the call and is `Send` wherever its captures are. A
+    /// [`Commit::Conflict`] runs `body` again against fresh state. An
+    /// [`Attempt::Abort`] ends the call with [`Transition::Aborted`].
+    ///
+    /// `offloads` are the payload objects written for the records of `body`.
+    /// The call ends with one of three outcomes:
+    ///
+    /// - **Committed.** The objects that the commit wrote into its records
+    ///   stay, and the call deletes the others.
+    /// - **Not committed.** After an abort or an error before the commit, the
+    ///   call deletes every object.
+    /// - **Unknown.** After a [`Commit::Unknown`], every object stays, because
+    ///   the record of each can still become durable.
+    ///
+    /// An awaited transition that ends without a commit, by an abort or an
+    /// error of `body`, returns once the state that `body` read is durable.
+    pub(crate) async fn transition<C, A, F, Fut>(
+        &self,
+        durability: Durability,
+        mut offloads: Offloads,
+        body: F,
+    ) -> Result<Transition<C, A>>
     where
-        F: Fn(Txn) -> Fut,
-        Fut: Future<Output = Result<(Txn, Attempt<T>)>>,
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Attempt<C, A>>>,
+    {
+        let ended = self.attempt(durability, &mut offloads, body).await;
+        let unreferenced = offloads.take();
+        if !unreferenced.is_empty() {
+            self.payload_store.delete_all(unreferenced).await;
+        }
+        ended
+    }
+
+    /// Wait, for an awaited transition, until the state of a fresh snapshot is
+    /// durable. The snapshot follows the read of the transition, so its state
+    /// contains what the transition read.
+    pub(crate) async fn await_read(&self, durability: Durability) -> Result<()> {
+        if matches!(durability, Durability::Awaited) {
+            let seq = self.db.begin(IsolationLevel::Snapshot)?.seqnum();
+            self.wait_durable(seq).await?;
+        }
+        Ok(())
+    }
+
+    /// The loop of [`Self::transition`]. On return, `offloads` has the objects
+    /// that no record can contain.
+    async fn attempt<C, A, F, Fut>(
+        &self,
+        durability: Durability,
+        offloads: &mut Offloads,
+        body: F,
+    ) -> Result<Transition<C, A>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Attempt<C, A>>>,
     {
         loop {
-            match body(self.begin()?).await? {
-                (_, Attempt::Abort(value)) => return Ok(value),
-                (txn, Attempt::Commit(value)) => match self.commit(txn, durability).await? {
-                    Commit::Committed(_) => return Ok(value),
-                    Commit::Conflict => {
-                        debug!("transaction conflict, retrying against fresh state");
-                        continue;
-                    }
-                },
+            let attempt = match body().await {
+                Ok(attempt) => attempt,
+                Err(err) => {
+                    self.await_read(durability).await?;
+                    return Err(err);
+                }
+            };
+            let (txn, value) = match attempt {
+                Attempt::Abort(value) => {
+                    self.await_read(durability).await?;
+                    return Ok(Transition::Aborted(value));
+                }
+                Attempt::Commit(txn, value) => (txn, value),
+            };
+            let live = txn.offloaded.clone();
+            match self.commit(txn, durability).await? {
+                Commit::Committed(flush) => {
+                    offloads.keep(&live);
+                    return Ok(Transition::Committed(value, flush));
+                }
+                Commit::Conflict => {
+                    debug!("transaction conflict, retrying against fresh state");
+                }
+                Commit::Unknown(err) => {
+                    offloads.take();
+                    return Err(err);
+                }
             }
         }
     }
+
+    /// End the claim `key` with the transition that `end_for` chooses from the
+    /// stored record and the current time. A terminal transition stages
+    /// `effects` in the same transaction. Returns `None` when the claim has
+    /// ended, without a write.
+    ///
+    /// The record is read inside the transaction, so it includes a change
+    /// committed during the claim, such as the flag of a cancel. The claimed
+    /// key contains the claim id, so a claim that a settlement, the reaper or a
+    /// new claim has ended does not have a record.
+    pub(crate) async fn end_claim<'e>(
+        &self,
+        key: &ClaimKey,
+        durability: Durability,
+        effects: &PreparedEffects,
+        offloads: Offloads,
+        end_for: impl Fn(&JobRecord, u64) -> ClaimEnd<'e>,
+    ) -> Result<Option<(Ended, Flush)>> {
+        let end_for = &end_for;
+        let ended = self
+            .transition(durability, offloads, || async move {
+                let mut txn = self.begin()?;
+                let Some((from, mut job)) = find_claim(&txn, key).await? else {
+                    return Ok(Attempt::Abort(()));
+                };
+                let now = self.now_ms();
+                let end = end_for(&job, now);
+                txn.stage_claim_end(&from, &mut job, &end, now)?;
+                let terminal = end.is_terminal();
+                let results = if terminal {
+                    Some(self.stage_effects(&mut txn, effects).await?)
+                } else {
+                    None
+                };
+                let ended = Ended {
+                    queue: job.queue,
+                    id: job.id,
+                    terminal,
+                    results,
+                };
+                Ok(Attempt::Commit(txn, ended))
+            })
+            .await?;
+        Ok(match ended {
+            Transition::Committed(ended, flush) => Some((ended, flush)),
+            Transition::Aborted(()) => None,
+        })
+    }
+}
+
+/// The committed end of a claim, from [`QueueCore::end_claim`].
+pub(crate) struct Ended {
+    pub(crate) queue: QueueName,
+    pub(crate) id: String,
+    /// Whether the transition ended the job.
+    pub(crate) terminal: bool,
+    /// The enqueue results of the effects, or `None` when the transition was
+    /// not terminal and discarded them.
+    pub(crate) results: Option<Vec<EnqueueResult>>,
 }
 
 /// The transition that ends a claim, chosen by the settling path from the
@@ -409,7 +826,9 @@ impl Txn {
     }
 
     /// Stage the transition that ends the claim of `job`, the claimed record
-    /// stored at `from`. On return `job` is the record as written.
+    /// stored at `from`. On return `job` is the record as written. The commit
+    /// removes the lease entry of the claim. A terminal transition delivers the
+    /// record to the completion waiters of the job once the commit is durable.
     pub(crate) fn stage_claim_end(
         &mut self,
         from: &[u8],
@@ -417,25 +836,29 @@ impl Txn {
         end: &ClaimEnd<'_>,
         now: u64,
     ) -> Result<()> {
+        self.notes.ended_claims.push(ClaimKey::of(job));
         match *end {
             ClaimEnd::Done { keep } => {
                 job.status = JobStatus::Done;
                 job.completed_at = Some(now);
-                if !keep {
-                    return self.stage_remove(from, job);
+                if keep {
+                    append_attempt(
+                        self,
+                        &job.id,
+                        &JobAttempt {
+                            attempt: job.attempts,
+                            claimed_at: job.claimed_at,
+                            recorded_at: now,
+                            outcome: AttemptOutcome::Completed,
+                            error: None,
+                        },
+                    )?;
+                    self.move_job(from, job)?;
+                } else {
+                    self.stage_remove(from, job)?;
                 }
-                append_attempt(
-                    self,
-                    &job.id,
-                    &JobAttempt {
-                        attempt: job.attempts,
-                        claimed_at: job.claimed_at,
-                        recorded_at: now,
-                        outcome: AttemptOutcome::Completed,
-                        error: None,
-                    },
-                )?;
-                self.move_job(from, job)
+                self.stage_settle(&job.id, WaitOutcome::Done(Box::new(job.clone())));
+                Ok(())
             }
             ClaimEnd::Retry {
                 run_at,
@@ -505,6 +928,7 @@ impl Txn {
             },
         )?;
         self.move_job(from, job)?;
+        self.stage_settle(&job.id, WaitOutcome::Dead(Box::new(job.clone())));
         warn!(
             queue = %job.queue,
             job_id = %job.id,
@@ -546,6 +970,88 @@ mod tests {
         assert!(matches!(outcome, Commit::Committed(_)));
         assert!(!core.claim_cursor.known_empty("work"));
 
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_write_with_an_unknown_outcome_keeps_its_payload_object() {
+        let faults = FaultStore::wrap();
+        let store: Arc<dyn ObjectStore> = faults.clone();
+        let q = Queue::open_with_options(store.clone(), "test", offload_opts())
+            .await
+            .unwrap();
+        let q = Arc::new(q);
+
+        faults.wal_put_gate.hold_next();
+        let enqueue = tokio::spawn({
+            let q = q.clone();
+            async move {
+                let opts = EnqueueOptions::default().id_override("job".to_string());
+                q.enqueue_with("work", vec![7u8; 256], opts).await
+            }
+        });
+        faults.wal_put_gate.reached().await;
+        // A close sets its reason before its final flush. The wait of the
+        // enqueue fails, and the store has applied its batch.
+        let close = tokio::spawn({
+            let db = q.core.db.clone();
+            async move { db.close().await }
+        });
+        let enqueued = enqueue.await.unwrap();
+        assert!(matches!(enqueued, Err(Error::Storage(_))), "{enqueued:?}");
+        faults.wal_put_gate.release();
+        close.await.unwrap().unwrap();
+        drop(q);
+
+        // The final flush made the record durable, and its object is in place.
+        let q = Queue::open_with_options(store, "test", offload_opts())
+            .await
+            .unwrap();
+        let job = q.view().get_job("job").await.unwrap();
+        let job = job.expect("the final flush made the record durable");
+        assert_eq!(
+            q.view().payload(&job).await.unwrap().as_deref(),
+            Some(&[7u8; 256][..])
+        );
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_write_that_the_store_rejects_deletes_its_payload_object() {
+        let store = make_store();
+        let q = Queue::open_with_options(store.clone(), "test", offload_opts())
+            .await
+            .unwrap();
+        let scope = &q.core;
+        let mut prepared = scope
+            .prepare_job_record("work", vec![7u8; 256], EnqueueOptions::default())
+            .unwrap();
+        let offloads = scope.offload(vec![&mut prepared.job]).await.unwrap();
+        assert_eq!(object_count(&store, "test-payloads").await, 1);
+
+        let prepared = &prepared;
+        let rejected = scope
+            .transition(Durability::Awaited, offloads, || async move {
+                let mut txn = scope.begin()?;
+                scope.stage_job_writes(&mut txn, prepared).await?.unwrap();
+                // The store rejects two merge operands of a key outside the
+                // merging key spaces with `Invalid`, before it applies a write.
+                let key = crate::keys::user_scoped_key(b"k");
+                txn.merge(&key, b"x")?;
+                txn.merge(&key, b"y")?;
+                Ok(Attempt::<(), ()>::Commit(txn, ()))
+            })
+            .await;
+
+        let Err(Error::Storage(rejection)) = rejected else {
+            panic!("the store committed the batch");
+        };
+        assert_eq!(rejection.kind(), ErrorKind::Invalid, "{rejection}");
+        assert_eq!(object_count(&store, "test-payloads").await, 0);
+        let id = &prepared.job.id;
+        assert!(q.view().get_job(id).await.unwrap().is_none());
+        // The store stays open after the rejection.
+        q.enqueue("work", b"next".to_vec()).await.unwrap();
         q.close().await.unwrap();
     }
 }

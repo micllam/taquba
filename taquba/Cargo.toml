@@ -36,7 +36,7 @@ rmp-serde = "1"
 bytes = { version = "1", features = ["serde"] }
 
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 serde = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }

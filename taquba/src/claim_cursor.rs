@@ -7,6 +7,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::codec::encode;
+use crate::committer::AtCommit;
 use crate::error::Result;
 use crate::keys::{KeyTag, QueueName, cursor_key, parse_cursor_key, tag_prefix};
 use crate::queue_core::QueueCore;
@@ -137,7 +138,13 @@ impl ClaimCursor {
     /// still sort at or below `claimed` (a key equal to `claimed` is a reinsert
     /// of the job the claim took, requeued after its lease expired within the
     /// claim).
-    pub(crate) fn advance(&self, queue: &QueueName, claimed: Bytes, observed: &ClaimScanStart) {
+    pub(crate) fn advance(
+        &self,
+        _at_commit: &AtCommit,
+        queue: &QueueName,
+        claimed: Bytes,
+        observed: &ClaimScanStart,
+    ) {
         let mut map = self.inner.lock().unwrap();
         let s = map.entry(queue.clone()).or_default();
         if s.scan_from != observed.scan_from {
@@ -195,7 +202,13 @@ impl ClaimCursor {
     /// calls this *after* its transaction commits. A call before the commit
     /// lets a concurrent claim scan miss the job and record emptiness at the
     /// already-bumped epoch, and the job then waits for the next insert.
-    pub(crate) fn note_pending_inserts(&self, queue: &QueueName, min_key: &[u8], count: usize) {
+    pub(crate) fn note_pending_inserts(
+        &self,
+        _at_commit: &AtCommit,
+        queue: &QueueName,
+        min_key: &[u8],
+        count: usize,
+    ) {
         let wakeup = {
             let mut map = self.inner.lock().unwrap();
             let s = map.entry(queue.clone()).or_default();
@@ -408,7 +421,12 @@ mod tests {
 
         assert!(state.begin_claim("q").known_empty);
 
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-1", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-1",
+            1,
+        );
         assert!(!state.begin_claim("q").known_empty);
     }
 
@@ -416,7 +434,12 @@ mod tests {
     fn insert_between_begin_and_mark_revokes_emptiness() {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-1", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-1",
+            1,
+        );
         state.mark_empty(&qn("q"), &scan);
 
         assert!(!state.begin_claim("q").known_empty);
@@ -427,6 +450,7 @@ mod tests {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &scan,
@@ -445,18 +469,29 @@ mod tests {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &scan,
         );
 
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-9", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-9",
+            1,
+        );
         assert_eq!(
             state.begin_claim("q").scan_from,
             scan_from(b"pending:q:00000000:job-5", false),
         );
 
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-3", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-3",
+            1,
+        );
         assert_eq!(
             state.begin_claim("q").scan_from,
             scan_from(b"pending:q:00000000:job-3", true),
@@ -468,12 +503,18 @@ mod tests {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &scan,
         );
 
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-5", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-5",
+            1,
+        );
         assert_eq!(
             state.begin_claim("q").scan_from,
             scan_from(b"pending:q:00000000:job-5", true),
@@ -486,7 +527,12 @@ mod tests {
         let scan = state.begin_claim("q");
         state.mark_empty(&qn("q"), &scan);
 
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-1", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-1",
+            1,
+        );
         assert_eq!(
             state.begin_claim("q").scan_from,
             scan_from(b"pending:q:00000000:job-1", true),
@@ -496,7 +542,12 @@ mod tests {
     #[test]
     fn insert_with_unknown_bound_keeps_the_front_scan_fallback() {
         let state = ClaimCursor::new();
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-1", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-1",
+            1,
+        );
         assert!(state.begin_claim("q").scan_from.is_none());
     }
 
@@ -505,6 +556,7 @@ mod tests {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-2"),
             &scan,
@@ -514,8 +566,14 @@ mod tests {
         // commits. It sorts after the bound, so it does not move it, but it
         // sorts below the keys the claim is about to advance past.
         let observed = state.begin_claim("q");
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-3", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-3",
+            1,
+        );
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &observed,
@@ -532,14 +590,21 @@ mod tests {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-2"),
             &scan,
         );
 
         let observed = state.begin_claim("q");
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-3", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-3",
+            1,
+        );
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &observed,
@@ -547,6 +612,7 @@ mod tests {
 
         let observed = state.begin_claim("q");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &observed,
@@ -562,6 +628,7 @@ mod tests {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-2"),
             &scan,
@@ -571,8 +638,14 @@ mod tests {
         // reaper requeues it at its original key before the claim's bound
         // update runs.
         let observed = state.begin_claim("q");
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-5", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-5",
+            1,
+        );
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &observed,
@@ -589,14 +662,21 @@ mod tests {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-2"),
             &scan,
         );
 
         let observed = state.begin_claim("q");
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-9", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-9",
+            1,
+        );
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &observed,
@@ -616,8 +696,14 @@ mod tests {
         // While it runs, a reaper requeue inserts a key that sorts below the
         // keys the claim will advance past.
         let observed = state.begin_claim("q");
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-1", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-1",
+            1,
+        );
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &observed,
@@ -659,7 +745,12 @@ mod tests {
             },
         );
 
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-1", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-1",
+            1,
+        );
         let scan = state.begin_claim("q");
         assert!(!scan.known_empty);
         assert_eq!(scan.scan_from, scan_from(b"pending:q:00000000:job-1", true));
@@ -670,6 +761,7 @@ mod tests {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q1");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q1"),
             Bytes::from_static(b"pending:q1:00000000:job-1"),
             &scan,
@@ -692,14 +784,21 @@ mod tests {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-5"),
             &scan,
         );
 
         let observed = state.begin_claim("q");
-        state.note_pending_inserts(&qn("q"), b"pending:q:00000000:job-3", 1);
+        state.note_pending_inserts(
+            &AtCommit::for_test(),
+            &qn("q"),
+            b"pending:q:00000000:job-3",
+            1,
+        );
         state.advance(
+            &AtCommit::for_test(),
             &qn("q"),
             Bytes::from_static(b"pending:q:00000000:job-7"),
             &observed,

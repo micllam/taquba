@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use taquba::Queue;
 use taquba::object_store::memory::InMemory;
-use taquba_workflow::{RunSpec, Step, StepError, StepOutcome, StepRunner, WorkflowRuntime};
+use taquba_workflow::{RunId, RunSpec, Step, StepError, StepOutcome, StepRunner, WorkflowRuntime};
 
 struct Echo;
 
@@ -33,10 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let worker = runtime.spawn(std::future::pending());
 
     let handle = runtime
-        .submit(RunSpec {
-            input: b"hello, world".to_vec(),
-            ..Default::default()
-        })
+        .submit(RunSpec::new(RunId::new("greeting")?, b"hello, world"))
         .await?;
 
     let run = runtime.wait(&handle.run_id).await?;

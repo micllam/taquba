@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use slatedb::IsolationLevel;
 use slatedb::config::ScanOptions;
-use tracing::{debug, warn};
+use tracing::debug;
 use ulid::Ulid;
 
 use crate::claim::{Claim, ClaimKey, StagedClaim};
@@ -15,7 +15,9 @@ use crate::job::{JobRecord, JobStatus};
 use crate::keys::{QueueName, dedup_index_key, pending_prefix};
 use crate::queue::ClaimOutcome;
 use crate::queue_core::QueueCore;
-use crate::txn::{Commit, Durability, Flush, Txn, get_indexed_job};
+use crate::txn::{
+    Attempt, ClaimedScan, Durability, Flush, Offloads, Transition, Txn, get_indexed_job,
+};
 
 /// Generate a claim id. A ULID's low 64 bits fall inside its 80-bit random
 /// component, so claim ids are distinct across claims of the same job.
@@ -72,13 +74,15 @@ impl QueueCore {
         let prefix = pending_prefix(queue);
         let prefix_bytes = prefix.as_slice();
         let timer = crate::obs::start();
-        loop {
+        // The commit returns before the flush, and the caller waits for the
+        // flush after releasing the claim lock.
+        let attempt = || async move {
             // The scan state (and its pending-insert epoch) is read before the
             // transaction begins, so any insert the snapshot can miss bumps the
             // epoch after this read and revokes the emptiness recorded below.
             let scan = self.claim_cursor.begin_claim(queue);
             if scan.known_empty {
-                return Ok(None);
+                return Ok(Attempt::Abort(()));
             }
             let mut txn = self.begin()?;
 
@@ -134,7 +138,7 @@ impl QueueCore {
                 // without a key establishes that the queue is empty, without a
                 // read of the tombstone band from the front.
                 self.claim_cursor.mark_empty(queue, &scan);
-                return Ok(None);
+                return Ok(Attempt::Abort(()));
             }
 
             let now = self.now_ms();
@@ -149,36 +153,34 @@ impl QueueCore {
                 let job = JobRecord::decode(&kv.key, &kv.value)?;
                 staged.push(self.stage_claim(&mut txn, &kv.key, job, now, lease_duration)?);
             }
-
-            // The commit returns before the flush, and the caller waits for the
-            // flush after releasing the claim lock.
-            match self.commit(txn, Durability::Deferred).await? {
-                Commit::Committed(flush) => {
-                    self.claim_cursor.advance(queue, last_pending_key, &scan);
-                    if drained {
-                        // The scan ran dry inside this snapshot, so nothing is
-                        // left after taking these jobs. Record emptiness so the
-                        // next poll short-circuits. Any insert after the epoch
-                        // read revokes it.
-                        self.claim_cursor.mark_empty(queue, &scan);
-                    }
-                    // The claim histogram measures the claim transaction. The
-                    // flush happens after the claim lock is released and is not
-                    // included.
-                    crate::obs::claimed(queue, staged.len() as u64, timer);
-                    debug!(queue = %queue, count = staged.len(), "jobs claimed");
-                    return Ok(Some((staged, flush)));
-                }
-                Commit::Conflict => {
-                    warn!(queue = %queue, "claim transaction conflict, retrying");
-                    continue;
-                }
-            }
-        }
+            // The commit advances the cursor past the last claimed key. A scan
+            // that ran dry inside this snapshot left nothing after these jobs,
+            // so the commit also records the queue as empty, and any insert
+            // after the epoch read revokes that.
+            txn.note_claim_scan(ClaimedScan {
+                queue: queue.clone(),
+                last_key: last_pending_key,
+                scan,
+                drained,
+            });
+            Ok(Attempt::Commit(txn, staged))
+        };
+        let claimed = self
+            .transition(Durability::Deferred, Offloads::none(), attempt)
+            .await?;
+        let Transition::Committed(staged, flush) = claimed else {
+            return Ok(None);
+        };
+        // The claim histogram measures the claim transaction. The flush happens
+        // after the claim lock is released and is not included.
+        crate::obs::claimed(queue, staged.len() as u64, timer);
+        debug!(queue = %queue, count = staged.len(), "jobs claimed");
+        Ok(Some((staged, flush)))
     }
 
     /// Claim one pending or scheduled job by id. The record of the claim is in
-    /// its stored form, as in [`Self::claim_batch`].
+    /// its stored form, as in [`Self::claim_batch`]. An outcome without a claim
+    /// returns once the state that it read is durable.
     pub(crate) async fn claim_by_id(
         &self,
         id: &str,
@@ -188,28 +190,32 @@ impl QueueCore {
         // The claim lock and the claim cursor are not touched, as in `cancel`:
         // removing a pending key keeps every live key at or after the scan
         // bound, and a concurrent scan claim conflicts on the key.
-        let (staged, flush) = loop {
-            let mut txn = self.begin()?;
-            let Some((_, current_key, job)) = get_indexed_job(&txn, id).await? else {
-                return Ok(ClaimOutcome::NotFound);
-            };
-            if !matches!(job.status, JobStatus::Pending | JobStatus::Scheduled) {
-                return Ok(ClaimOutcome::NotClaimable);
-            }
-            let staged =
-                self.stage_claim(&mut txn, &current_key, job, self.now_ms(), lease_duration)?;
-            match self.commit(txn, Durability::Deferred).await? {
-                Commit::Committed(flush) => {
-                    // The claim histogram measures the claim transaction, as in
-                    // the scan claim.
-                    let queue = &staged.job().queue;
-                    crate::obs::claimed(queue, 1, timer);
-                    debug!(queue = %queue, job_id = %id, "job claimed by id");
-                    break (staged, flush);
+        let claimed = self
+            .transition(Durability::Deferred, Offloads::none(), || async move {
+                let mut txn = self.begin()?;
+                let Some((_, current_key, job)) = get_indexed_job(&txn, id).await? else {
+                    return Ok(Attempt::Abort(ClaimOutcome::NotFound));
+                };
+                if !matches!(job.status, JobStatus::Pending | JobStatus::Scheduled) {
+                    return Ok(Attempt::Abort(ClaimOutcome::NotClaimable));
                 }
-                Commit::Conflict => debug!(job_id = %id, "claim by id conflict, retrying"),
+                let now = self.now_ms();
+                let staged = self.stage_claim(&mut txn, &current_key, job, now, lease_duration)?;
+                Ok(Attempt::Commit(txn, staged))
+            })
+            .await?;
+        let (staged, flush) = match claimed {
+            Transition::Committed(staged, flush) => (staged, flush),
+            Transition::Aborted(outcome) => {
+                self.await_read(Durability::Awaited).await?;
+                return Ok(outcome);
             }
         };
+        // The claim histogram measures the claim transaction, as in the scan
+        // claim.
+        let queue = &staged.job().queue;
+        crate::obs::claimed(queue, 1, timer);
+        debug!(queue = %queue, job_id = %id, "job claimed by id");
         let claim = self
             .deliver(vec![staged], flush)
             .await?
@@ -219,8 +225,9 @@ impl QueueCore {
     }
 
     /// Stage the claim of `job`, read at `key`, in `txn`: the claimed record
-    /// with its attempt counted, the release of its dedup key and a lease that
-    /// expires `lease_duration` after `now`.
+    /// with its attempt counted, the release of its dedup key and a lease entry
+    /// without an expiry. The lease of `lease_duration` starts once the commit
+    /// is durable.
     fn stage_claim(
         &self,
         txn: &mut Txn,
@@ -246,27 +253,23 @@ impl QueueCore {
         if job.cancel_requested {
             cancel.cancel();
         }
-        // Registered before the commit. A claim that fails to commit leaves its
-        // entry, and the reaper drops the entry when due because the claim's
-        // record is absent.
-        self.lease_registry.insert(
-            ClaimKey::of(&job),
-            crate::clock::after(now, lease_duration),
-            cancel.clone(),
-        );
+        txn.stage_lease(ClaimKey::of(&job), cancel.clone(), lease_duration);
         if let Some(dk) = dedup_key_to_release.as_deref() {
             txn.delete(dedup_index_key(&job.queue, dk))?;
         }
         Ok(StagedClaim::new(job, cancel))
     }
 
-    /// Wait for the flush that `staged` committed in, then return the claims
-    /// for delivery. The next open after a crash therefore finds every
-    /// delivered claim and counts its attempt. On a failure the claims have
-    /// already committed in memory: their jobs stay claimed until their leases
-    /// expire and are then redelivered. Their cancel tokens stay registered, so
-    /// a cancel during that window still fires the token and persists the
-    /// request.
+    /// Wait for the flush that `staged` committed in, at which the durable task
+    /// starts the lease of each claim, and return the claims for delivery. The
+    /// next open after a crash therefore finds every delivered claim and counts
+    /// its attempt.
+    ///
+    /// A failed wait means a closed store, or a durable task that has ended or
+    /// panicked. The claims can be applied, and their jobs then stay claimed
+    /// until the next open requeues them. Their lease entries stay without an
+    /// expiry, so the reaper does not examine them, and their cancel tokens
+    /// stay registered.
     async fn deliver(&self, staged: Vec<StagedClaim>, flush: Flush) -> Result<Vec<Claim>> {
         let durable = flush.wait().await?;
         Ok(staged
@@ -280,6 +283,7 @@ impl QueueCore {
 mod tests {
     use super::*;
     use crate::test_util::*;
+    use crate::txn::Commit;
 
     async fn open_at(clock: &MockClock) -> Queue {
         let opts = OpenOptions {
@@ -359,5 +363,126 @@ mod tests {
         assert!(claim.cancel_token().is_cancelled());
 
         q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_does_not_commit_leaves_no_lease_entry() {
+        let q = open_at(&MockClock::new(1_700_000_000_000)).await;
+        let lease = Duration::from_secs(30);
+        let registry = &q.core.lease_registry;
+
+        // The loser of a race conflicts, and the entry of the winner stays.
+        let raced = q.enqueue("work", b"p".to_vec()).await.unwrap();
+        let claim = race(&q, &raced, lease, lease).await;
+        assert_eq!(registry.len(), 1);
+        assert!(q.lease_expiry(&claim).is_some());
+
+        // The store rejects a commit with two merge operands of a key outside
+        // the merging key spaces, and its writer continues.
+        let rejected = q.enqueue("work", b"p".to_vec()).await.unwrap();
+        let scope = &q.core;
+        let mut txn = scope.begin().unwrap();
+        let (_, key, job) = get_indexed_job(&txn, &rejected).await.unwrap().unwrap();
+        scope
+            .stage_claim(&mut txn, &key, job, scope.now_ms(), lease)
+            .unwrap();
+        let stray = crate::keys::user_scoped_key(b"k");
+        txn.merge(&stray, b"x").unwrap();
+        txn.merge(&stray, b"y").unwrap();
+        assert_eq!(registry.len(), 2);
+        assert!(scope.commit(txn, Durability::Deferred).await.is_err());
+        assert_eq!(registry.len(), 1);
+
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_claim_dropped_before_its_commit_changes_nothing() {
+        let q = open_at(&MockClock::new(1_700_000_000_000)).await;
+        let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
+        let queue = QueueName::new("work").unwrap();
+        let lock = q.core.claim_cursor.claim_lock_for(&queue);
+        let guard = lock.lock().await;
+        let taken = q.core.committer.taken();
+        {
+            let mut claim = std::pin::pin!(q.claim("work", Duration::from_secs(30)));
+            assert!(poll_once(claim.as_mut()).is_pending());
+        }
+        drop(guard);
+
+        assert!(q.core.committer.is_idle());
+        assert_eq!(q.core.committer.taken(), taken);
+        let job = q.view().get_job(&id).await.unwrap().unwrap();
+        assert_eq!((job.status, job.attempts), (JobStatus::Pending, 0));
+        assert_eq!(q.core.lease_registry.len(), 0);
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_claim_gets_its_lease_once_its_commit_is_durable() {
+        let clock = MockClock::new(1_700_000_000_000);
+        let faults = FaultStore::wrap();
+        let store: Arc<dyn ObjectStore> = faults.clone();
+        let opts = OpenOptions {
+            clock: Arc::new(clock.clone()),
+            reaper_interval: Duration::from_secs(3600),
+            ..OpenOptions::default()
+        };
+        let q = Queue::open_with_options(store, "test", opts).await.unwrap();
+        let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
+        let lease = Duration::from_secs(10);
+
+        faults.wal_put_gate.hold_next();
+        drop_in_commit(&q, q.claim("work", lease)).await;
+        faults.wal_put_gate.reached().await;
+        let job = q.view().get_job(&id).await.unwrap().unwrap();
+        assert_eq!(q.lease_expiry(&job), None);
+
+        faults.wal_put_gate.release();
+        while q.core.durable.len() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(q.lease_expiry(&job), Some(clock.now_ms() + 10_000));
+        clock.advance(Duration::from_secs(11));
+        q.reap_now().await.unwrap();
+        let job = q.view().get_job(&id).await.unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Pending);
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lease_starts_once_its_claim_is_durable() {
+        let clock = MockClock::new(1_700_000_000_000);
+        let faults = FaultStore::wrap();
+        let store: Arc<dyn ObjectStore> = faults.clone();
+        let opts = OpenOptions {
+            clock: Arc::new(clock.clone()),
+            reaper_interval: Duration::from_secs(3600),
+            ..OpenOptions::default()
+        };
+        let q = Queue::open_with_options(store, "test", opts).await.unwrap();
+        let q = Arc::new(q);
+        let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
+        let lease = Duration::from_secs(10);
+
+        faults.wal_put_gate.hold_next();
+        let claim = tokio::spawn({
+            let q = q.clone();
+            async move { q.claim("work", lease).await }
+        });
+        faults.wal_put_gate.reached().await;
+        // The claim is applied and not delivered. The clock passes the duration
+        // of its lease, and the reaper leaves the claim.
+        clock.advance(Duration::from_secs(20));
+        q.reap_now().await.unwrap();
+        let job = q.view().get_job(&id).await.unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Claimed);
+        assert_eq!(q.lease_expiry(&job), None);
+
+        faults.wal_put_gate.release();
+        let claim = claim.await.unwrap().unwrap().unwrap();
+        assert_eq!(q.lease_expiry(&claim), Some(clock.now_ms() + 10_000));
+        q.ack(&claim).await.unwrap();
+        Arc::into_inner(q).unwrap().close().await.unwrap();
     }
 }

@@ -19,7 +19,7 @@ async fn a_run_dead_lettered_by_the_reaper_is_terminated_by_reconciliation() {
 
     let submitted = runtime
         .submit(RunSpec {
-            run_id: Some(rid("hung")),
+            run_id: rid("hung"),
             input: Vec::new(),
             options: RunOptions {
                 max_attempts_per_step: Some(1),
@@ -29,8 +29,10 @@ async fn a_run_dead_lettered_by_the_reaper_is_terminated_by_reconciliation() {
         })
         .await
         .unwrap();
+    // The lease of the step starts at the flush of its claim.
     for _ in 0..200 {
-        if queue.view().stats("workflow-steps").await.unwrap().claimed == 1 {
+        let step = queue.view().get_job(&submitted.job_id).await.unwrap();
+        if queue.lease_expiry(&step.unwrap()).is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -86,7 +88,7 @@ async fn a_run_dead_lettered_by_the_reaper_is_terminated_by_reconciliation() {
     queue.kv_delete(&run_kv_key(&rid("hung"))).await.unwrap();
     let again = runtime
         .submit(RunSpec {
-            run_id: Some(rid("hung")),
+            run_id: rid("hung"),
             input: Vec::new(),
             ..Default::default()
         })
@@ -109,7 +111,7 @@ async fn a_step_dead_lettered_outside_the_worker_is_waited_for_until_reconciliat
         .unwrap();
     runtime
         .submit(RunSpec {
-            run_id: Some(rid("hung")),
+            run_id: rid("hung"),
             input: Vec::new(),
             ..Default::default()
         })
@@ -188,7 +190,7 @@ async fn the_dead_letter_of_a_step_job_without_its_payload_object_fails_the_run(
         .unwrap();
     let submitted = runtime
         .submit(RunSpec {
-            run_id: Some(rid("big")),
+            run_id: rid("big"),
             input: vec![7u8; 512],
             ..Default::default()
         })

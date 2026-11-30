@@ -60,18 +60,24 @@ pub struct RunOptions {
     pub owner: Option<Owner>,
 }
 
-/// Spec passed to [`WorkflowRuntime::submit`].
-#[derive(Debug, Clone, Default)]
+/// Spec passed to [`WorkflowRuntime::submit`]. [`Self::new`] builds a spec with
+/// the default options and without effects.
+#[derive(Debug, Clone)]
 pub struct RunSpec {
-    /// Caller-supplied run identifier. If `None`, the runtime generates a ULID.
-    /// Re-submitting the same `run_id` while the run is active returns the
-    /// existing job and does not create a duplicate.
+    /// The run identifier, which the caller chooses. Re-submitting the same
+    /// `run_id` while the run is active returns the existing job and does not
+    /// create a duplicate.
     ///
     /// A run id identifies one run until
     /// [`WorkflowRuntimeBuilder::memo_retention`] removes the terminal record
     /// of the run, so a re-submission of a terminated run reports that run.
     /// Without memo retention a run id identifies one run permanently.
-    pub run_id: Option<RunId>,
+    ///
+    /// A submission whose call is dropped before it returns can still start its
+    /// run. A caller that retries a submission after a timeout must therefore
+    /// pass the same `run_id`, and the retry then reports the run of the first
+    /// call.
+    pub run_id: RunId,
     /// Bytes that the runner receives as the first step's payload.
     pub input: Vec<u8>,
     /// The settings of the run's steps.
@@ -91,6 +97,33 @@ pub struct RunSpec {
     /// must not target the queue of the runtime. Values are capped at
     /// [`taquba::MAX_KV_VALUE_SIZE`].
     pub effects: SettlementEffects,
+}
+
+impl RunSpec {
+    /// The spec of the run `run_id` with `input`, the default options and no
+    /// effects. A caller without an identifier of its own can build one from
+    /// [`taquba::Queue::next_job_id`].
+    pub fn new(run_id: RunId, input: impl Into<Vec<u8>>) -> Self {
+        Self {
+            run_id,
+            input: input.into(),
+            options: RunOptions::default(),
+            effects: SettlementEffects::default(),
+        }
+    }
+}
+
+/// A spec with a generated run id and an empty input, for the tests of the
+/// crate.
+#[cfg(test)]
+impl Default for RunSpec {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let run = NEXT.fetch_add(1, Ordering::Relaxed);
+        let run_id = RunId::new(format!("test-run-{run}")).expect("a valid run id");
+        Self::new(run_id, Vec::new())
+    }
 }
 
 /// Outcome of [`WorkflowRuntime::submit`].
@@ -237,6 +270,9 @@ impl<R: StepRunner> WorkflowRuntime<R> {
     ///
     /// The run record catches a duplicate after a restart, and after step 0 has
     /// run.
+    ///
+    /// A call that was dropped before it returned can still start its run, and
+    /// a retry with the same [`RunSpec::run_id`] reports that run.
     pub async fn submit(&self, spec: RunSpec) -> Result<SubmitOutcome> {
         self.inner.core.submit(spec).await
     }

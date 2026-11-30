@@ -18,7 +18,7 @@ async fn step_output_replay_skips_runner_after_crash_before_ack() {
 
     runtime
         .submit(RunSpec {
-            run_id: Some(rid("replay-run")),
+            run_id: rid("replay-run"),
             input: b"input".to_vec(),
             ..Default::default()
         })
@@ -87,7 +87,7 @@ async fn corrupt_step_output_replay_entry_falls_back_to_runner() {
 
     runtime
         .submit(RunSpec {
-            run_id: Some(rid("corrupt-run")),
+            run_id: rid("corrupt-run"),
             input: b"input".to_vec(),
             ..Default::default()
         })
@@ -174,7 +174,7 @@ async fn a_replayed_terminal_outcome_terminates_the_run_without_the_runner() {
 
         runtime
             .submit(RunSpec {
-                run_id: Some(rid("terminal-replay")),
+                run_id: rid("terminal-replay"),
                 input: b"input".to_vec(),
                 ..Default::default()
             })
@@ -248,7 +248,7 @@ async fn a_replayed_continue_keeps_the_original_schedule() {
 
         runtime
             .submit(RunSpec {
-                run_id: Some(rid("delayed-replay")),
+                run_id: rid("delayed-replay"),
                 input: b"input".to_vec(),
                 ..Default::default()
             })
@@ -330,7 +330,7 @@ async fn a_replayed_step_outcome_restores_its_staged_effects() {
     queue.kv_put(b"app/stale", b"old").await.unwrap();
     runtime
         .submit(RunSpec {
-            run_id: Some(rid("replay-effects")),
+            run_id: rid("replay-effects"),
             input: b"input".to_vec(),
             ..Default::default()
         })

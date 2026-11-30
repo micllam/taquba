@@ -6,6 +6,7 @@ use crate::keys::MAX_QUEUE_NAME_LEN;
 use crate::kv::MAX_KV_VALUE_SIZE;
 use crate::options::{PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL};
 use crate::test_util::*;
+use crate::txn::{Attempt, Durability, Offloads};
 use crate::{EnqueueRequest, KvCompare};
 
 #[tokio::test]
@@ -1858,4 +1859,474 @@ async fn a_deadline_of_the_maximum_duration_saturates() {
         }
     );
     assert_eq!(waited.unwrap().unwrap().payload, inline(b"next"));
+}
+
+#[tokio::test]
+async fn a_dropped_ack_settles_its_waiter_and_removes_its_lease_entry_and_its_object() {
+    let store = make_store();
+    let q = Queue::open_with_options(store.clone(), "test", offload_opts())
+        .await
+        .unwrap();
+    let q = Arc::new(q);
+    let id = q.enqueue("work", vec![7u8; 256]).await.unwrap();
+    let lease = Duration::from_secs(30);
+    let claim = q.claim("work", lease).await.unwrap().unwrap();
+    let waiter = tokio::spawn({
+        let (q, id) = (q.clone(), id.clone());
+        async move { q.wait_for_completion(&id).await }
+    });
+    while !q.core.completion_waiters.has_waiter() {
+        tokio::task::yield_now().await;
+    }
+
+    drop_in_commit(&q, q.ack(&claim)).await;
+
+    let waited = waiter.await.unwrap().unwrap();
+    assert!(matches!(waited, WaitOutcome::Done(_)), "{waited:?}");
+    assert_eq!(q.lease_expiry(&claim), None);
+    Arc::into_inner(q).unwrap().close().await.unwrap();
+    assert_eq!(object_count(&store, "test-payloads").await, 0);
+}
+
+#[tokio::test]
+async fn a_dropped_enqueue_notes_its_pending_insert() {
+    let q = Queue::open(make_store(), "test").await.unwrap();
+    let lease = Duration::from_secs(30);
+    // An empty claim marks the queue as empty until the note of an insert.
+    assert!(q.claim("work", lease).await.unwrap().is_none());
+
+    drop_in_commit(&q, q.enqueue("work", b"p".to_vec())).await;
+
+    // The wait ends at the note of the insert, long before its bound.
+    let waited = q.claim_with_wait("work", lease, Duration::from_secs(60));
+    assert!(waited.await.unwrap().is_some());
+    q.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_waits_for_a_write_whose_caller_dropped_it() {
+    let store = make_store();
+    let q = Queue::open(store.clone(), "test").await.unwrap();
+    drop_in_commit(&q, q.enqueue("work", b"p".to_vec())).await;
+    q.close().await.unwrap();
+
+    let q = Queue::open(store, "test").await.unwrap();
+    assert_eq!(q.view().stats("work").await.unwrap().pending, 1);
+    q.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_write_dropped_before_the_committer_takes_it_leaves_no_record_and_no_object() {
+    let store = make_store();
+    let q = Queue::open_with_options(store.clone(), "test", offload_opts())
+        .await
+        .unwrap();
+    let taken = q.core.committer.taken();
+    {
+        // The test runtime has a single thread, so the committer cannot take
+        // the request until the test yields.
+        let mut enqueue = std::pin::pin!(q.enqueue("work", vec![7u8; 256]));
+        while q.core.committer.queued() == 0 {
+            assert!(poll_once(enqueue.as_mut()).is_pending());
+        }
+    }
+    while !q.core.committer.is_idle() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(q.core.committer.taken(), taken);
+    q.close().await.unwrap();
+    assert_eq!(object_count(&store, "test-payloads").await, 0);
+
+    let q = Queue::open(store, "test").await.unwrap();
+    assert_eq!(q.view().stats("work").await.unwrap().pending, 0);
+    q.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_panic_in_the_committer_closes_the_queue_and_a_reopen_claims_the_committed_job() {
+    let store = make_store();
+    let q = Queue::open(store.clone(), "test").await.unwrap();
+    let lease = Duration::from_secs(30);
+    // An empty claim marks the queue as empty until the note of an insert, so
+    // the panic leaves the job unclaimable in this process.
+    assert!(q.claim("work", lease).await.unwrap().is_none());
+
+    q.core.durable.panics.arm("committer");
+    assert!(q.enqueue("work", b"p".to_vec()).await.is_err());
+    assert!(q.enqueue("work", b"q".to_vec()).await.is_err());
+    assert!(q.claim("work", lease).await.is_err());
+    assert!(q.close().await.is_err());
+
+    let q = Queue::open(store, "test").await.unwrap();
+    let claim = q.claim("work", lease).await.unwrap().unwrap();
+    assert_eq!(claim.payload, inline(b"p"));
+    q.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_panic_in_the_durable_task_fails_each_wait_and_keeps_each_acknowledged_write() {
+    let store = make_store();
+    let q = Queue::open(store.clone(), "test").await.unwrap();
+    let acknowledged = q.enqueue("work", b"p".to_vec()).await.unwrap();
+
+    q.core.durable.panics.arm("durable task");
+    let waited = tokio::time::timeout(Duration::from_secs(5), q.enqueue("work", b"q".to_vec()));
+    assert!(waited.await.expect("the enqueue returns").is_err());
+    let later = tokio::time::timeout(Duration::from_secs(5), q.enqueue("work", b"r".to_vec()));
+    assert!(later.await.expect("the enqueue returns").is_err());
+    assert!(q.close().await.is_err());
+
+    let q = Queue::open(store, "test").await.unwrap();
+    assert!(q.view().get_job(&acknowledged).await.unwrap().is_some());
+    q.close().await.unwrap();
+}
+
+#[test]
+fn a_claim_whose_runtime_shuts_down_during_its_commit_gets_its_lease() {
+    let open = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let q = open.block_on(Queue::open(make_store(), "test")).unwrap();
+    let id = open.block_on(q.enqueue("work", b"p".to_vec())).unwrap();
+
+    let caller = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    caller.block_on(async {
+        let taken = q.core.committer.taken();
+        let mut claim = std::pin::pin!(q.claim("work", Duration::from_secs(30)));
+        while q.core.committer.taken() == taken {
+            assert!(poll_once(claim.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+    });
+    drop(caller);
+
+    open.block_on(async {
+        while !q.core.committer.is_idle() || q.core.durable.len() > 0 {
+            tokio::task::yield_now().await;
+        }
+        let job = q.view().get_job(&id).await.unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Claimed);
+        assert!(q.lease_expiry(&job).is_some());
+    });
+    open.block_on(q.close()).unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_queue_ends_its_committer() {
+    let faults = FaultStore::wrap();
+    let store: Arc<dyn ObjectStore> = faults.clone();
+    let q = Queue::open(store.clone(), "test").await.unwrap();
+    let core = Arc::downgrade(&q.core);
+
+    // The enqueue is waiting for a flush that the gate stops.
+    faults.wal_put_gate.hold_next();
+    {
+        let mut enqueue = std::pin::pin!(q.enqueue("work", b"p".to_vec()));
+        assert!(poll_once(enqueue.as_mut()).is_pending());
+        faults.wal_put_gate.reached().await;
+    }
+    let copy = crash_copy(&store).await;
+
+    // Each task of the queue has ended once the core is dropped.
+    drop(q);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the tasks of the queue end");
+    faults.wal_put_gate.release();
+
+    let q = Queue::open(copy, "test").await.unwrap();
+    assert_eq!(q.view().stats("work").await.unwrap().pending, 0);
+    q.close().await.unwrap();
+}
+
+/// A store whose WAL puts the test can stop, with its gates.
+fn gated_store() -> (Arc<FaultStore>, Arc<dyn ObjectStore>) {
+    let faults = FaultStore::wrap();
+    let store: Arc<dyn ObjectStore> = faults.clone();
+    (faults, store)
+}
+
+#[tokio::test]
+async fn a_dedup_hit_returns_once_the_job_is_durable() {
+    let (faults, store) = gated_store();
+    let q = Arc::new(Queue::open(store.clone(), "test").await.unwrap());
+    let opts = || EnqueueOptions::default().dedup_key("k".to_string());
+
+    // The gate stops the flush of the first enqueue, and the second enqueue
+    // hits its dedup key.
+    faults.wal_put_gate.hold_next();
+    let first = tokio::spawn({
+        let q = q.clone();
+        async move { q.enqueue_with("work", b"p".to_vec(), opts()).await }
+    });
+    faults.wal_put_gate.reached().await;
+    let second = tokio::spawn({
+        let q = q.clone();
+        async move { q.enqueue_with("work", b"p".to_vec(), opts()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!first.is_finished() && !second.is_finished());
+    faults.wal_put_gate.release();
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(second.await.unwrap().unwrap(), first);
+
+    let q = Queue::open(crash_copy(&store).await, "test").await.unwrap();
+    assert!(q.view().get_job(&first).await.unwrap().is_some());
+    q.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_duplicate_job_id_is_reported_once_the_job_is_durable() {
+    let (faults, store) = gated_store();
+    let q = Arc::new(Queue::open(store.clone(), "test").await.unwrap());
+    let opts = || EnqueueOptions {
+        id_override: Some("fixed".to_string()),
+        ..EnqueueOptions::default()
+    };
+
+    faults.wal_put_gate.hold_next();
+    let first = tokio::spawn({
+        let q = q.clone();
+        async move { q.enqueue_with("work", b"p".to_vec(), opts()).await }
+    });
+    faults.wal_put_gate.reached().await;
+    let second = tokio::spawn({
+        let q = q.clone();
+        async move { q.enqueue_with("work", b"p".to_vec(), opts()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!first.is_finished() && !second.is_finished());
+    faults.wal_put_gate.release();
+    first.await.unwrap().unwrap();
+    let duplicate = second.await.unwrap();
+    assert!(
+        matches!(duplicate, Err(Error::DuplicateJobId { .. })),
+        "{duplicate:?}"
+    );
+
+    let q = Queue::open(crash_copy(&store).await, "test").await.unwrap();
+    assert!(q.view().get_job("fixed").await.unwrap().is_some());
+    q.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancel_reports_not_found_once_the_ack_is_durable() {
+    let (faults, store) = gated_store();
+    let q = Arc::new(Queue::open(store.clone(), "test").await.unwrap());
+    let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
+    let claim = q.claim("work", Duration::from_secs(30)).await;
+    let claim = claim.unwrap().unwrap();
+
+    // The gate stops the flush of the ack, and the cancel reads the removed
+    // record.
+    faults.wal_put_gate.hold_next();
+    let ack = tokio::spawn({
+        let q = q.clone();
+        async move { q.ack(&claim).await }
+    });
+    faults.wal_put_gate.reached().await;
+    let cancel = tokio::spawn({
+        let (q, id) = (q.clone(), id.clone());
+        async move { q.cancel(&id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!ack.is_finished() && !cancel.is_finished());
+    faults.wal_put_gate.release();
+    ack.await.unwrap().unwrap();
+    assert_eq!(cancel.await.unwrap().unwrap(), CancelOutcome::NotFound);
+
+    let q = Queue::open(crash_copy(&store).await, "test").await.unwrap();
+    assert!(q.view().get_job(&id).await.unwrap().is_none());
+    q.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_claim_by_id_reports_not_found_once_the_ack_is_durable() {
+    let (faults, store) = gated_store();
+    let q = Arc::new(Queue::open(store.clone(), "test").await.unwrap());
+    let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
+    let claim = q.claim("work", Duration::from_secs(30)).await;
+    let claim = claim.unwrap().unwrap();
+
+    // The gate stops the flush of the ack, and the claim by id reads the
+    // removed record.
+    faults.wal_put_gate.hold_next();
+    let ack = tokio::spawn({
+        let q = q.clone();
+        async move { q.ack(&claim).await }
+    });
+    faults.wal_put_gate.reached().await;
+    let claim_by_id = tokio::spawn({
+        let (q, id) = (q.clone(), id.clone());
+        async move { q.claim_by_id(&id, Duration::from_secs(30)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!ack.is_finished() && !claim_by_id.is_finished());
+    faults.wal_put_gate.release();
+    ack.await.unwrap().unwrap();
+    let outcome = claim_by_id.await.unwrap().unwrap();
+    assert!(matches!(outcome, ClaimOutcome::NotFound), "{outcome:?}");
+
+    let q = Queue::open(crash_copy(&store).await, "test").await.unwrap();
+    assert!(q.view().get_job(&id).await.unwrap().is_none());
+    q.close().await.unwrap();
+}
+
+/// Spawn a wait for the completion of `id` and return it once it is waiting.
+async fn waiting(q: &Arc<Queue>, id: &str) -> tokio::task::JoinHandle<Result<WaitOutcome>> {
+    let wait = tokio::spawn({
+        let (q, id) = (q.clone(), id.to_string());
+        async move { q.wait_for_completion(&id).await }
+    });
+    while !q.core.completion_waiters.has_waiter() {
+        tokio::task::yield_now().await;
+    }
+    wait
+}
+
+#[tokio::test]
+async fn a_wait_on_a_pending_job_fails_at_a_store_close() {
+    let q = Arc::new(Queue::open(make_store(), "test").await.unwrap());
+    let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
+    let wait = waiting(&q, &id).await;
+
+    q.core.db.close().await.unwrap();
+    let waited = tokio::time::timeout(Duration::from_secs(5), wait).await;
+    let waited = waited.expect("the wait returns").unwrap();
+    assert!(matches!(waited, Err(Error::Storage(_))), "{waited:?}");
+    assert!(q.wait_for_completion(&id).await.is_err());
+}
+
+#[tokio::test]
+async fn a_wait_on_a_pending_job_fails_at_a_panic_of_the_committer() {
+    let q = Arc::new(Queue::open(make_store(), "test").await.unwrap());
+    let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
+    let wait = waiting(&q, &id).await;
+
+    q.core.durable.panics.arm("committer");
+    assert!(q.enqueue("work", b"q".to_vec()).await.is_err());
+    let waited = tokio::time::timeout(Duration::from_secs(5), wait).await;
+    let waited = waited.expect("the wait returns").unwrap();
+    assert!(matches!(waited, Err(Error::Storage(_))), "{waited:?}");
+}
+
+#[tokio::test]
+async fn a_panic_of_the_durable_task_ends_the_claims_and_refuses_writes_during_the_final_flush() {
+    let (faults, store) = gated_store();
+    let q = Arc::new(Queue::open(store.clone(), "test").await.unwrap());
+    q.enqueue("work", b"p".to_vec()).await.unwrap();
+    let claim = q.claim("work", Duration::from_secs(30)).await;
+    let claim = claim.unwrap().unwrap();
+
+    // The durable task panics at the entry of the first enqueue. The second
+    // enqueue commits after it, so the flush of the close has a WAL object,
+    // which the gate stops, as an outage does.
+    q.core.durable.panics.arm("durable task");
+    faults.wal_put_gate.hold_next();
+    let enqueue = |payload: &'static [u8]| {
+        let q = q.clone();
+        tokio::spawn(async move { q.enqueue("work", payload.to_vec()).await })
+    };
+    let first = enqueue(b"q");
+    faults.wal_put_gate.reached().await;
+    let second = enqueue(b"r");
+    while q.core.durable.len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    faults.wal_put_gate.hold_next();
+    faults.wal_put_gate.release();
+    faults.wal_put_gate.reached().await;
+    assert!(first.await.unwrap().is_err());
+    assert!(second.await.unwrap().is_err());
+
+    // The gate stops the final flush of the close, which follows the close
+    // reason.
+    let ended = tokio::time::timeout(Duration::from_secs(5), q.store_closed()).await;
+    ended.expect("the queue ends during the final flush");
+    assert!(claim.cancel_token().is_cancelled());
+    let late = EnqueueOptions::default().id_override("late".to_string());
+    let refused = q.enqueue_with("work", b"s".to_vec(), late);
+    let refused = tokio::time::timeout(Duration::from_secs(5), refused).await;
+    assert!(refused.expect("the store refuses the write").is_err());
+
+    // The final flush completes, and the store does not contain the refused
+    // write.
+    faults.wal_put_gate.release();
+    assert!(Arc::into_inner(q).unwrap().close().await.is_err());
+    let q = Queue::open(store, "test").await.unwrap();
+    assert!(q.view().get_job("late").await.unwrap().is_none());
+    q.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_awaited_commit_of_a_background_task_fails_after_a_queue_drop() {
+    let (faults, store) = gated_store();
+    let q = Queue::open(store, "test").await.unwrap();
+    let core = q.core.clone();
+    let weak = Arc::downgrade(&q.core);
+
+    // The commit of a task that keeps a reference to the core, as the inbox
+    // task does, is waiting for a flush that the gate stops.
+    faults.wal_put_gate.hold_next();
+    let task = tokio::spawn(async move {
+        let core = &core;
+        core.transition(Durability::Awaited, Offloads::none(), || async move {
+            let txn = core.begin()?;
+            txn.put(crate::keys::user_scoped_key(b"k"), b"v")?;
+            Ok(Attempt::<(), ()>::Commit(txn, ()))
+        })
+        .await
+        .map(|_| ())
+    });
+    faults.wal_put_gate.reached().await;
+    drop(q);
+    faults.wal_put_gate.release();
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+    assert!(ended.expect("the commit returns").unwrap().is_err());
+    assert_eq!(weak.strong_count(), 0);
+}
+
+#[test]
+fn an_awaited_write_fails_after_the_runtime_of_the_open_shuts_down() {
+    let open = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (faults, store) = gated_store();
+    let q = Arc::new(open.block_on(Queue::open(store, "test")).unwrap());
+
+    let caller = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    faults.wal_put_gate.hold_next();
+    let mut enqueue = caller.spawn({
+        let q = q.clone();
+        async move { q.enqueue("work", b"p".to_vec()).await }
+    });
+    caller.block_on(faults.wal_put_gate.reached());
+    open.shutdown_background();
+    faults.wal_put_gate.release();
+
+    caller.block_on(async {
+        let bound = Duration::from_secs(5);
+        let ended = tokio::time::timeout(bound, &mut enqueue).await;
+        assert!(ended.expect("the enqueue returns").unwrap().is_err());
+        // The close panics in SlateDB, as the doc of `Queue` states.
+        let q = Arc::into_inner(q).unwrap();
+        let closed = tokio::time::timeout(bound, tokio::spawn(q.close())).await;
+        assert!(closed.expect("the close ends").is_err_and(|e| e.is_panic()));
+    });
 }

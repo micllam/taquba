@@ -9,7 +9,7 @@ async fn a_duplicate_submit_is_idempotent_drops_its_effects_and_rejects_a_change
     // No worker loop runs, so the step stays queued and the run is active for
     // every later submit.
     let spec = |input: &[u8], key: &[u8]| RunSpec {
-        run_id: Some(rid("fixed-id")),
+        run_id: rid("fixed-id"),
         input: input.to_vec(),
         effects: SettlementEffects::default().kv_put(key, b"1"),
         ..Default::default()
@@ -53,7 +53,7 @@ async fn a_duplicate_known_only_from_the_durable_record_reports_the_current_job(
     let shutdown = spawn_runtime(first.clone());
     let submitted = first
         .submit(RunSpec {
-            run_id: Some(rid("durable")),
+            run_id: rid("durable"),
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -79,7 +79,7 @@ async fn a_duplicate_known_only_from_the_durable_record_reports_the_current_job(
         .unwrap();
     let duplicate = second
         .submit(RunSpec {
-            run_id: Some(rid("durable")),
+            run_id: rid("durable"),
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -161,7 +161,7 @@ async fn concurrent_submits_of_one_run_admit_one_and_reject_a_changed_input() {
         .build()
         .unwrap();
     let spec = |input: &[u8]| RunSpec {
-        run_id: Some(rid("raced")),
+        run_id: rid("raced"),
         input: input.to_vec(),
         ..Default::default()
     };

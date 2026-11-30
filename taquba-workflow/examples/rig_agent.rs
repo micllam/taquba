@@ -39,7 +39,8 @@ use serde_json::json;
 use taquba::Queue;
 use taquba::object_store::memory::InMemory;
 use taquba_workflow::{
-    RunOptions, RunSpec, Step, StepError, StepOutcome, StepRunner, TerminalStatus, WorkflowRuntime,
+    RunId, RunOptions, RunSpec, Step, StepError, StepOutcome, StepRunner, TerminalStatus,
+    WorkflowRuntime,
 };
 
 /// Mocked "fact lookup" tool. It returns hardcoded strings where a real version
@@ -228,12 +229,11 @@ async fn main() -> Result<()> {
     );
     let handle = runtime
         .submit(RunSpec {
-            input: Vec::new(),
             options: RunOptions {
                 headers,
                 ..Default::default()
             },
-            ..Default::default()
+            ..RunSpec::new(RunId::new("agent")?, Vec::new())
         })
         .await?;
     println!("submitted run {}", handle.run_id);

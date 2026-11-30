@@ -17,7 +17,8 @@ use std::time::Duration;
 use taquba::Queue;
 use taquba::object_store::memory::InMemory;
 use taquba_workflow::{
-    RunOptions, RunSpec, Step, StepError, StepOutcome, StepRunner, TerminalStatus, WorkflowRuntime,
+    RunId, RunOptions, RunSpec, Step, StepError, StepOutcome, StepRunner, TerminalStatus,
+    WorkflowRuntime,
 };
 
 struct Counter;
@@ -70,12 +71,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     headers.insert("trace_id".to_string(), "demo-trace".to_string());
     let handle = runtime
         .submit(RunSpec {
-            input: b"0/5".to_vec(),
             options: RunOptions {
                 headers,
                 ..Default::default()
             },
-            ..Default::default()
+            ..RunSpec::new(RunId::new("counter")?, b"0/5")
         })
         .await?;
     println!("submitted run {}", handle.run_id);

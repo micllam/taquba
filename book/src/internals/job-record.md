@@ -164,8 +164,8 @@ Every read returns the record as stored. A claim, a listing, `get_job` and a
 [`QueueView::payload`][payload] reads the bytes of a record in either form.
 
 The object exists for the whole life of the record. It is written before the
-transaction that writes the record, and deleted only after the transaction that
-removes the record commits.
+transaction that writes the record, and deleted only after the flush of the
+transaction that removes the record.
 
 ## The fields a transition sets
 

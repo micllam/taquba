@@ -27,6 +27,21 @@ object storage at level 0 (L0). The written file is an SST, a sorted immutable
 file. Compaction later merges SSTs into sorted runs, larger files that replace
 the SSTs they merge.
 
+A transactional write of a `Queue` method runs its reads in its call and sends
+the transaction to the committer, a task of the queue that commits one
+transaction at a time. A call that its caller drops before the committer takes
+its transaction leaves the store as it was. A call dropped later still commits
+its write, and the caller loses only the result. A caller that retries such a
+call must make the write idempotent: an enqueue requires a dedup key or an
+`id_override`.
+
+At `Queue::close` every caller has gone, so the committer drops each transaction
+that waits for it before the store closes. A `Queue` that is dropped without a
+close ends the committer at its next await point, as a crash does.
+
+`Queue::kv_put` and `Queue::kv_delete` write without a transaction, in the call
+itself, so a dropped call can end before its write.
+
 ## Durability
 
 A write is durable once the flush that contains it completes. A memtable that is

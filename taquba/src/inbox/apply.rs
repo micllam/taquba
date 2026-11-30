@@ -3,12 +3,11 @@
 use crate::error::Result;
 use crate::inbox::entry::{CancelEntry, EnqueueEntry, InboxEntry, SignalEntry};
 use crate::inbox::record::{InboxOutcome, InboxRecordHandle, Rejection};
-use crate::job::Payload;
 use crate::queue::EnqueueResult;
 use crate::queue_core::QueueCore;
 use crate::queue_core::control::stage_cancel;
 use crate::queue_core::signal::stage_signal;
-use crate::txn::{Attempt, Durability, Txn, get_indexed_job};
+use crate::txn::{Attempt, Durability, Offloads, Txn, get_indexed_job};
 
 impl QueueCore {
     /// Apply `entry` to `queue` and return its outcome. One transaction stages
@@ -16,20 +15,16 @@ impl QueueCore {
     /// without awaiting durability: the pass flushes its batch. A cancel or a
     /// signal for a job of another queue commits a rejection in that
     /// transaction. A permanent error of the operation commits a rejection in a
-    /// transaction of its own, and any other error returns. The payload ref of
-    /// a job that a cancel removed goes to `payload_refs`.
+    /// transaction of its own, and any other error returns.
     pub(crate) async fn apply_entry(
         &self,
         queue: &str,
         record: &InboxRecordHandle,
         entry: InboxEntry,
-        payload_refs: &mut Vec<String>,
     ) -> Result<InboxOutcome> {
         let applied = match entry {
             InboxEntry::Enqueue(entry) => self.apply_enqueue(queue, entry, record).await,
-            InboxEntry::Cancel(entry) => {
-                self.apply_cancel(queue, entry, record, payload_refs).await
-            }
+            InboxEntry::Cancel(entry) => self.apply_cancel(queue, entry, record).await,
             InboxEntry::Signal(entry) => self.apply_signal(queue, entry, record).await,
         };
         match applied {
@@ -48,28 +43,27 @@ impl QueueCore {
         record: &InboxRecordHandle,
     ) -> Result<InboxOutcome> {
         let mut prepared = self.prepare_job_record(queue, entry.payload, entry.options)?;
-        let offloaded = self.payload_store.offload(&mut prepared.job).await;
+        let offloads = self.offload(vec![&mut prepared.job]).await?;
         let timer = crate::obs::start();
-        let committed = match offloaded {
-            Ok(()) => {
-                let prepared = &prepared;
-                self.retry(Durability::Deferred, |mut txn| async move {
-                    // After a dedup hit, the record commits alone.
-                    let result = match self.stage_job_writes(&mut txn, prepared).await? {
-                        Ok(id) => EnqueueResult::New(id),
-                        Err(existing) => EnqueueResult::AlreadyEnqueued(existing),
-                    };
-                    let outcome = InboxOutcome::Enqueue(result);
-                    txn.stage_inbox_record(&record.staged(outcome.clone()))?;
-                    Ok((txn, Attempt::Commit(outcome)))
-                })
-                .await
-            }
-            Err(err) => Err(err),
-        };
-        let new = matches!(committed, Ok(InboxOutcome::Enqueue(EnqueueResult::New(_))));
-        self.finish_job_write(&prepared, new, timer).await;
-        committed
+        let prepared = &prepared;
+        let outcome = self
+            .transition(Durability::Deferred, offloads, || async move {
+                let mut txn = self.begin()?;
+                // After a dedup hit, the record commits alone.
+                let result = match self.stage_job_writes(&mut txn, prepared).await? {
+                    Ok(id) => EnqueueResult::New(id),
+                    Err(existing) => EnqueueResult::AlreadyEnqueued(existing),
+                };
+                let outcome = InboxOutcome::Enqueue(result);
+                txn.stage_inbox_record(&record.staged(outcome.clone()))?;
+                Ok(Attempt::Commit(txn, outcome))
+            })
+            .await?
+            .into_value();
+        if matches!(outcome, InboxOutcome::Enqueue(EnqueueResult::New(_))) {
+            crate::obs::enqueue_committed(&prepared.job.queue, timer);
+        }
+        Ok(outcome)
     }
 
     async fn apply_cancel(
@@ -77,11 +71,11 @@ impl QueueCore {
         queue: &str,
         entry: CancelEntry,
         record: &InboxRecordHandle,
-        payload_refs: &mut Vec<String>,
     ) -> Result<InboxOutcome> {
         let job_id = entry.job_id.as_str();
         let (outcome, staged) = self
-            .retry(Durability::Deferred, |mut txn| async move {
+            .transition(Durability::Deferred, Offloads::none(), || async move {
+                let mut txn = self.begin()?;
                 let (outcome, staged) = match on_another_queue(&txn, job_id, queue).await? {
                     Some(rejection) => (InboxOutcome::Rejected(rejection), None),
                     None => {
@@ -90,13 +84,12 @@ impl QueueCore {
                     }
                 };
                 txn.stage_inbox_record(&record.staged(outcome.clone()))?;
-                Ok((txn, Attempt::Commit((outcome, staged))))
+                Ok(Attempt::Commit(txn, (outcome, staged)))
             })
-            .await?;
-        if let Some(removed) = staged.and_then(|staged| self.finish_cancel(staged))
-            && let Payload::Offloaded(payload_ref) = removed.payload
-        {
-            payload_refs.push(payload_ref);
+            .await?
+            .into_value();
+        if let Some(staged) = &staged {
+            self.fire_requested(staged);
         }
         Ok(outcome)
     }
@@ -108,17 +101,21 @@ impl QueueCore {
         record: &InboxRecordHandle,
     ) -> Result<InboxOutcome> {
         let (job_id, payload) = (entry.job_id.as_str(), &entry.payload);
-        self.retry(Durability::Deferred, |mut txn| async move {
-            let outcome = match on_another_queue(&txn, job_id, queue).await? {
-                Some(rejection) => InboxOutcome::Rejected(rejection),
-                None => {
-                    InboxOutcome::Signal(stage_signal(&mut txn, job_id, payload.clone()).await?)
-                }
-            };
-            txn.stage_inbox_record(&record.staged(outcome.clone()))?;
-            Ok((txn, Attempt::Commit(outcome)))
-        })
-        .await
+        let outcome = self
+            .transition(Durability::Deferred, Offloads::none(), || async move {
+                let mut txn = self.begin()?;
+                let outcome = match on_another_queue(&txn, job_id, queue).await? {
+                    Some(rejection) => InboxOutcome::Rejected(rejection),
+                    None => {
+                        let signal = stage_signal(&mut txn, job_id, payload.clone()).await?;
+                        InboxOutcome::Signal(signal)
+                    }
+                };
+                txn.stage_inbox_record(&record.staged(outcome.clone()))?;
+                Ok(Attempt::Commit(txn, outcome))
+            })
+            .await?;
+        Ok(outcome.into_value())
     }
 
     /// Commit the record of the entry of `record` with `rejection`, in a
@@ -130,11 +127,13 @@ impl QueueCore {
     ) -> Result<InboxOutcome> {
         let outcome = InboxOutcome::Rejected(rejection);
         let staged = &record.staged(outcome.clone());
-        self.retry(Durability::Deferred, |mut txn| async move {
+        self.transition(Durability::Deferred, Offloads::none(), || async move {
+            let mut txn = self.begin()?;
             txn.stage_inbox_record(staged)?;
-            Ok((txn, Attempt::Commit(())))
+            Ok(Attempt::Commit(txn, ()))
         })
-        .await?;
+        .await?
+        .into_value();
         Ok(outcome)
     }
 }

@@ -1698,6 +1698,83 @@ mod tests {
         second.close().await.unwrap();
     }
 
+    /// Run an idle loop on a current-thread runtime, end the queue with a panic
+    /// at `point` while the gate is stopping the flush of the close, and return
+    /// the result of the loop.
+    fn idle_loop_after_a_panic(point: &'static str, concurrent: bool) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let faults = FaultStore::wrap();
+            let store: Arc<dyn ObjectStore> = faults.clone();
+            let queue = Arc::new(Queue::open(store, "test").await.unwrap());
+            let worker = Arc::new(StallingWorker {
+                started: Arc::new(tokio::sync::Notify::new()),
+            });
+            let run = tokio::spawn({
+                let (queue, worker) = (queue.clone(), worker.clone());
+                async move {
+                    let (poll, never) = (Duration::from_secs(3600), std::future::pending());
+                    if concurrent {
+                        run_worker_concurrent(&queue, "work", worker, 2, poll, never).await
+                    } else {
+                        run_worker(&queue, "work", worker.as_ref(), poll, never).await
+                    }
+                }
+            });
+            while !queue.core.claim_cursor.known_empty("work") {
+                tokio::task::yield_now().await;
+            }
+
+            // The enqueues go to another queue, so the queue of the loop stays
+            // known empty.
+            queue.core.durable.panics.arm(point);
+            faults.wal_put_gate.hold_next();
+            let enqueue = |payload: &'static [u8]| {
+                let queue = queue.clone();
+                tokio::spawn(async move { queue.enqueue("other", payload.to_vec()).await })
+            };
+            let _first = enqueue(b"p");
+            faults.wal_put_gate.reached().await;
+            if point == "durable task" {
+                // The durable task panics at the entry of the first enqueue.
+                // The second enqueue gives the flush of the close a WAL object,
+                // which the gate stops.
+                let _second = enqueue(b"q");
+                while queue.core.durable.len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                faults.wal_put_gate.hold_next();
+                faults.wal_put_gate.release();
+                faults.wal_put_gate.reached().await;
+            }
+            let ended = run.await.unwrap();
+            faults.wal_put_gate.release();
+            ended
+        })
+    }
+
+    #[test]
+    fn an_idle_loop_returns_after_a_panic_while_the_flush_of_the_close_is_held() {
+        for point in ["committer", "durable task"] {
+            for concurrent in [false, true] {
+                // A loop that does not yield stops its runtime, so the test
+                // waits for the loop from another thread.
+                let (sender, ended) = std::sync::mpsc::channel();
+                std::thread::spawn(move || sender.send(idle_loop_after_a_panic(point, concurrent)));
+                let ended = ended.recv_timeout(Duration::from_secs(10));
+                let ended = ended.unwrap_or_else(|_| {
+                    panic!(
+                        "the loop (concurrent: {concurrent}) returns after a panic of the {point}"
+                    )
+                });
+                assert!(matches!(ended, Err(Error::Storage(_))), "{ended:?}");
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_cancels_the_loop_and_returns_its_output() {
         let handle = WorkerHandle::spawn(std::future::pending(), |stop| async move {

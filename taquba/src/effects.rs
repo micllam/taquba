@@ -280,58 +280,24 @@ impl QueueCore {
             id_override_used,
         })
     }
+}
 
-    /// Offload the oversized payloads of `prepared`, in order, before the
-    /// transaction that writes their records. On a failure the call attempts to
-    /// delete every object written here.
-    pub(crate) async fn offload_prepared(&self, prepared: &mut [PreparedJob]) -> Result<()> {
-        self.payload_store
-            .offload_all(prepared.iter_mut().map(|p| &mut p.job))
-            .await
+impl PreparedEffects {
+    /// The records of the follow-up jobs, for the offload of their payloads.
+    pub(crate) fn jobs_mut(&mut self) -> Vec<&mut JobRecord> {
+        let jobs = self.prepared_jobs.iter_mut();
+        jobs.map(|prepared| &mut prepared.job).collect()
     }
+}
 
-    /// Delete the payload objects of prepared jobs whose records will not be
-    /// written.
-    pub(crate) async fn discard_prepared(&self, prepared: &[PreparedJob]) {
-        for prepared_job in prepared {
-            self.payload_store.delete_for(&prepared_job.job).await;
-        }
-    }
-
-    /// End the lifecycle of prepared effects once their settlement ends, on
-    /// every branch of every settlement path. `results` contains the enqueue
-    /// results of effects that a committed transaction staged, and `None` means
-    /// that they did not commit (the settlement failed or took a branch that
-    /// discards the effects). The payload object of an enqueue downgraded by a
-    /// dedup hit is deleted, and without a commit every offloaded object is
-    /// deleted. Returns `results`.
-    pub(crate) async fn finish_effects(
-        &self,
-        prepared: PreparedEffects,
-        results: Option<Vec<EnqueueResult>>,
-    ) -> Option<Vec<EnqueueResult>> {
-        let Some(results) = results else {
-            self.discard_prepared(&prepared.prepared_jobs).await;
-            return None;
-        };
-        for (prepared, result) in prepared.prepared_jobs.iter().zip(&results) {
-            if matches!(result, EnqueueResult::AlreadyEnqueued(_)) {
-                self.payload_store.delete_for(&prepared.job).await;
-            }
-        }
-        Some(results)
-    }
-
+impl QueueCore {
     /// Validate `effects` and prepare them for staging: size-check the KV
-    /// writes, build the follow-up job records and offload their payloads. Runs
-    /// once, before a settlement's transaction loop, so the follow-up ids stay
-    /// stable across conflict retries and a committed record never points at an
-    /// unwritten object. The caller passes the result to
-    /// [`Self::finish_effects`] once the settlement ends.
-    pub(crate) async fn prepare_effects(
-        &self,
-        effects: SettlementEffects,
-    ) -> Result<PreparedEffects> {
+    /// writes and build the follow-up job records. Runs once, before the
+    /// transition of the settlement, so the follow-up ids stay stable across
+    /// conflict retries. The settlement offloads the payloads with
+    /// [`QueueCore::offload`](crate::queue_core::QueueCore::offload) before its
+    /// transition.
+    pub(crate) fn prepare_effects(&self, effects: SettlementEffects) -> Result<PreparedEffects> {
         for value in effects.kv_writes.values() {
             validate_kv_value_size(value)?;
         }
@@ -342,12 +308,11 @@ impl QueueCore {
         {
             return Err(Error::ConflictingKvEffect { key: key.clone() });
         }
-        let mut prepared_jobs = effects
+        let prepared_jobs = effects
             .enqueues
             .into_iter()
             .map(|r| self.prepare_job_record(&r.queue, r.payload, r.options))
             .collect::<Result<Vec<_>>>()?;
-        self.offload_prepared(&mut prepared_jobs).await?;
         Ok(PreparedEffects {
             kv_compares: effects.kv_compares,
             claim_fence: effects.claim_fence,
@@ -359,15 +324,38 @@ impl QueueCore {
         })
     }
 
-    /// Add prepared effects to a caller-owned settlement transaction, and
-    /// return one enqueue result per prepared enqueue, in order. Called inside
-    /// every iteration of the settlement's retry loop. A fence of a claim that
-    /// has ended returns [`Error::ClaimLost`], and a compare that does not
-    /// match returns [`Error::KvCompareFailed`], before any write is staged. A
-    /// dedup hit downgrades that enqueue to [`EnqueueResult::AlreadyEnqueued`]
-    /// without affecting the rest. After the settlement ends, the caller passes
-    /// the results to [`Self::finish_effects`].
+    /// Add prepared effects to a settlement transaction, and return one enqueue
+    /// result per prepared enqueue, in order: [`Self::stage_effect_counts`],
+    /// then [`Self::stage_effect_writes`]. Called inside every attempt of the
+    /// settlement's transition.
     pub(crate) async fn stage_effects(
+        &self,
+        txn: &mut Txn,
+        prepared: &PreparedEffects,
+    ) -> Result<Vec<EnqueueResult>> {
+        self.stage_effect_counts(txn, prepared).await?;
+        self.stage_effect_writes(txn, prepared).await
+    }
+
+    /// Stage the count changes of `prepared`. They precede every enqueue of the
+    /// transaction, so a job that waits for a count reads the changed count.
+    pub(crate) async fn stage_effect_counts(
+        &self,
+        txn: &mut Txn,
+        prepared: &PreparedEffects,
+    ) -> Result<()> {
+        for (name, delta) in &prepared.count_changes {
+            stage_count_change(txn, name, *delta).await?;
+        }
+        Ok(())
+    }
+
+    /// Check the conditions of `prepared` and stage its writes other than the
+    /// count changes. A fence of a claim that has ended returns
+    /// [`Error::ClaimLost`], and a compare that does not match returns
+    /// [`Error::KvCompareFailed`]. A dedup hit downgrades that enqueue to
+    /// [`EnqueueResult::AlreadyEnqueued`] without affecting the rest.
+    pub(crate) async fn stage_effect_writes(
         &self,
         txn: &mut Txn,
         prepared: &PreparedEffects,
@@ -382,9 +370,6 @@ impl QueueCore {
                     key: compare.key.clone(),
                 });
             }
-        }
-        for (name, delta) in &prepared.count_changes {
-            stage_count_change(txn, name, *delta).await?;
         }
         let mut results = Vec::with_capacity(prepared.prepared_jobs.len());
         for prepared_job in &prepared.prepared_jobs {

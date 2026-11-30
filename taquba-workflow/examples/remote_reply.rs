@@ -182,11 +182,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let outcome = runtime
-        .submit(RunSpec {
-            run_id: Some(RunId::new(RUN_ID)?),
-            input: b"invoice 118: three chairs, one table".to_vec(),
-            ..Default::default()
-        })
+        .submit(RunSpec::new(
+            RunId::new(RUN_ID)?,
+            b"invoice 118: three chairs, one table",
+        ))
         .await?;
     println!("submitted run {}", outcome.run_id);
 

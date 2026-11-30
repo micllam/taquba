@@ -141,7 +141,7 @@ async fn a_wait_follows_the_run_across_its_steps() {
 
     runtime
         .submit(RunSpec {
-            run_id: Some(rid("two")),
+            run_id: rid("two"),
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -180,7 +180,7 @@ async fn a_result_written_by_a_settlement_that_did_not_commit_is_not_reported() 
     .unwrap();
     runtime
         .submit(RunSpec {
-            run_id: Some(rid("r")),
+            run_id: rid("r"),
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -227,7 +227,7 @@ async fn settled_success(result: &[u8]) -> (WorkflowRuntime<FixedRunner>, String
     .unwrap();
     runtime
         .submit(RunSpec {
-            run_id: Some(rid("r")),
+            run_id: rid("r"),
             ..Default::default()
         })
         .await
@@ -427,7 +427,7 @@ async fn only_the_committed_outcome_is_reported() {
 
     runtime
         .submit(RunSpec {
-            run_id: Some(rid("phantom")),
+            run_id: rid("phantom"),
             input: Vec::new(),
             ..Default::default()
         })
@@ -498,7 +498,7 @@ async fn staged_hook_effects_commit_on_every_termination_path() {
     .build()
     .unwrap();
     let spec = |id: &str| RunSpec {
-        run_id: Some(rid(id)),
+        run_id: rid(id),
         input: Vec::new(),
         ..Default::default()
     };
@@ -665,7 +665,7 @@ async fn the_webhook_hook_delivers_each_termination_in_its_settlement() {
     // A cancelled run delivers its reason and the origin of the cancel.
     runtime
         .submit(RunSpec {
-            run_id: Some(rid("cancelled-callback")),
+            run_id: rid("cancelled-callback"),
             input: Vec::new(),
             options: RunOptions {
                 headers: callback,
@@ -705,7 +705,7 @@ async fn submit_and_settle_step_0<R: StepRunner>(
 ) {
     runtime
         .submit(RunSpec {
-            run_id: Some(rid(run_id)),
+            run_id: rid(run_id),
             input: Vec::new(),
             options: RunOptions {
                 headers,

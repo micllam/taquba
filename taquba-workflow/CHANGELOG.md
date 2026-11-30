@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A submission whose call is dropped at a timeout can still start its run,
+  because `taquba` commits a write that its task has taken. A caller that
+  retries `WorkflowRuntime::submit` must pass the same `RunSpec::run_id`, and a
+  job that a caller submits again must return a `Job::idempotency_key`.
+- `RunSpec::run_id` is a `RunId` that every spec requires, and `RunSpec::new`
+  builds a spec from a run id and an input, so a retry cannot start a second
+  run. After the upgrade, a caller must pass a run id, which
+  `taquba::Queue::next_job_id` can generate, and must end a struct literal with
+  `..RunSpec::new(run_id, input)`.
+
 ### Fixed
 
 - `StepOutcome::continue_after`, `StepOutcome::continue_on_signal` and

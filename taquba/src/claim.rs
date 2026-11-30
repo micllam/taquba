@@ -93,6 +93,10 @@ impl StagedClaim {
         &self.job
     }
 
+    pub(crate) fn key(&self) -> ClaimKey {
+        ClaimKey::of(&self.job)
+    }
+
     /// The claim for delivery to a worker, once `_durable` shows that the
     /// claim's commit is durable. Its lease is the entry of `registry`.
     pub(crate) fn into_claim(
@@ -101,7 +105,7 @@ impl StagedClaim {
         registry: &LeaseRegistry,
         clock: &Arc<dyn Clock>,
     ) -> Claim {
-        let key = ClaimKey::of(&self.job);
+        let key = self.key();
         let lease = LeaseHandle::new(registry.clone(), clock.clone(), key, self.cancel);
         Claim {
             job: self.job,

@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use taquba::{OpenOptions, Queue, QueueConfig};
 use taquba_bencher::{env_var, init_tracing, pct, store_from_env};
 use taquba_workflow::{
-    RunSpec, Step, StepError, StepOutcome, StepRunner, TerminalEffects, TerminalHook,
+    RunId, RunSpec, Step, StepError, StepOutcome, StepRunner, TerminalEffects, TerminalHook,
     TerminalStatus, TerminatedRun, WorkflowRuntime,
 };
 
@@ -171,11 +171,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         payload[..4].copy_from_slice(&run_idx.to_le_bytes());
         set.spawn(async move {
             let submit_at = bench_start.elapsed().as_micros() as u64;
+            let run_id = RunId::new(format!("run-{run_idx}")).expect("a valid run id");
             runtime
-                .submit(RunSpec {
-                    input: payload,
-                    ..RunSpec::default()
-                })
+                .submit(RunSpec::new(run_id, payload))
                 .await
                 .map(|_| (run_idx, submit_at))
         });

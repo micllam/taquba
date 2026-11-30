@@ -406,7 +406,7 @@ mod tests {
                 Work::Run | Work::RunNow => {
                     self.members
                         .submit(RunSpec {
-                            run_id: Some(rid("owned")),
+                            run_id: rid("owned"),
                             options,
                             ..RunSpec::default()
                         })

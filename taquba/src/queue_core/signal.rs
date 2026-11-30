@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::queue::SignalOutcome;
 use crate::queue_core::QueueCore;
 use crate::queue_core::control::{Wake, stage_wake};
-use crate::txn::{Attempt, Durability, Txn};
+use crate::txn::{Attempt, Durability, Offloads, Txn};
 
 /// Stage a signal to the job `job_id` with `payload` in `txn`: the staged wake
 /// of a job waiting for a signal, and no change to any other job.
@@ -29,11 +29,16 @@ impl QueueCore {
     pub(crate) async fn signal(&self, job_id: &str, payload: Vec<u8>) -> Result<SignalOutcome> {
         let payload = &payload;
         let outcome = self
-            .retry(Durability::Awaited, |mut txn| async move {
+            .transition(Durability::Awaited, Offloads::none(), || async move {
+                let mut txn = self.begin()?;
                 let outcome = stage_signal(&mut txn, job_id, payload.clone()).await?;
-                Ok((txn, Attempt::Commit(outcome)))
+                Ok(match outcome {
+                    SignalOutcome::Delivered => Attempt::Commit(txn, outcome),
+                    SignalOutcome::NotWaiting => Attempt::Abort(outcome),
+                })
             })
-            .await?;
+            .await?
+            .into_value();
         debug!(job_id, outcome = ?outcome, "signal committed");
         Ok(outcome)
     }

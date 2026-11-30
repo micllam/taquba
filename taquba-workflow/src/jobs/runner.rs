@@ -196,10 +196,18 @@ impl JobRunner {
     /// earliest run time. [`RunOptions::max_attempts_per_step`] takes
     /// precedence over [`Job::max_attempts`], and the queue's limit applies
     /// when neither is set.
+    ///
+    /// A call that is dropped before it returns can still start the job. A
+    /// retry after a timeout therefore requires a job with a
+    /// [`Job::idempotency_key`], because a retry without it starts a second
+    /// job.
     pub async fn submit_with<J: Job>(&self, job: J, options: RunOptions) -> Result<JobHandle<J>> {
         let payload = job_payload(&job)?;
         let key = job.idempotency_key();
-        let run_id = key.as_deref().map(run_id_for_key);
+        let run_id = match key.as_deref() {
+            Some(key) => run_id_for_key(key),
+            None => RunId::generate(&self.runtime.inner.core.queue),
+        };
         let outcome = self
             .runtime
             .submit(RunSpec {

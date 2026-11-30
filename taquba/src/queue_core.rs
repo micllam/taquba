@@ -3,28 +3,22 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use std::future::Future;
-
-use bytes::Bytes;
 use slatedb::{CloseReason, Db};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::background::Shutdown;
-use crate::claim::ClaimKey;
 use crate::claim_cursor::ClaimCursor;
 use crate::clock::Clock;
+use crate::committer::Committer;
 use crate::completion::CompletionWaiters;
+use crate::durable_log::DurableLog;
 use crate::error::Result;
 use crate::inbox::InboxState;
-use crate::job::{JobRecord, JobStatus};
 use crate::lease_registry::LeaseRegistry;
 use crate::options::QueueConfig;
 use crate::payload_store::PayloadStore;
-use crate::queue::WaitOutcome;
 use crate::time_bound::TimeBound;
-use crate::txn::ClaimEnd;
-use crate::txn::{Attempt, Durability, Txn, get_indexed_job};
 use crate::ulids::MonotonicUlids;
 use crate::view::QueueView;
 
@@ -59,7 +53,10 @@ impl QueueConfigs {
 
 /// The handles every component of an open queue operates on: the store, the
 /// clock, the configurations and the in-process registries. Held as one `Arc`
-/// by the [`Queue`](crate::Queue) and by each background task.
+/// by the [`Queue`](crate::Queue) and by each background task. Its methods
+/// begin and commit each transaction and run each transition of the store. A
+/// write runs in its caller, and [`QueueCore::commit`] sends its transaction to
+/// the committer.
 pub(crate) struct QueueCore {
     pub(crate) db: Arc<Db>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -81,12 +78,20 @@ pub(crate) struct QueueCore {
     /// as well, so the ids of one enqueue time order its pending keys. One
     /// generator per store suffices: a store has a single writer process.
     pub(crate) id_gen: MonotonicUlids,
-    /// Fired by [`watch_store_close`] once the store closes, before the lease
-    /// registry closes, so a claim's fired token never precedes it.
+    /// Fired by [`watch_store_close`] once the store has a close reason, which
+    /// a close sets before its final flush. It fires before the lease registry
+    /// closes, so a claim's fired token never precedes it.
     pub(crate) closed: CancellationToken,
     /// The inbox, when [`OpenOptions::inbox`](crate::OpenOptions::inbox) is
     /// set.
     pub(crate) inbox: Option<Arc<InboxState>>,
+    /// The committer, which commits each transaction of the queue.
+    pub(crate) committer: Committer,
+    /// Fired when the [`Queue`](crate::Queue) is dropped without a close. The
+    /// committer and the durable task then end at their next await point.
+    pub(crate) abandoned: CancellationToken,
+    /// The durable effects of the commits that are not yet durable.
+    pub(crate) durable: Arc<DurableLog>,
 }
 
 impl QueueCore {
@@ -96,65 +101,30 @@ impl QueueCore {
         self.clock.now_ms()
     }
 
-    /// Complete the transition that ended the claim `key` after its commit. It
-    /// removes the lease entry of the claim, delivers a terminal outcome to the
-    /// job's completion waiters and then deletes the payload object of a done
-    /// job whose record was not kept.
-    pub(crate) async fn finish_claim_end(
-        &self,
-        key: &ClaimKey,
-        job: &JobRecord,
-        end: &ClaimEnd<'_>,
-    ) {
-        self.lease_registry.remove(key);
-        self.settle_claim_end(job, end);
-        if let ClaimEnd::Done { keep: false } = end {
-            self.payload_store.delete_for(job).await;
-        }
-    }
-
-    /// Deliver the outcome of a terminal claim end to the job's completion
-    /// waiters, with the stored record `job`.
-    fn settle_claim_end(&self, job: &JobRecord, end: &ClaimEnd<'_>) {
-        if !end.is_terminal() {
-            return;
-        }
-        self.completion_waiters
-            .settle(&job.id, || match job.status {
-                JobStatus::Dead => WaitOutcome::Dead(Box::new(job.clone())),
-                _ => WaitOutcome::Done(Box::new(job.clone())),
-            });
-    }
-
-    /// One job transition addressed by id. The job's current record is read
-    /// inside a retried transaction and passed to `transition` with the key it
-    /// is stored at. The transition stages the next state and returns the
-    /// call's value, or aborts with a value. A job without a record aborts with
-    /// `missing()`.
-    pub(crate) async fn transition_by_id<T, F, Fut>(
-        &self,
-        id: &str,
-        durability: Durability,
-        missing: impl Fn() -> Result<T>,
-        transition: F,
-    ) -> Result<T>
-    where
-        F: Fn(Txn, Bytes, JobRecord) -> Fut,
-        Fut: Future<Output = Result<(Txn, Attempt<T>)>>,
-    {
-        let (missing, transition) = (&missing, &transition);
-        self.retry(durability, |txn| async move {
-            let Some((_, current_key, job)) = get_indexed_job(&txn, id).await? else {
-                return Ok((txn, Attempt::Abort(missing()?)));
-            };
-            transition(txn, current_key, job).await
-        })
-        .await
+    /// Wait until the durable sequence number of the store reaches `seq`. Fails
+    /// with the close reason of the store when it closes first.
+    pub(crate) async fn wait_durable(&self, seq: u64) -> Result<()> {
+        let mut status = self.db.subscribe();
+        let reason = match status
+            .wait_for(|s| s.durable_seq >= seq || s.close_reason.is_some())
+            .await
+        {
+            Ok(status) if status.durable_seq >= seq => return Ok(()),
+            Ok(status) => status.close_reason.unwrap_or(CloseReason::Clean),
+            Err(_) => CloseReason::Clean,
+        };
+        let closed = "the store closed before the read was durable".to_string();
+        Err(slatedb::Error::closed(closed, reason).into())
     }
 }
 
-/// Fire `closed` and close the lease registry of `core` once the store reports
-/// a close reason. Returns without effect when `shutdown` is signalled first.
+/// End the claims and the background tasks of `core` and wake each wait once
+/// the store reports a close reason: a fence, a close of [`Queue::close`] or of
+/// [`end_after_panic`], or a failure of SlateDB. A close sets the reason before
+/// its final flush, so this ends the queue during that flush. Returns without
+/// effect when `shutdown` is signalled first.
+///
+/// [`Queue::close`]: crate::Queue::close
 pub(crate) async fn watch_store_close(core: Arc<QueueCore>, shutdown: Shutdown) {
     let mut status = core.db.subscribe();
     let reason = tokio::select! {
@@ -175,4 +145,19 @@ pub(crate) async fn watch_store_close(core: Arc<QueueCore>, shutdown: Shutdown) 
     }
     core.closed.cancel();
     core.lease_registry.close();
+    core.completion_waiters.wake_all();
+}
+
+/// Close the store after a panic of a task that applies the consequences of the
+/// commits. The close sets its reason before its final flush, so the store
+/// refuses each later write at once and [`watch_store_close`] ends the queue
+/// during the flush, which lasts as long as an outage of the store. The flush
+/// keeps each commit that the store applied.
+///
+/// After a panic of the committer, a write in flight can report an unknown
+/// outcome although the final flush makes it durable.
+pub(crate) async fn end_after_panic(db: &Db) {
+    if let Err(e) = db.close().await {
+        error!("the close of the store after a panic failed: {e}");
+    }
 }

@@ -73,12 +73,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run_id = "order-1001";
     let handle = runtime
         .submit(RunSpec {
-            run_id: Some(RunId::new(run_id)?),
-            input: b"2 units of item 7".to_vec(),
             effects: SettlementEffects::default()
                 .kv_put(status_key(run_id), b"received")
                 .kv_put(pending_key(run_id), b"1"),
-            ..Default::default()
+            ..RunSpec::new(RunId::new(run_id)?, b"2 units of item 7")
         })
         .await?;
     println!("submitted: status = {}", read_status(&queue, run_id).await?);

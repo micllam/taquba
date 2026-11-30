@@ -8,15 +8,16 @@ use tracing::{debug, warn};
 
 use crate::background::Periodic;
 use crate::claim::ClaimKey;
+use crate::effects::PreparedEffects;
 use crate::error::{Error, Result};
 use crate::history::AttemptOutcome;
 use crate::inbox::InboxState;
-use crate::job::{JobRecord, JobStatus, Payload};
+use crate::job::{JobRecord, JobStatus};
 use crate::keys::{
     KeyTag, inbox_record_key, parse_inbox_expiry_entry, parse_key_timestamp, tag_prefix,
 };
 use crate::queue_core::QueueCore;
-use crate::txn::{Attempt, ClaimEnd, Commit, Durability};
+use crate::txn::{Attempt, ClaimEnd, Durability, Offloads};
 
 /// Target bytes fetched per object-store request by the recovery and retention
 /// scans.
@@ -136,39 +137,28 @@ impl QueueCore {
     }
 
     async fn reap_job(&self, lease: &ClaimKey) -> Result<()> {
-        let registry = &self.lease_registry;
-        let (queue, id) = (&lease.queue, lease.id.as_str());
-        let claimed_key_bytes = &lease.record_key();
-
         // The commit does not await WAL durability: each expired claim has its
         // own transaction, so a commit that awaits the flush serialises the
         // sweep at one job per flush interval. A commit lost in a crash is
         // redone by the requeue of claimed records at the next open.
-        let reaped = self.retry(Durability::Deferred, |mut txn| async move {
-            // An entry without a claimed record at its claim's key belongs to a
-            // claim whose commit failed (the entry is registered first), or to
-            // a claim whose end committed before its entry removal ran. Neither
-            // case leaves a claim to recover, so the entry is dropped. A
-            // settlement that commits after this snapshot conflicts on the
-            // staged delete of the claimed key.
-            let Some(raw) = txn.get(claimed_key_bytes).await? else {
-                registry.remove(lease);
-                debug!(queue = %queue, job_id = %id, "dropped lease entry with no claimed record");
-                return Ok((txn, Attempt::Abort(None)));
-            };
-
-            let mut job = JobRecord::decode(claimed_key_bytes, &raw)?;
-            let end = unsettled_claim_end(&job, AttemptOutcome::LeaseExpired, "lease expired");
-            txn.stage_claim_end(claimed_key_bytes, &mut job, &end, self.now_ms())?;
-            Ok((txn, Attempt::Commit(Some((job, end)))))
-        })
-        .await?;
-        if let Some((job, end)) = reaped {
-            self.finish_claim_end(lease, &job, &end).await;
-            if end.is_terminal() {
-                crate::obs::dead_lettered(&job.queue);
-            } else {
-                crate::obs::reaped(&job.queue, 1);
+        let reaped = self
+            .end_claim(
+                lease,
+                Durability::Deferred,
+                &PreparedEffects::default(),
+                Offloads::none(),
+                |job, _| unsettled_claim_end(job, AttemptOutcome::LeaseExpired, "lease expired"),
+            )
+            .await?;
+        match reaped {
+            Some((ended, _)) if ended.terminal => crate::obs::dead_lettered(&ended.queue),
+            Some((ended, _)) => crate::obs::reaped(&ended.queue, 1),
+            // A due entry belongs to a durable claim. Without a claimed record
+            // at its claim's key, the end of the claim committed before its
+            // entry removal ran, so the entry is dropped.
+            None => {
+                self.lease_registry.remove(lease);
+                debug!(queue = %lease.queue, job_id = %lease.id, "dropped lease entry with no claimed record");
             }
         }
         Ok(())
@@ -185,14 +175,14 @@ impl QueueCore {
     /// notes its pending key, which sorts before the restored clean-close
     /// bound.
     pub(crate) async fn requeue_interrupted_claims(&self) -> Result<()> {
-        let mut interrupted: Vec<(Vec<u8>, JobRecord)> = Vec::new();
+        let mut interrupted: Vec<ClaimKey> = Vec::new();
         let mut iter = self
             .db
             .scan_prefix_with_options(tag_prefix(KeyTag::Claimed), .., &sweep_scan_options())
             .await?;
         while let Some(kv) = iter.next().await? {
             match JobRecord::decode(&kv.key, &kv.value) {
-                Ok(job) => interrupted.push((kv.key.to_vec(), job)),
+                Ok(job) => interrupted.push(ClaimKey::of(&job)),
                 // Re-queueing needs the record, so the key is left in place for
                 // later inspection.
                 Err(e) => warn!(key = ?kv.key, "undecodable claimed record at open: {e}"),
@@ -200,21 +190,24 @@ impl QueueCore {
         }
         drop(iter);
 
-        for (key, job) in &interrupted {
+        for claim in &interrupted {
             // The commit does not await WAL durability: a commit that awaits
             // the flush serialises the open at one job per flush interval. A
             // requeue lost in a crash is redone by the next open from the
             // claimed record it left in place. A storage error fails the open.
-            self.retry(Durability::Deferred, |mut txn| async move {
-                let mut job = job.clone();
-                let end = unsettled_claim_end(
-                    &job,
-                    AttemptOutcome::Interrupted,
-                    "claim interrupted by process exit",
-                );
-                txn.stage_claim_end(key, &mut job, &end, self.now_ms())?;
-                Ok((txn, Attempt::Commit(())))
-            })
+            self.end_claim(
+                claim,
+                Durability::Deferred,
+                &PreparedEffects::default(),
+                Offloads::none(),
+                |job, _| {
+                    unsettled_claim_end(
+                        job,
+                        AttemptOutcome::Interrupted,
+                        "claim interrupted by process exit",
+                    )
+                },
+            )
             .await?;
         }
         Ok(())
@@ -312,17 +305,12 @@ impl QueueCore {
         }
         drop(iter);
 
-        let mut payload_refs = Vec::new();
         for victim in victims {
-            if !self.sweep_victim(&victim, &mut payload_refs).await?
+            if !self.sweep_victim(&victim).await?
                 && let (Some(scan), Some(at_in_key)) = (&mut scan, victim.at_in_key)
             {
                 scan.retain(at_in_key);
             }
-        }
-        if !payload_refs.is_empty() {
-            self.db.flush().await?;
-            self.payload_store.delete_all(payload_refs).await;
         }
         if let Some(scan) = scan {
             scan.complete();
@@ -351,7 +339,7 @@ impl QueueCore {
                 &sweep_scan_options(),
             )
             .await?;
-        let mut expired: Vec<(Vec<u8>, u64)> = Vec::new();
+        let mut expired: Vec<Vec<u8>> = Vec::new();
         while let Some(kv) = iter.next().await? {
             let Some(applied_at) = parse_key_timestamp(&kv.key, KeyTag::InboxExpiry) else {
                 continue;
@@ -360,23 +348,22 @@ impl QueueCore {
                 scan.retain(applied_at);
                 break;
             }
-            expired.push((kv.key.to_vec(), applied_at));
+            expired.push(kv.key.to_vec());
         }
         drop(iter);
 
         for batch in expired.chunks(INBOX_SWEEP_BATCH) {
-            let txn = self.begin()?;
-            for (key, _) in batch {
-                txn.delete(key)?;
-                if let Some((queue, id)) = parse_inbox_expiry_entry(key) {
-                    txn.delete(inbox_record_key(&queue, id))?;
+            self.transition(Durability::Deferred, Offloads::none(), || async move {
+                let txn = self.begin()?;
+                for key in batch {
+                    txn.delete(key)?;
+                    if let Some((queue, id)) = parse_inbox_expiry_entry(key) {
+                        txn.delete(inbox_record_key(&queue, id))?;
+                    }
                 }
-            }
-            if let Commit::Conflict = self.commit(txn, Durability::Deferred).await? {
-                for (_, applied_at) in batch {
-                    scan.retain(*applied_at);
-                }
-            }
+                Ok(Attempt::<(), ()>::Commit(txn, ()))
+            })
+            .await?;
         }
         scan.complete();
         Ok(())
@@ -392,27 +379,24 @@ impl QueueCore {
     /// The commit does not await WAL durability: a commit lost in a crash
     /// leaves the record in place for the next sweep and the re-check keeps the
     /// rerun idempotent, including the counter decrement. A conflicting commit
-    /// leaves the victim to the next sweep. The payload ref of a removed record
-    /// goes to `payload_refs`, whose objects the sweep deletes after one flush
-    /// at its end. Returns `false` when a conflict or a new record left the key
-    /// in place.
-    async fn sweep_victim(&self, victim: &Victim, payload_refs: &mut Vec<String>) -> Result<bool> {
-        let mut txn = self.begin()?;
-        let existed = match txn.get(&victim.key).await? {
-            Some(current) if current != victim.value => return Ok(false),
-            current => current.is_some(),
-        };
-        if existed {
-            txn.stage_remove(&victim.key, &victim.job)?;
-        }
-        match self.commit(txn, Durability::Deferred).await? {
-            Commit::Committed(_) => {}
-            Commit::Conflict => return Ok(false),
-        }
-        if existed && let Payload::Offloaded(payload_ref) = &victim.job.payload {
-            payload_refs.push(payload_ref.clone());
-        }
-        Ok(true)
+    /// runs the check again. The durable task deletes the payload object of a
+    /// removed record after the flush of its commit. Returns `false` when a new
+    /// record left the key in place.
+    async fn sweep_victim(&self, victim: &Victim) -> Result<bool> {
+        let swept = self
+            .transition(Durability::Deferred, Offloads::none(), || async move {
+                let mut txn = self.begin()?;
+                match txn.get(&victim.key).await? {
+                    Some(current) if current != victim.value => Ok(Attempt::Abort(false)),
+                    None => Ok(Attempt::Abort(true)),
+                    Some(_) => {
+                        txn.stage_remove(&victim.key, &victim.job)?;
+                        Ok(Attempt::Commit(txn, true))
+                    }
+                }
+            })
+            .await?;
+        Ok(swept.into_value())
     }
 }
 
@@ -961,11 +945,7 @@ mod tests {
         q.requeue_dead_job(&id).await.unwrap();
         fail_once().await;
         let history = q.view().attempt_history(&id).await.unwrap();
-        let mut payload_refs = Vec::new();
-        q.core
-            .sweep_victim(&victim, &mut payload_refs)
-            .await
-            .unwrap();
+        q.core.sweep_victim(&victim).await.unwrap();
 
         let job = q.view().get_job(&id).await.unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Dead);
@@ -990,7 +970,7 @@ mod tests {
         let q = Queue::open_with_options(make_store(), "test", opts)
             .await
             .unwrap();
-        let mut reaper = Reaper::new(Arc::clone(&q.core));
+        let mut reaper = Reaper::new(q.core.clone());
 
         // A sweep over an empty done key space leaves the bound at the maximum,
         // and the ack that follows lowers it.
@@ -1270,11 +1250,7 @@ mod tests {
         tokio::time::sleep(reaper_interval * 2).await;
 
         assert!(q.view().get_job(&id).await.unwrap().is_none());
-        assert_eq!(
-            object_count(&store, "test-payloads").await,
-            0,
-            "the retention sweep must delete the payload object with the record"
-        );
+        wait_for_object_count(&store, "test-payloads", 0).await;
         q.close().await.unwrap();
     }
 
@@ -1317,7 +1293,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(object_count(&store, "test-payloads").await, 0);
+        wait_for_object_count(&store, "test-payloads", 0).await;
         q.close().await.unwrap();
     }
 
@@ -1409,6 +1385,48 @@ mod tests {
             "reaper-driven dead-letter must preserve the payload object"
         );
         q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reaper_dead_letter_settles_its_waiter_after_the_flush() {
+        let clock = MockClock::new(1_700_000_000_000);
+        let faults = FaultStore::wrap();
+        let store: Arc<dyn ObjectStore> = faults.clone();
+        let opts = OpenOptions {
+            default_queue_config: QueueConfig {
+                max_attempts: 1,
+                ..QueueConfig::default()
+            },
+            clock: Arc::new(clock.clone()),
+            reaper_interval: Duration::from_secs(3600),
+            ..OpenOptions::default()
+        };
+        let q = Queue::open_with_options(store, "test", opts).await.unwrap();
+        let q = Arc::new(q);
+        let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
+        let lease = Duration::from_millis(10);
+        q.claim("work", lease).await.unwrap().unwrap();
+        let waiter = tokio::spawn({
+            let (q, id) = (q.clone(), id.clone());
+            async move { q.wait_for_completion(&id).await }
+        });
+        while !q.core.completion_waiters.has_waiter() {
+            tokio::task::yield_now().await;
+        }
+
+        faults.wal_put_gate.hold_next();
+        clock.advance(Duration::from_millis(20));
+        q.reap_now().await.unwrap();
+        faults.wal_put_gate.reached().await;
+        // The dead record is applied, and its flush has not completed.
+        let job = q.view().get_job(&id).await.unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Dead);
+        assert!(!waiter.is_finished());
+
+        faults.wal_put_gate.release();
+        let outcome = waiter.await.unwrap().unwrap();
+        assert!(matches!(outcome, WaitOutcome::Dead(_)), "{outcome:?}");
+        Arc::into_inner(q).unwrap().close().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

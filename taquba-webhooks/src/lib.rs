@@ -232,6 +232,12 @@ pub fn webhook_enqueue_request(
 /// `body` becomes the HTTP request body, and `request` is encoded into the
 /// job's [`taquba::JobRecord::headers`] with the reserved keys that the crate
 /// root documents.
+///
+/// The enqueue does not have a dedup key, and a call that is dropped before it
+/// returns can still enqueue the delivery. A caller that retries after a
+/// timeout must build the enqueue with [`webhook_enqueue_request`], set
+/// [`taquba::EnqueueOptions::dedup_key`] on its options and pass it to
+/// [`taquba::Queue::enqueue_with`].
 pub async fn enqueue_webhook(
     queue: &Queue,
     target_queue: &str,

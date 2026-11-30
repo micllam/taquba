@@ -454,18 +454,69 @@ async fn passes_run_one_at_a_time() {
     // pass starts while it is waiting.
     let opened = faults.lists();
     faults.hold_next_list();
-    let (lists_at_first_end, second, ()) = tokio::join!(
-        async {
-            q.apply_inbox_now().await.unwrap();
-            faults.lists()
-        },
-        q.apply_inbox_now(),
-        async { faults.release_list() },
-    );
+    let (first, second, ()) = tokio::join!(q.apply_inbox_now(), q.apply_inbox_now(), async {
+        while faults.lists() == opened {
+            tokio::task::yield_now().await;
+        }
+        // The yields let the task of the second pass reach the pass lock.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(faults.lists(), opened + 1);
+        faults.release_list();
+    },);
+    first.unwrap();
     second.unwrap();
-    assert_eq!(lists_at_first_end, opened + 1);
     assert_eq!(faults.lists(), opened + 2);
     q.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_inbox_cancel_settles_its_waiter_after_the_flush() {
+    let faults = FaultStore::wrap();
+    let store: Arc<dyn ObjectStore> = faults.clone();
+    let payload_faults = FaultStore::wrap();
+    let payloads: Arc<dyn ObjectStore> = payload_faults.clone();
+    let opts = OpenOptions {
+        payload_store: Some(payloads.clone()),
+        payload_offload_threshold: Some(64),
+        ..inbox_opts(&MockClock::new(INITIAL))
+    };
+    let q = Queue::open_with_options(store.clone(), "test", opts)
+        .await
+        .unwrap();
+    let q = Arc::new(q);
+    let id = q.enqueue(WORK, vec![7u8; 256]).await.unwrap();
+    let waiter = tokio::spawn({
+        let (q, id) = (q.clone(), id.clone());
+        async move { q.wait_for_completion(&id).await }
+    });
+    while !q.core.completion_waiters.has_waiter() {
+        tokio::task::yield_now().await;
+    }
+    let cancel = CancelEntry { job_id: id.clone() };
+    sender(&store).send(WORK, cancel).await.unwrap();
+
+    // The pass flushes its batch, and the gate stops that flush.
+    faults.wal_put_gate.hold_next();
+    let pass = tokio::spawn({
+        let q = q.clone();
+        async move { q.apply_inbox_now().await }
+    });
+    faults.wal_put_gate.reached().await;
+    assert!(q.view().get_job(&id).await.unwrap().is_none());
+    assert!(!waiter.is_finished());
+    assert_eq!(object_count(&payloads, "test-payloads").await, 1);
+
+    faults.wal_put_gate.release();
+    pass.await.unwrap().unwrap();
+    let outcome = waiter.await.unwrap().unwrap();
+    assert!(matches!(outcome, WaitOutcome::Cancelled), "{outcome:?}");
+    Arc::into_inner(q).unwrap().close().await.unwrap();
+    // The payload object of the removed job is deleted once, by the durable
+    // task.
+    assert_eq!(object_count(&payloads, "test-payloads").await, 0);
+    assert_eq!(payload_faults.deletes(), 1);
 }
 
 #[tokio::test]

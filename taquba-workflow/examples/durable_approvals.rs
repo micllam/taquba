@@ -235,11 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Mode::Run => {
             let outcome = runtime
-                .submit(RunSpec {
-                    run_id: Some(run_id.clone()),
-                    input: Vec::new(),
-                    ..Default::default()
-                })
+                .submit(RunSpec::new(run_id.clone(), Vec::new()))
                 .await?;
             if !outcome.newly_submitted
                 && let Some(run) = runtime.view().terminated_run(&outcome.run_id).await?

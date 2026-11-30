@@ -73,7 +73,7 @@ use crate::keys::{KeyTag, QueueName, inbox_failure_key, inbox_record_key, tag_pr
 use crate::objects::delete_objects;
 use crate::queue_core::QueueCore;
 use crate::time_bound::TimeBound;
-use crate::txn::{Attempt, Durability};
+use crate::txn::{Attempt, Durability, Offloads};
 
 /// The objects that a pass settles before one flush of their commits and the
 /// deletion of the objects.
@@ -412,13 +412,16 @@ impl QueueCore {
             return Ok(());
         }
         let cleared = &cleared;
-        self.retry(Durability::Deferred, |txn| async move {
+        self.transition(Durability::Deferred, Offloads::none(), || async move {
+            let txn = self.begin()?;
             for key in cleared {
                 txn.delete(key)?;
             }
-            Ok((txn, Attempt::Commit(())))
+            Ok(Attempt::Commit(txn, ()))
         })
-        .await
+        .await?
+        .into_value();
+        Ok(())
     }
 
     /// The rejection of the entry `id` of `queue` after the failed read `err`,
@@ -440,11 +443,13 @@ impl QueueCore {
             .and_then(|value| <[u8; 8]>::try_from(value.as_ref()).ok())
             .map(u64::from_be_bytes);
         let Some(first) = first else {
-            self.retry(Durability::Awaited, |txn| async move {
+            self.transition(Durability::Awaited, Offloads::none(), || async move {
+                let txn = self.begin()?;
                 txn.put(key, now.to_be_bytes())?;
-                Ok((txn, Attempt::Commit(())))
+                Ok(Attempt::Commit(txn, ()))
             })
-            .await?;
+            .await?
+            .into_value();
             return Ok(None);
         };
         let after = crate::clock::millis(INBOX_UNREADABLE_AFTER);
@@ -456,18 +461,14 @@ impl QueueCore {
     }
 
     /// Settle the entries of `batch`, then flush their commits once and delete
-    /// the payloads of the jobs that they removed and their objects. An error
-    /// at an entry ends the batch after the flush and the deletes of the
-    /// entries before it.
+    /// their objects. An error at an entry ends the batch after the flush and
+    /// the deletes of the entries before it. The durable task deletes the
+    /// payload of a job that a cancel removed.
     async fn inbox_batch(&self, inbox: &InboxState, batch: &[PendingEntry]) -> Result<()> {
         let mut settled = Vec::new();
-        let mut payload_refs = Vec::new();
-        let applied = self
-            .settle_batch(inbox, batch, &mut settled, &mut payload_refs)
-            .await;
+        let applied = self.settle_batch(inbox, batch, &mut settled).await;
         if !settled.is_empty() {
             self.db.flush().await?;
-            self.payload_store.delete_all(payload_refs).await;
             inbox.delete_all(settled).await;
         }
         applied
@@ -481,7 +482,6 @@ impl QueueCore {
         inbox: &InboxState,
         batch: &[PendingEntry],
         settled: &mut Vec<Path>,
-        payload_refs: &mut Vec<String>,
     ) -> Result<()> {
         let mut reads = FuturesOrdered::new();
         let (mut next, mut reading) = (0, 0);
@@ -498,8 +498,7 @@ impl QueueCore {
             }
             let prefetched = reads.next().await.expect("one read per entry")?;
             reading -= entry.size();
-            self.settle_entry(inbox, entry, prefetched, payload_refs)
-                .await?;
+            self.settle_entry(inbox, entry, prefetched).await?;
             settled.push(entry.location().clone());
         }
         Ok(())
@@ -524,14 +523,11 @@ impl QueueCore {
     /// before the application, and an entry without it is read here unless the
     /// pass rejects it without a read. An entry whose record exists is settled
     /// without an effect, and an entry deleted after the listing is skipped.
-    /// The payload ref of a job that the application removed goes to
-    /// `payload_refs`.
     async fn settle_entry(
         &self,
         inbox: &InboxState,
         entry: &PendingEntry,
         prefetched: Option<Read>,
-        payload_refs: &mut Vec<String>,
     ) -> Result<()> {
         let (queue, id, kind) = (entry.queue(), entry.id(), entry.kind());
         if self.db.get(inbox_record_key(queue, id)).await?.is_some() {
@@ -560,10 +556,7 @@ impl QueueCore {
             }
         };
         let outcome = match decoded {
-            Ok(inbox_entry) => {
-                self.apply_entry(queue, &record, inbox_entry, payload_refs)
-                    .await?
-            }
+            Ok(inbox_entry) => self.apply_entry(queue, &record, inbox_entry).await?,
             Err(rejection) => self.commit_rejection(&record, rejection).await?,
         };
         if let InboxOutcome::Rejected(reason) = &outcome {

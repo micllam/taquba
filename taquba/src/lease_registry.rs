@@ -11,15 +11,17 @@
 //! start. Renewal is therefore a memory operation without a durable write.
 //!
 //! The registry uses the claim id as part of its key, so each claim has its own
-//! entry. Two rules keep the registry coherent with the store:
+//! entry. Three rules keep the registry coherent with the store:
 //!
-//! **Insert before the commit.** An entry is inserted before the transaction
-//! writing its claim commits. A claim that fails to commit, including one that
-//! lost to another claim of the job, leaves its entry and the winner's entry
-//! intact. The store does not have a record at the loser's key, so the reaper
-//! drops the loser's entry once its expiry passes. The store can apply the
-//! commit of a claim whose future was dropped, and the reaper finds that claim
-//! through the entry inserted before the commit.
+//! **Insert before the commit.** An entry is inserted without an expiry before
+//! the transaction writing its claim commits. A claim that does not commit,
+//! including one that lost to another claim of the job, removes its entry and
+//! leaves the winner's entry intact.
+//!
+//! **Activate at the flush.** An entry receives its expiry when the durable
+//! task applies the commit of its claim, before the claim call delivers the
+//! claim. The lease therefore starts at the flush, also for a claim call that
+//! its caller dropped, and the reaper examines only a durable claim.
 //!
 //! **Remove after the commit.** An entry is removed only after the transaction
 //! ending its claim commits.
@@ -51,7 +53,9 @@ use crate::error::{Error, Result};
 use crate::keys::QueueName;
 
 struct Entry {
-    expires_at: u64,
+    /// The expiry of the lease, or `None` until the flush of the claim.
+    /// `by_expiry` lists only the entries with an expiry.
+    expires_at: Option<u64>,
     /// The claim's cooperative cancellation token, fired by
     /// [`LeaseRegistry::cancel`].
     cancel: CancellationToken,
@@ -99,20 +103,38 @@ impl LeaseRegistry {
         Self::default()
     }
 
-    /// Record a claim's lease and cancellation token. The entries of other
-    /// claims of the job stay in place. Called before the transaction writing
-    /// the claim commits, so a failed commit leaves a stale entry, which the
-    /// reaper discards once its expiry passes.
-    pub(crate) fn insert(&self, key: ClaimKey, expires_at: u64, cancel: CancellationToken) {
-        let mut inner = self.lock();
-        inner.by_expiry.insert((expires_at, key.clone()));
+    /// Record the cancellation token of a staged claim, without an expiry. The
+    /// entries of other claims of the job stay in place. Called before the
+    /// transaction writing the claim commits. The transaction removes the entry
+    /// when the claim does not commit, and [`Self::activate`] starts its lease.
+    pub(crate) fn insert_pending(&self, key: ClaimKey, cancel: CancellationToken) {
         let entry = Entry {
-            expires_at,
+            expires_at: None,
             cancel,
             reaping: false,
         };
-        let previous = inner.by_claim.insert(key, entry);
+        let previous = self.lock().by_claim.insert(key, entry);
         debug_assert!(previous.is_none(), "claim ids are unique");
+    }
+
+    /// Start the lease of the claim `key` with the expiry `expires_at`, once
+    /// the commit of the claim is durable. A claim without an entry stays
+    /// without a lease.
+    pub(crate) fn activate(&self, key: &ClaimKey, expires_at: u64) {
+        let mut inner = self.lock();
+        let Some(entry) = inner.by_claim.get_mut(key) else {
+            return;
+        };
+        debug_assert!(entry.expires_at.is_none(), "a lease starts once");
+        entry.expires_at = Some(expires_at);
+        inner.by_expiry.insert((expires_at, key.clone()));
+    }
+
+    /// Record a durable claim: its token and a lease that ends at `expires_at`.
+    #[cfg(test)]
+    pub(crate) fn insert(&self, key: ClaimKey, expires_at: u64, cancel: CancellationToken) {
+        self.insert_pending(key.clone(), cancel);
+        self.activate(&key, expires_at);
     }
 
     /// Raise the expiry of the lease of the claim `key` to `expires_at` when
@@ -135,7 +157,11 @@ impl LeaseRegistry {
             return Err(Error::ClaimLost);
         }
         let old_expires = match inner.by_claim.get(key) {
-            Some(e) if !e.reaping => e.expires_at,
+            Some(Entry {
+                expires_at: Some(expires_at),
+                reaping: false,
+                ..
+            }) => *expires_at,
             _ => return Err(Error::ClaimLost),
         };
         if cancel.is_cancelled() {
@@ -150,14 +176,14 @@ impl LeaseRegistry {
             .by_claim
             .get_mut(key)
             .expect("entry present above")
-            .expires_at = expires_at;
+            .expires_at = Some(expires_at);
         Ok((expires_at, true))
     }
 
     /// The expiry of the lease of the claim `key`, or `None` when the claim
-    /// does not have an entry.
+    /// does not have an entry or is not yet durable.
     pub(crate) fn expiry(&self, key: &ClaimKey) -> Option<u64> {
-        self.lock().by_claim.get(key).map(|entry| entry.expires_at)
+        self.lock().by_claim.get(key)?.expires_at
     }
 
     /// Fire the cancellation token of every claim of the job with an entry: the
@@ -215,11 +241,14 @@ impl LeaseRegistry {
     }
 
     /// Remove the entry of the claim `key`. Called after the transaction ending
-    /// the claim commits. The entries of other claims of the job stay in place.
+    /// the claim commits, and for a staged claim that did not commit. The
+    /// entries of other claims of the job stay in place.
     pub(crate) fn remove(&self, key: &ClaimKey) {
         let mut inner = self.lock();
-        if let Some(entry) = inner.by_claim.remove(key) {
-            inner.by_expiry.remove(&(entry.expires_at, key.clone()));
+        if let Some(entry) = inner.by_claim.remove(key)
+            && let Some(expires_at) = entry.expires_at
+        {
+            inner.by_expiry.remove(&(expires_at, key.clone()));
         }
     }
 
@@ -228,12 +257,13 @@ impl LeaseRegistry {
         self.lock().by_claim.len()
     }
 
-    /// The expiry and the claim id of each entry of the job, in claim id order.
+    /// The expiry and the claim id of each durable claim of the job, in claim
+    /// id order.
     #[cfg(test)]
     pub(crate) fn leases(&self, queue: &QueueName, id: &str) -> Vec<(u64, u64)> {
         self.lock()
             .job_entries(queue, id)
-            .map(|(key, entry)| (entry.expires_at, key.claim_id))
+            .filter_map(|(key, entry)| Some((entry.expires_at?, key.claim_id)))
             .collect()
     }
 

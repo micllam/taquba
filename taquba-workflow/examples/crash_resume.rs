@@ -122,11 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Submission is idempotent on the run id across restarts: a later process
     // finds the durable run record and this call is a no-op.
     let outcome = runtime
-        .submit(RunSpec {
-            run_id: Some(RunId::new(RUN_ID)?),
-            input: Vec::new(),
-            ..Default::default()
-        })
+        .submit(RunSpec::new(RunId::new(RUN_ID)?, Vec::new()))
         .await?;
 
     if !outcome.newly_submitted

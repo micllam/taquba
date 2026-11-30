@@ -713,7 +713,7 @@ async fn a_cancel_request_does_not_reach_a_re_submission_of_the_run_id() {
         .build()
         .unwrap();
     let spec = RunSpec {
-        run_id: Some(rid("again")),
+        run_id: rid("again"),
         input: b"x".to_vec(),
         ..Default::default()
     };

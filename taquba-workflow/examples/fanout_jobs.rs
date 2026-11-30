@@ -139,10 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "https://example.com/c",
     ];
     let handle = runtime
-        .submit(RunSpec {
-            input: urls.join("\n").into_bytes(),
-            ..Default::default()
-        })
+        .submit(RunSpec::new(RunId::new("crawl")?, urls.join("\n")))
         .await?;
     println!("submitted run {}", handle.run_id);
 

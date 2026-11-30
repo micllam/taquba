@@ -239,6 +239,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_job_of_enqueue_with_effects_reads_its_count_changes() {
+        let q = open(&MockClock::new(INITIAL)).await;
+        let (outcome, _) = q
+            .enqueue_with_effects(
+                "jobs",
+                b"next".to_vec(),
+                waiting("batch"),
+                SettlementEffects::default().count_up("batch"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(job(&q, outcome.id()).await.status, JobStatus::Scheduled);
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dedup_hit_discards_the_count_changes_of_its_effects() {
+        let q = open(&MockClock::new(INITIAL)).await;
+        let opts = || EnqueueOptions::default().dedup_key("d".to_string());
+        q.enqueue_with("jobs", b"first".to_vec(), opts())
+            .await
+            .unwrap();
+        let (outcome, _) = q
+            .enqueue_with_effects(
+                "jobs",
+                b"second".to_vec(),
+                opts(),
+                SettlementEffects::default().count_up("batch"),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::queue::EnqueueResult::AlreadyEnqueued(_)
+        ));
+        // The count stays at zero, so a job that waits for it starts pending.
+        let id = q
+            .enqueue_with("jobs", b"next".to_vec(), waiting("batch"))
+            .await
+            .unwrap();
+        assert_eq!(job(&q, &id).await.status, JobStatus::Pending);
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_count_wait_requires_run_at() {
         let q = open(&MockClock::new(INITIAL)).await;
         let err = q

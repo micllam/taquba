@@ -123,7 +123,7 @@ impl SubmitCommand {
 
     fn into_spec(self) -> RunSpec {
         RunSpec {
-            run_id: Some(self.run_id),
+            run_id: self.run_id,
             input: self.input,
             options: RunOptions {
                 headers: self.headers,
@@ -624,7 +624,7 @@ mod tests {
         let shutdown = spawn(&runtime);
         runtime
             .submit(crate::RunSpec {
-                run_id: Some(rid("run-2")),
+                run_id: rid("run-2"),
                 input: b"wait".to_vec(),
                 ..Default::default()
             })
@@ -695,11 +695,11 @@ mod tests {
         assert_eq!(end.result, None);
 
         // Once the `run_at` of the submissions and the memo retention have
-        // passed, the sweep removes the run. No submission starts a new run of
-        // its id.
+        // passed, a sweep removes the run: this pass, or the sweep task of
+        // `run` before it. No submission starts a new run of its id.
         advance(&clock, Duration::from_secs(3_600)).await;
         queue.promote_scheduled_now().await.unwrap();
-        assert_eq!(runtime.inner.core.sweep_once().await.unwrap(), 1);
+        runtime.inner.core.sweep_once().await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(runtime.status(&rid("run-3")).await.unwrap().is_none());
         let _ = shutdown.send(());

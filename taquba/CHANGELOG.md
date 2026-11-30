@@ -27,9 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Claimed` key space has a new on-disk layout. Every claimed job of a store
   must be settled before the upgrade.
 - A claim now returns once it is durable, so every delivery counts toward
-  `max_attempts` across a crash. A caller must now raise the timeout around a
-  claim above one `OpenOptions::flush_interval` plus the write latency of the
-  store.
+  `max_attempts` across a crash, and its lease starts at that return. A caller
+  must now raise the timeout around a claim above one
+  `OpenOptions::flush_interval` plus the write latency of the store.
 - Updated slatedb from 0.18.0 to 0.18.1.
 - `JobRecord::payload` is a `Payload`, which has the bytes of an inline payload
   or the object name of an offloaded payload, and `JobRecord::payload_ref` is
@@ -47,6 +47,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A stored job record has its payload in the single key `payload`, so this
   release cannot read a record that 0.17.0 wrote. An upgrade must open a new
   store and enqueue in it each job of the old store that must still run.
+- Each write of `Queue` that commits a transaction sends it to a task of the
+  queue, so a call that is dropped at a timeout after the task took its
+  transaction still commits its write. A caller that retries an enqueue after a
+  dropped call must now pass `EnqueueOptions::dedup_key` or
+  `EnqueueOptions::id_override`.
+- An awaited write of `Queue` that ends without a commit, such as an enqueue
+  whose dedup key exists, returns once the state that it read is durable, up to
+  one `OpenOptions::flush_interval` later than in 0.17.0. A caller that bounds
+  such a call with a timeout must now allow for that interval.
+- `Queue::wait_for_completion` returns the outcome of a dead letter by lease
+  expiry and of a cancel through the inbox once the transition is durable, up to
+  one `OpenOptions::flush_interval` later than in 0.17.0. A caller that bounds
+  the wait with a timeout must now allow for that interval.
 
 ### Removed
 
@@ -92,6 +105,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `QueueView::get_job` returns a job whose payload object is missing, and
   `Queue::wait_for_completion` returns `WaitOutcome::Dead` for such a dead job.
   In 0.17.0 both failed with `Error::PayloadMissing`.
+- An enqueue or a settlement whose store closes during its flush keeps the
+  payload objects that it wrote. In 0.17.0 it deleted them, and the final flush
+  of the close could make the record durable without its payload object.
+- A job of `Queue::enqueue_with_effects` that waits for a count reads the count
+  changes of its effects. In 0.17.0 it read the count before them, so a job that
+  waited for a count that its own effects raised started at once.
+- `Queue::wait_for_completion` that starts during the flush of an ack, a dead
+  letter or a cancel returns the outcome of that transition once it is durable.
+  In 0.17.0 it returned `WaitOutcome::NotFound` for a removed record, and the
+  outcome of a kept record before the record was durable.
+- `Queue::wait_for_completion_timeout` applies its timeout to the read of the
+  record as well. In 0.17.0 the read was outside the timeout.
 
 ## [0.17.0] - 2026-11-06
 

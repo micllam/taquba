@@ -587,7 +587,7 @@ impl RunGroup {
                 .submit_member(
                     &membership,
                     RunSpec {
-                        run_id: Some(run_id),
+                        run_id,
                         input: member.input,
                         options: RunOptions {
                             max_attempts_per_step: options
@@ -1136,7 +1136,7 @@ mod tests {
         assert_eq!(members[0].record.run_id, rerun_id);
         let plain = runtime
             .submit(RunSpec {
-                run_id: Some(rerun_id),
+                run_id: rerun_id,
                 input: b"a".to_vec(),
                 ..Default::default()
             })
@@ -1437,7 +1437,7 @@ mod tests {
             .unwrap();
         waiting
             .submit(RunSpec {
-                run_id: Some(rid("waiter")),
+                run_id: rid("waiter"),
                 ..RunSpec::default()
             })
             .await

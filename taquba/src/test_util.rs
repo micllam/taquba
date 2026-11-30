@@ -62,6 +62,46 @@ pub(crate) fn offload_opts() -> OpenOptions {
     }
 }
 
+/// Poll `future` once, as a caller does that then drops its call.
+pub(crate) fn poll_once<F: Future + ?Sized>(
+    future: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    future.poll(&mut cx)
+}
+
+/// Poll `call` until the committer of `q` has taken its commit, then drop it,
+/// as a caller does whose call ends during its commit.
+pub(crate) async fn drop_in_commit<F: Future>(q: &Queue, call: F) {
+    let taken = q.core.committer.taken();
+    let mut call = std::pin::pin!(call);
+    while q.core.committer.taken() == taken {
+        assert!(poll_once(call.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The points of the commit path where a test makes the next pass panic.
+#[derive(Default)]
+pub(crate) struct PanicPoints(std::sync::Mutex<Option<&'static str>>);
+
+impl PanicPoints {
+    /// Make the next pass of `point` panic.
+    pub(crate) fn arm(&self, point: &'static str) {
+        *self.0.lock().unwrap() = Some(point);
+    }
+
+    /// Panic when `point` is armed, and disarm it.
+    pub(crate) fn hit(&self, point: &'static str) {
+        let mut armed = self.0.lock().unwrap();
+        if *armed == Some(point) {
+            *armed = None;
+            drop(armed);
+            panic!("a test panic at {point}");
+        }
+    }
+}
+
 /// Number of objects under `prefix` in `store`. Payload objects for a queue
 /// opened at `"test"` live under `"test-payloads"`.
 pub(crate) async fn object_count(store: &Arc<dyn ObjectStore>, prefix: &str) -> usize {
@@ -71,6 +111,39 @@ pub(crate) async fn object_count(store: &Arc<dyn ObjectStore>, prefix: &str) -> 
         .unwrap()
         .objects
         .len()
+}
+
+/// Wait until `store` has `count` objects under `prefix`. The durable task
+/// deletes the payload object of a removed record after the flush of its
+/// commit, so the delete follows the write that caused it.
+pub(crate) async fn wait_for_object_count(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    count: usize,
+) {
+    for _ in 0..400 {
+        if object_count(store, prefix).await == count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let found = object_count(store, prefix).await;
+    panic!("{found} objects under {prefix} after four seconds, expected {count}");
+}
+
+/// A copy of every object of `store`: the state that a crash leaves.
+pub(crate) async fn crash_copy(store: &Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    use futures_util::TryStreamExt;
+    use slatedb::object_store::ObjectStoreExt;
+
+    let copy: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let objects: Vec<_> = store.list(None).try_collect().await.unwrap();
+    for object in objects {
+        let bytes = store.get(&object.location).await.unwrap();
+        let bytes = bytes.bytes().await.unwrap();
+        copy.put(&object.location, bytes.into()).await.unwrap();
+    }
+    copy
 }
 
 /// Delete every payload object of the queue opened at `"test"` on `store`.
@@ -115,12 +188,52 @@ pub(crate) struct FaultStore {
     hold_list: AtomicBool,
     list_release: Arc<tokio::sync::Notify>,
     lists: AtomicUsize,
+    deletes: Arc<AtomicUsize>,
+    /// Stops a put of a WAL object before the store applies it.
+    pub(crate) wal_put_gate: Gate,
+}
+
+/// A point of a [`FaultStore`] that stops the next request until its release.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    hold_next: AtomicBool,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Gate {
+    /// Hold the next request that passes the gate.
+    pub(crate) fn hold_next(&self) {
+        self.hold_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait until a request has reached the gate and is held.
+    pub(crate) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Release the held request.
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+
+    async fn pass(&self) {
+        if self.hold_next.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+    }
 }
 
 impl FaultStore {
     pub(crate) fn wrap() -> Arc<Self> {
+        Self::over(Arc::new(InMemory::new()))
+    }
+
+    /// A fault store over the objects of `inner`.
+    pub(crate) fn over(inner: Arc<dyn ObjectStore>) -> Arc<Self> {
         Arc::new(Self {
-            inner: Arc::new(InMemory::new()),
+            inner,
             fail_puts: AtomicBool::new(false),
             fail_deletes: AtomicBool::new(false),
             fail_reads: std::sync::Mutex::new(None),
@@ -128,7 +241,14 @@ impl FaultStore {
             hold_list: AtomicBool::new(false),
             list_release: Arc::new(tokio::sync::Notify::new()),
             lists: AtomicUsize::new(0),
+            deletes: Arc::new(AtomicUsize::new(0)),
+            wal_put_gate: Gate::default(),
         })
+    }
+
+    /// The number of deletes requested, with the deletes that failed.
+    pub(crate) fn deletes(&self) -> usize {
+        self.deletes.load(Ordering::SeqCst)
     }
 
     /// Hold the next list until [`Self::release_list`].
@@ -205,6 +325,10 @@ impl ObjectStore for FaultStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> StoreResult<PutResult> {
+        // A held put fails at its release when the puts fail by then.
+        if location.as_ref().contains("/wal/") {
+            self.wal_put_gate.pass().await;
+        }
         if self.put_fails() {
             return Err(Self::synthetic_503());
         }
@@ -236,6 +360,12 @@ impl ObjectStore for FaultStore {
         &self,
         locations: BoxStream<'static, StoreResult<StorePath>>,
     ) -> BoxStream<'static, StoreResult<StorePath>> {
+        let deletes = self.deletes.clone();
+        let locations = locations
+            .inspect(move |_| {
+                deletes.fetch_add(1, Ordering::SeqCst);
+            })
+            .boxed();
         if self.fail_deletes.load(Ordering::SeqCst) {
             return locations
                 .map(|location| location.and(Err(Self::synthetic_503())))

@@ -9,6 +9,7 @@ use std::time::Duration;
 use futures_util::TryStreamExt;
 use tracing::warn;
 
+use crate::committer::AtCommit;
 use crate::effects::{KvCompare, SettlementEffects};
 use crate::error::{Error, Result};
 use crate::kv::KvOrder;
@@ -97,8 +98,8 @@ impl ExpiryIndex {
     }
 
     /// Records that an entry at `at_ms` is committed. Called after the commit.
-    pub(crate) fn written(&self, at_ms: u64) {
-        self.bound.lower(at_ms);
+    pub(crate) fn written(&self, at_commit: &AtCommit, at_ms: u64) {
+        self.bound.lower(at_commit, at_ms);
     }
 
     /// One pass at `now_ms`: calls `clear` with the time and the suffix of

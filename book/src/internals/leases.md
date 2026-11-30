@@ -125,14 +125,14 @@ ack, nack, dead_letter, renewal      the reaper, Queue::cancel
 ```
 
 The claim id is part of the entry's key, so each claim of a job has its own
-entry. When two claims of a job race, both the winner and the loser have an
-entry.
+entry. When two claims of a job race, both have an entry until the loser's
+transaction conflicts, which removes the loser's entry.
 
 Each field of the entry has its writer and its reader:
 
 | Field | Written by | Read by |
 | --- | --- | --- |
-| expiry | The claim sets it, and renewal extends it. | The reaper, which takes the entries that are due, soonest first, through a second index of the entries that orders them by expiry. It reads the claimed record at the entry's claim id. |
+| expiry | The durable task sets it at the flush of the claim's commit, and renewal extends it. | The reaper, which takes the entries that are due, soonest first, through a second index of the entries that orders them by expiry. It reads the claimed record at the entry's claim id. |
 | cancellation token | The claim creates it. | `Queue::cancel` fires the token of every entry of the job, a close of the store fires every token, and the worker stops early when its token fires. |
 | reaping mark | The reaper sets it when the entry is due. | Renewal, which refuses a marked entry. |
 
@@ -145,19 +145,19 @@ Nothing in the registry is written to the store, because a lease matters only to
 the process that owns it. Recovery when the queue opens returns every claim it
 finds, regardless of its expiry.
 
-Two rules keep the registry coherent with the store:
+Three rules keep the registry coherent with the store:
 
-- The queue inserts the entry before the claim's transaction commits. A failed
-  commit therefore leaves a stale entry, and the reaper drops it when it is due
-  and does not find a record at the claim's key. The opposite order would risk a
-  missing entry. The store can apply a commit whose claim future was dropped,
-  and that claim's entry would then be missing. The reaper would not see the
-  live claim until the queue opens again, and a cancellation that arrived during
-  the commit would not find a token to fire.
+- The queue inserts the entry without an expiry before the claim's transaction
+  commits, so a cancellation that arrives during the commit finds a token to
+  fire. A transaction that does not commit removes the entry.
+- The durable task gives the entry its expiry at the flush of the claim's
+  commit, before the call delivers the claim. The lease therefore starts at the
+  flush, also for a claim call that its caller dropped, and the reaper takes
+  only a durable claim as due.
 - The queue removes the entry only after the transaction that ends the claim
   commits. The removal leaves the entries of other claims of the job in place.
 
-The second rule makes the registry lag the store. Between an ending commit and
+The third rule makes the registry lag the store. Between an ending commit and
 its removal, the entry still refers to a claim that already ended.
 
 ## When the store closes

@@ -80,84 +80,35 @@ impl PayloadStore {
         }
     }
 
-    /// Delete a payload object. A missing object is treated as success so
-    /// deletion retries after a partial failure complete cleanly.
-    pub(crate) async fn delete(&self, payload_ref: &str) -> Result<()> {
-        match self.store.delete(&self.object_path(payload_ref)).await {
-            Ok(()) | Err(ObjectStoreError::NotFound { .. }) => Ok(()),
-            Err(err) => Err(Error::PayloadStore(err)),
-        }
-    }
-
     /// Offload `job`'s payload when it exceeds the threshold: the payload is
     /// written once as an object named by a new ULID, and
     /// [`JobRecord::payload`] becomes [`Payload::Offloaded`] with that name.
     /// Runs before the transaction that writes the record, so a committed
     /// record never points at an unwritten object. The object name is unique to
     /// this call, so it cannot overwrite another job's object, including when a
-    /// duplicate-id enqueue is later rejected.
-    pub(crate) async fn offload(&self, job: &mut JobRecord) -> Result<()> {
+    /// duplicate-id enqueue is later rejected. Returns the name of the object
+    /// written, or `None` for a payload that stays inline.
+    pub(crate) async fn offload(&self, job: &mut JobRecord) -> Result<Option<String>> {
         let Some(threshold) = self.offload_threshold else {
-            return Ok(());
+            return Ok(None);
         };
         let Payload::Inline(bytes) = &mut job.payload else {
-            return Ok(());
+            return Ok(None);
         };
         if bytes.len() <= threshold {
-            return Ok(());
+            return Ok(None);
         }
         let payload_ref = Ulid::new().to_string();
         self.put(&payload_ref, std::mem::take(bytes)).await?;
-        job.payload = Payload::Offloaded(payload_ref);
-        Ok(())
-    }
-
-    /// Offload every oversized payload in `jobs`, in order. On a failure the
-    /// objects already written for earlier entries are deleted (no record
-    /// points at them yet) and the error is returned.
-    pub(crate) async fn offload_all<'a, I>(&self, jobs: I) -> Result<()>
-    where
-        I: IntoIterator<Item = &'a mut JobRecord>,
-    {
-        let mut jobs: Vec<&mut JobRecord> = jobs.into_iter().collect();
-        for i in 0..jobs.len() {
-            if let Err(err) = self.offload(&mut *jobs[i]).await {
-                for job in &jobs[..i] {
-                    self.delete_for(job).await;
-                }
-                return Err(err);
-            }
-        }
-        Ok(())
-    }
-
-    /// Delete the payload object of `job` when its payload is offloaded, and
-    /// log any failure. Called only after the transaction that removed (or
-    /// declined to write) the record: an earlier deletion can leave a live
-    /// record whose payload is gone.
-    pub(crate) async fn delete_for(&self, job: &JobRecord) {
-        if let Payload::Offloaded(payload_ref) = &job.payload {
-            self.delete_best_effort(payload_ref, &job.id).await;
-        }
-    }
-
-    /// Delete a payload object, and log any failure without returning it. Used
-    /// after a record-removing transaction commits, where an error misreports
-    /// an operation that already took effect. A failed deletion leaves an
-    /// orphaned object.
-    pub(crate) async fn delete_best_effort(&self, payload_ref: &str, job_id: &str) {
-        if let Err(err) = self.delete(payload_ref).await {
-            tracing::warn!(
-                job_id,
-                payload_ref,
-                "failed to delete payload object: {err}"
-            );
-        }
+        job.payload = Payload::Offloaded(payload_ref.clone());
+        Ok(Some(payload_ref))
     }
 
     /// Delete the objects of `payload_refs` through the bulk delete of the
-    /// object store, and log one warning for the failed deletes. The caller
-    /// must make the removals of their records durable first.
+    /// object store, and log one warning for the failed deletes. A failed
+    /// delete leaves an orphaned object. The caller must pass only objects that
+    /// no record contains: after the removal of the record is durable, or after
+    /// a transaction that did not write the record.
     pub(crate) async fn delete_all(&self, payload_refs: Vec<String>) {
         let paths = payload_refs
             .iter()

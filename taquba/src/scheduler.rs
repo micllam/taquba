@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::job::JobRecord;
 use crate::keys::{KeyTag, parse_key_timestamp, tag_prefix};
 use crate::queue_core::QueueCore;
-use crate::txn::{Attempt, Durability};
+use crate::txn::{Attempt, Durability, Offloads, Transition};
 
 pub(crate) struct Scheduler {
     core: Arc<QueueCore>,
@@ -80,18 +80,19 @@ impl QueueCore {
         // durable commit flushes preceding WAL entries, so a job's
         // post-promotion history is never durable without the promotion itself.
         let promoted = self
-            .retry(Durability::Deferred, |mut txn| async move {
+            .transition(Durability::Deferred, Offloads::none(), || async move {
+                let mut txn = self.begin()?;
                 let Some(raw) = txn.get(scheduled_key_bytes).await? else {
                     // Already promoted by a concurrent call, so the attempt
                     // aborts.
-                    return Ok((txn, Attempt::Abort(None)));
+                    return Ok(Attempt::Abort(()));
                 };
                 let mut job = JobRecord::decode(scheduled_key_bytes, &raw)?;
                 txn.stage_to_pending(scheduled_key_bytes, &mut job)?;
-                Ok((txn, Attempt::Commit(Some(job))))
+                Ok(Attempt::Commit(txn, job))
             })
             .await?;
-        if let Some(job) = promoted {
+        if let Transition::Committed(job, _) = promoted {
             debug!(
                 queue = %job.queue,
                 job_id = %job.id,
@@ -104,7 +105,6 @@ impl QueueCore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::test_util::*;
 
     #[tokio::test]

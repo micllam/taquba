@@ -2,22 +2,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use slatedb::Db;
 use slatedb::config::Settings;
 use slatedb::object_store::ObjectStore;
+use slatedb::{Db, IsolationLevel};
 use tokio::sync::oneshot;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, instrument, warn};
 
 use crate::background::{BackgroundTask, Ticker};
 use crate::claim::{Claim, ClaimKey};
 use crate::claim_cursor::ClaimCursor;
 use crate::clock::{self, Clock};
-use crate::completion::{CompletionWaiters, Registration};
+use crate::committer::Committer;
+use crate::completion::{CompletionWaiters, Resolved, Wake};
+use crate::durable_log::{DurableLog, DurableTask};
 use crate::effects::{EnqueueRequest, PreparedEffects, SettlementEffects};
 use crate::error::{Error, Form, Result};
 use crate::history::AttemptOutcome;
 use crate::inbox::{Inbox, InboxState};
-use crate::job::{JobRecord, JobStatus};
+use crate::job::JobRecord;
 use crate::keys::QueueName;
 use crate::lease_registry::LeaseRegistry;
 use crate::options::{EnqueueOptions, OpenOptions, QueueConfig};
@@ -27,7 +30,7 @@ use crate::reaper::Reaper;
 use crate::scheduler::Scheduler;
 use crate::stats::QueueMergeOperator;
 use crate::time_bound::TimeBound;
-use crate::txn::ClaimEnd;
+use crate::txn::{ClaimEnd, get_indexed_job};
 use crate::ulids::MonotonicUlids;
 use crate::view::{Handle, QueueView};
 
@@ -180,6 +183,10 @@ pub(crate) fn backoff_delay(attempts: u32, base: Duration, max: Duration) -> Dur
 /// then call [`Queue::close`] to flush state and shut down background tasks
 /// cleanly.
 ///
+/// The queue runs its tasks on the Tokio runtime of the open, so that runtime
+/// must run until the close. After a shutdown of the runtime, each call fails
+/// and [`Queue::close`] panics in SlateDB.
+///
 /// An open re-queues every job that a previous process left claimed. Crash
 /// recovery therefore happens at open, and lease expiry detects a delivery that
 /// stops progressing while the process lives.
@@ -196,6 +203,30 @@ pub(crate) fn backoff_delay(attempts: u32, base: Duration, max: Duration) -> Dur
 /// error. A handler stops at its next await point, and blocking code or a task
 /// that it spawned continues to run.
 ///
+/// # Writes
+///
+/// An enqueue, a claim, a settlement, a cancel, a wake, a signal and a compare
+/// of the KV namespace each commit a transaction. Such a write runs its reads
+/// in its call and sends the transaction to the committer, a task that commits
+/// one transaction at a time. Up to 256 transactions wait for the committer,
+/// and a call beyond them waits for room.
+///
+/// A call that is dropped before the committer takes its transaction leaves the
+/// store as it was. A call dropped while it is waiting for room also leaves the
+/// payload objects that it offloaded. A call that is dropped later still
+/// commits its write with its consequences, and the caller loses only the
+/// result. A conflict is retried in the call, so the write of a dropped call
+/// whose commit conflicts ends without a commit. A caller that retries a write
+/// after a dropped call must make the write idempotent: an enqueue requires
+/// [`EnqueueOptions::dedup_key`] or [`EnqueueOptions::id_override`].
+///
+/// At [`Queue::close`] every caller has gone, so the committer drops each
+/// transaction that is waiting for it and deletes the payload objects of each.
+/// A queue that is dropped without a close ends the committer at its next await
+/// point, as a crash does. A panic of the committer closes the store, and each
+/// later call fails. [`Queue::kv_put`] and [`Queue::kv_delete`] write in the
+/// call itself.
+///
 /// # Background tasks
 ///
 /// Background tasks run while the queue and its store are open:
@@ -203,13 +234,13 @@ pub(crate) fn backoff_delay(attempts: u32, base: Duration, max: Duration) -> Dur
 /// - **Reaper**: re-queues or dead-letters jobs whose lease expired and runs
 ///   the done and dead-letter retention sweeps
 ///   ([`OpenOptions::reaper_interval`]).
-/// - **Scheduler**: promotes jobs whose `run_at` is past from the
-///   scheduled state to pending ([`OpenOptions::scheduler_interval`]).
-/// - **Metrics sampler**, when [`OpenOptions::metrics_sample_interval`] is
-///   set: emits per-queue depth and oldest-pending-age gauges.
-/// - **Liveness heartbeat**, when [`OpenOptions::liveness_heartbeat`] is
-///   set: commits a beat that a [`QueueReader`](crate::QueueReader) reads
-///   from another process.
+/// - **Scheduler**: promotes jobs whose `run_at` is past from the scheduled
+///   state to pending ([`OpenOptions::scheduler_interval`]).
+/// - **Metrics sampler**, when [`OpenOptions::metrics_sample_interval`] is set:
+///   emits per-queue depth and oldest-pending-age gauges.
+/// - **Liveness heartbeat**, when [`OpenOptions::liveness_heartbeat`] is set:
+///   commits a beat that a [`QueueReader`](crate::QueueReader) reads from
+///   another process.
 /// - **Inbox**, when [`OpenOptions::inbox`] is set: applies the entries that
 ///   another process sent
 ///   ([`InboxOptions::interval`](crate::InboxOptions::interval)).
@@ -236,6 +267,13 @@ pub struct Queue {
     /// counter.
     heartbeat: Option<BackgroundTask<crate::liveness::HeartbeatTask>>,
     close_watcher: BackgroundTask,
+    /// The task that applies the durable effects of each commit.
+    durable_task: BackgroundTask,
+    /// The task that commits each transaction and applies its consequences.
+    committer_task: BackgroundTask,
+    /// Fires [`QueueCore::abandoned`] when the queue is dropped without a
+    /// close.
+    abandoned: DropGuard,
 }
 
 /// Outcome of [`Queue::wait_for_completion`].
@@ -252,9 +290,13 @@ pub struct Queue {
 /// | Reaper dead-letter (lease expired past `max_attempts`) | `Dead(record)` |
 /// | [`Queue::cancel`] removing a `Pending`/`Scheduled` job | `Cancelled` |
 ///
-/// A job that was already terminal when the call began is reported from its
+/// A call that begins while a terminal transition is waiting for its flush
+/// receives the outcome of that transition once it is durable. A job whose
+/// terminal transition was durable when the call began is reported from its
 /// retained record (`Done` only under [`QueueConfig::keep_done_jobs`], `Dead`
-/// always). A job whose record was deleted before the call began is `NotFound`.
+/// always), and such a job without a record is `NotFound`. The call reports a
+/// record that it read, or its absence, only once the read is durable, so a
+/// removal by a retention sweep is `NotFound` once the sweep is durable.
 ///
 /// The record of an outcome is in its stored form, as
 /// [`QueueView::list_jobs`](crate::QueueView::list_jobs) describes it, so an
@@ -275,17 +317,10 @@ pub enum WaitOutcome {
     NotFound,
 }
 
-/// The state of a job at the start of a completion wait: its outcome when
-/// already terminal, otherwise the registration its outcome will arrive on.
-enum Completion {
-    Settled(WaitOutcome),
-    Pending(Registration),
-}
-
-/// The outcome a registration received. The sender is consumed only by a
-/// settlement, so the channel cannot close without an outcome.
-fn delivered(received: std::result::Result<WaitOutcome, oneshot::error::RecvError>) -> WaitOutcome {
-    received.expect("a completion sender is consumed only by a settlement")
+/// The wake a registration received. The sender is consumed only by the end of
+/// a mark, so the channel cannot close without a wake.
+fn delivered(received: std::result::Result<Wake, oneshot::error::RecvError>) -> Wake {
+    received.expect("a completion sender is consumed only by a wake")
 }
 
 impl Queue {
@@ -337,6 +372,7 @@ impl Queue {
             .map(|inbox| InboxState::new(inbox, &object_store, path).map(Arc::new))
             .transpose()?;
         let db = Arc::new(builder.build().await?);
+        let (committer, requests) = Committer::new();
         let core = Arc::new(QueueCore {
             view: QueueView::new(Handle::Writer(db.clone()), payload_store.clone()),
             db,
@@ -349,31 +385,48 @@ impl Queue {
             completion_waiters: Arc::new(CompletionWaiters::default()),
             payload_store,
             id_gen: MonotonicUlids::new(),
-            closed: tokio_util::sync::CancellationToken::new(),
+            closed: CancellationToken::new(),
             inbox,
+            committer,
+            abandoned: CancellationToken::new(),
+            durable: Arc::new(DurableLog::default()),
+        });
+        let abandoned = core.abandoned.clone().drop_guard();
+        let durable_task = DurableTask {
+            db: core.db.clone(),
+            log: core.durable.clone(),
+            payload_store: core.payload_store.clone(),
+            lease_registry: core.lease_registry.clone(),
+            clock: core.clock.clone(),
+        };
+        let durable_task =
+            BackgroundTask::spawn(&core.abandoned, |shutdown| durable_task.run(shutdown));
+        let committer_task = BackgroundTask::spawn(&core.abandoned, |shutdown| {
+            crate::committer::run(core.clone(), requests, shutdown)
         });
         let close_watcher = BackgroundTask::spawn(&core.closed, |shutdown| {
             crate::queue_core::watch_store_close(core.clone(), shutdown)
         });
+        let scope = core.clone();
         crate::claim_cursor::restore_cursor_state(&core).await?;
         // A claimed record found at open belongs to a process that no longer
         // owns the store, so its claim is lost and the job is re-queued
         // immediately. Runs after `restore_cursor_state` so each re-queued
         // job's pending insert is recorded against the restored bound.
-        core.requeue_interrupted_claims().await?;
+        scope.requeue_interrupted_claims().await?;
         // The first pass precedes the scheduler, so a signal that arrived
         // during downtime wakes a waiter whose timeout passed in the same
         // window before the scheduler promotes it.
-        let inbox_pass = Inbox::open(core.clone()).await?;
+        let inbox_pass = Inbox::open(scope.clone()).await?;
         let reaper_task = BackgroundTask::spawn_periodic(
             &core.closed,
             opts.reaper_interval,
-            Reaper::new(core.clone()),
+            Reaper::new(scope.clone()),
         );
         let scheduler_task = BackgroundTask::spawn_periodic(
             &core.closed,
             opts.scheduler_interval,
-            Scheduler::new(core.clone()),
+            Scheduler::new(scope),
         );
         let inbox_task = inbox_pass
             .map(|inbox| BackgroundTask::spawn_periodic(&core.closed, inbox.tick(), inbox));
@@ -404,6 +457,9 @@ impl Queue {
             metrics_sampler,
             heartbeat,
             close_watcher,
+            durable_task,
+            committer_task,
+            abandoned,
         })
     }
 
@@ -431,8 +487,9 @@ impl Queue {
         self.core.configs.get(queue)
     }
 
-    /// Wait until the store closes for any reason, including a fence by a
-    /// second writer.
+    /// Wait until the store has a close reason, including a fence by a second
+    /// writer and the close after a panic of a task of the queue. A close sets
+    /// its reason before its final flush, so the wait ends during that flush.
     pub(crate) async fn store_closed(&self) {
         self.core.closed.cancelled().await
     }
@@ -474,6 +531,10 @@ impl Queue {
     /// When `run_at` is in the past or is now, the job is written straight to
     /// pending. Otherwise it waits in the scheduled key space until the
     /// background scheduler promotes it.
+    ///
+    /// A call that is dropped before it returns can still enqueue its job. A
+    /// caller that retries after a timeout must therefore pass a `dedup_key` or
+    /// an `id_override`, or the retry enqueues a second job.
     ///
     /// A queue name outside the form of [`QueueName`] returns
     /// [`Error::InvalidQueueName`].
@@ -538,7 +599,7 @@ impl Queue {
         effects: SettlementEffects,
     ) -> Result<(EnqueueResult, Vec<EnqueueResult>)> {
         let prepared = self.core.prepare_job_record(queue, payload, opts)?;
-        let effects = self.core.prepare_effects(effects).await?;
+        let effects = self.core.prepare_effects(effects)?;
         self.core.write_job(prepared, effects).await
     }
 
@@ -560,7 +621,8 @@ impl Queue {
     /// returns [`Error::KvCompareFailed`] and leaves the store as it was. The
     /// effects are durable before the call returns `Ok`.
     pub async fn commit_effects(&self, effects: SettlementEffects) -> Result<Vec<EnqueueResult>> {
-        self.core.commit_effects(effects).await
+        let prepared = self.core.prepare_effects(effects)?;
+        self.core.commit_effects(prepared).await
     }
 
     /// Claim the next pending job using the configured default lease duration.
@@ -638,17 +700,18 @@ impl Queue {
     /// an attempt. After a crash, the next open requeues the job without
     /// waiting for its lease to expire, or dead-letters it after its last
     /// attempt. Fails with the store's error once the store closes, including a
-    /// fence by a second writer. The lease starts at the commit, before the
-    /// wait for the flush, so the worker receives `lease_duration` less that
-    /// wait.
+    /// fence by a second writer. The lease starts at the flush, when the call
+    /// returns its claim, so the holder receives the whole `lease_duration`.
     ///
     /// The record of the claim is in its stored form, without the bytes of an
     /// offloaded payload. The caller must read the bytes of either form with
     /// [`QueueView::payload`](crate::QueueView::payload), and a failed read
     /// does not end the claim.
     ///
-    /// A claim future dropped before it returns leaves its jobs claimed until
-    /// their leases expire, with the attempt consumed. A timeout around a claim
+    /// A call that is dropped before the committer takes its transaction leaves
+    /// its jobs pending. A call that is dropped later spends the attempt of
+    /// each job, unless its commit conflicts: the lease starts at the flush,
+    /// and the reaper requeues the job at its expiry. A timeout around a claim
     /// must therefore exceed one flush interval and the write latency of the
     /// store. [`Self::claim_with_wait`] bounds the wait for a job without
     /// dropping a claim.
@@ -673,12 +736,13 @@ impl Queue {
 
     /// Claim up to `max_jobs` pending jobs in one transaction.
     ///
-    /// Jobs are returned in claim order (priority, then enqueue order) and
-    /// share one lease with one start instant. Size batches so the lease covers
-    /// processing the whole batch, or renew leases as the batch progresses.
-    /// Returns an empty `Vec` when the queue is empty and fewer than `max_jobs`
-    /// jobs when the queue runs out. Fails with the store's error once the
-    /// store closes for any reason, including a fence by a second writer.
+    /// Jobs are returned in claim order (priority, then enqueue order), and the
+    /// lease of each starts once the batch is durable. Size batches so the
+    /// lease covers processing the whole batch, or renew leases as the batch
+    /// progresses. Returns an empty `Vec` when the queue is empty and fewer
+    /// than `max_jobs` jobs when the queue runs out. Fails with the store's
+    /// error once the store closes for any reason, including a fence by a
+    /// second writer.
     ///
     /// One batch costs one claim-lock hold, one transaction and one commit
     /// regardless of size, so a fetcher that claims batches and dispatches jobs
@@ -688,6 +752,11 @@ impl Queue {
     /// built in: it claims batches sized to its free capacity. Durability, the
     /// form of the records, serialisation and cursor semantics are those of
     /// [`Self::claim`].
+    ///
+    /// A call that is dropped after the committer takes its transaction spends
+    /// the attempt of each job in the batch, as a dropped [`Self::claim`] does.
+    /// [`Self::claim_with_wait`] bounds the wait for a job without dropping a
+    /// claim.
     #[instrument(skip(self), fields(queue, max_jobs))]
     pub async fn claim_batch(
         &self,
@@ -715,7 +784,8 @@ impl Queue {
     /// and registers its lease exactly as a scan claim does, so the reaper
     /// requeues it when the lease expires and the next open requeues it after a
     /// crash. The call returns once the claim is durable, with the record in
-    /// its stored form, as [`Self::claim`] does.
+    /// its stored form, as [`Self::claim`] does. An outcome without a claim
+    /// returns once the state that the call read is durable.
     ///
     /// Exactly one caller wins the transition: a concurrent scan claim,
     /// scheduler promotion, [`Self::cancel`] and this call conflict on the
@@ -763,13 +833,15 @@ impl Queue {
     ) -> Result<Vec<EnqueueResult>> {
         let timer = crate::obs::start();
         let keep = self.queue_config(&claim.queue).keep_done_jobs.is_some();
-        let (job, results) = self
+        let key = claim.key();
+        let prepared = self.core.prepare_effects(effects)?;
+        let ended = self
             .core
-            .settle_claim(claim, effects, |_, _| ClaimEnd::Done { keep })
+            .settle_claim(&key, prepared, |_, _| ClaimEnd::Done { keep })
             .await?;
-        crate::obs::completed(&job.queue, timer);
-        debug!(queue = %job.queue, job_id = %job.id, "job acked");
-        Ok(results.unwrap_or_default())
+        crate::obs::completed(&ended.queue, timer);
+        debug!(queue = %ended.queue, job_id = %ended.id, "job acked");
+        Ok(ended.results.unwrap_or_default())
     }
 
     /// Report failure. Re-queues if attempts < max_attempts, otherwise
@@ -801,32 +873,32 @@ impl Queue {
         error: &str,
         effects: SettlementEffects,
     ) -> Result<NackOutcome> {
-        let (job, results) = self
-            .core
-            .settle_claim(claim, effects, |stored, now| {
-                if stored.is_last_attempt() {
-                    return ClaimEnd::Dead { error };
-                }
-                let cfg = self.queue_config(&stored.queue);
-                let backoff = backoff_delay(
-                    stored.attempts,
-                    cfg.retry_backoff_base,
-                    cfg.retry_backoff_max,
-                );
-                ClaimEnd::Retry {
-                    run_at: (!backoff.is_zero()).then(|| clock::after(now, backoff)),
-                    outcome: AttemptOutcome::Retried,
-                    error: Some(error),
-                }
-            })
-            .await?;
-        match results {
+        let key = claim.key();
+        let prepared = self.core.prepare_effects(effects)?;
+        let end_for = |stored: &JobRecord, now| {
+            if stored.is_last_attempt() {
+                return ClaimEnd::Dead { error };
+            }
+            let cfg = self.core.configs.get(&stored.queue);
+            let backoff = backoff_delay(
+                stored.attempts,
+                cfg.retry_backoff_base,
+                cfg.retry_backoff_max,
+            );
+            ClaimEnd::Retry {
+                run_at: (!backoff.is_zero()).then(|| clock::after(now, backoff)),
+                outcome: AttemptOutcome::Retried,
+                error: Some(error),
+            }
+        };
+        let ended = self.core.settle_claim(&key, prepared, end_for).await?;
+        match ended.results {
             Some(results) => {
-                crate::obs::dead_lettered(&job.queue);
+                crate::obs::dead_lettered(&ended.queue);
                 Ok(NackOutcome::DeadLettered(results))
             }
             None => {
-                crate::obs::nacked(&job.queue);
+                crate::obs::nacked(&ended.queue);
                 Ok(NackOutcome::Retried)
             }
         }
@@ -860,12 +932,15 @@ impl Queue {
         reason: &str,
         effects: SettlementEffects,
     ) -> Result<Vec<EnqueueResult>> {
-        let (job, results) = self
+        let key = claim.key();
+        let prepared = self.core.prepare_effects(effects)?;
+        let error = reason;
+        let ended = self
             .core
-            .settle_claim(claim, effects, |_, _| ClaimEnd::Dead { error: reason })
+            .settle_claim(&key, prepared, |_, _| ClaimEnd::Dead { error })
             .await?;
-        crate::obs::dead_lettered(&job.queue);
-        Ok(results.unwrap_or_default())
+        crate::obs::dead_lettered(&ended.queue);
+        Ok(ended.results.unwrap_or_default())
     }
 
     /// Move the dead-letter job `id` back to the pending queue for a fresh
@@ -889,7 +964,8 @@ impl Queue {
     /// The lease is process state, so this is a synchronous read of the
     /// in-memory lease registry and reflects any renewal. Returns `None` for a
     /// record in any state other than `Claimed`, and for a claim without a live
-    /// lease in this process.
+    /// lease in this process. A claim does not have a lease before its commit
+    /// is durable, while its claim call is waiting for the flush.
     pub fn lease_expiry(&self, job: &JobRecord) -> Option<u64> {
         job.claim_id?;
         self.core.lease_registry.expiry(&ClaimKey::of(job))
@@ -900,10 +976,10 @@ impl Queue {
     /// Wake-up is notification-based: every terminal transition in the queue
     /// (`ack`, `nack` past `max_attempts`, `dead_letter`, `cancel`-Removed,
     /// reaper dead-letter) delivers its outcome to the tasks waiting on that
-    /// job. There is no per-job polling. Transient transitions (a `nack` that
-    /// re-queues for retry, the reaper re-queuing an expired lease, the
-    /// scheduler promoting a scheduled job) do **not** wake the wait: they are
-    /// not terminal.
+    /// job, once the transition is durable. There is no per-job polling.
+    /// Transient transitions (a `nack` that re-queues for retry, the reaper
+    /// re-queuing an expired lease, the scheduler promoting a scheduled job) do
+    /// **not** wake the wait: they are not terminal.
     ///
     /// See [`WaitOutcome`] for the transition each variant reports and whether
     /// it contains a record. [`Self::wait_for_completion_timeout`] bounds the
@@ -917,9 +993,9 @@ impl Queue {
     /// # Already-terminal jobs
     ///
     /// If the job is already terminal (`Done` with `keep_done_jobs`, or `Dead`)
-    /// at call time, this returns immediately with the kept record. A
-    /// subscription before the enqueue is unnecessary, because the pre-check
-    /// covers it.
+    /// at call time, this returns with the kept record once the read of the
+    /// record is durable. A subscription before the enqueue is unnecessary,
+    /// because the pre-check covers it.
     ///
     /// # Across-process semantics
     ///
@@ -927,48 +1003,42 @@ impl Queue {
     /// in process B is not supported, because taquba is single-process by
     /// design.
     pub async fn wait_for_completion(&self, id: &str) -> Result<WaitOutcome> {
-        match self.completion(id).await? {
-            Completion::Settled(outcome) => Ok(outcome),
-            Completion::Pending(mut registration) => Ok(delivered(registration.receiver().await)),
+        loop {
+            // Registered before the read: a terminal transition that is staged
+            // after the read reaches the registration, and the registry shows
+            // the mark of one that was staged before it.
+            let mut registration = self.core.completion_waiters.register(id);
+            let txn = self.core.db.begin(IsolationLevel::Snapshot)?;
+            let read = get_indexed_job(&txn, id).await?.map(|(_, _, job)| job);
+            let read_seq = txn.seqnum();
+            txn.rollback();
+            let waiters = &self.core.completion_waiters;
+            match waiters.resolve(&mut registration, read) {
+                Resolved::Settled(outcome) => return Ok(outcome),
+                Resolved::Read(outcome) => {
+                    self.core.wait_durable(read_seq).await?;
+                    return Ok(outcome);
+                }
+                Resolved::Recheck => {}
+                Resolved::Wait => match delivered(registration.receiver().await) {
+                    Wake::Outcome(outcome) => return Ok(outcome),
+                    Wake::Recheck => {}
+                },
+            }
         }
     }
 
     /// [`Self::wait_for_completion`] bounded by `timeout`: `None` when the
-    /// timeout elapses before the job reaches a terminal state.
+    /// timeout elapses before the job reaches a terminal state. The bound
+    /// includes the reads of the record.
     pub async fn wait_for_completion_timeout(
         &self,
         id: &str,
         timeout: Duration,
     ) -> Result<Option<WaitOutcome>> {
-        match self.completion(id).await? {
-            Completion::Settled(outcome) => Ok(Some(outcome)),
-            Completion::Pending(mut registration) => {
-                Ok(tokio::time::timeout(timeout, registration.receiver())
-                    .await
-                    .ok()
-                    .map(delivered))
-            }
-        }
-    }
-
-    async fn completion(&self, id: &str) -> Result<Completion> {
-        // Registered before the storage read: a terminal transition that
-        // commits after the read then reaches the registration, and one that
-        // commits before it is visible in the read.
-        let mut registration = self.core.completion_waiters.register(id);
-
-        match self.view().get_job(id).await? {
-            Some(job) => match job.status {
-                JobStatus::Done => Ok(Completion::Settled(WaitOutcome::Done(Box::new(job)))),
-                JobStatus::Dead => Ok(Completion::Settled(WaitOutcome::Dead(Box::new(job)))),
-                _ => Ok(Completion::Pending(registration)),
-            },
-            // A transition that removed the record between the registration and
-            // the read delivered its outcome already, or is about to. The
-            // registration is consulted before the ID is reported absent.
-            None => Ok(Completion::Settled(
-                registration.try_outcome().unwrap_or(WaitOutcome::NotFound),
-            )),
+        match tokio::time::timeout(timeout, self.wait_for_completion(id)).await {
+            Ok(outcome) => outcome.map(Some),
+            Err(_) => Ok(None),
         }
     }
 
@@ -977,8 +1047,8 @@ impl Queue {
     /// - **`Pending` or `Scheduled`**: removes the job, its attempt history and
     ///   its dedup key in one transaction. Returns [`CancelOutcome::Removed`].
     /// - **`Claimed` (a worker is processing it)**: persists a
-    ///   `cancel_requested` flag on the job record and fires the
-    ///   in-process [`tokio_util::sync::CancellationToken`] exposed on
+    ///   `cancel_requested` flag on the job record and fires the in-process
+    ///   [`tokio_util::sync::CancellationToken`] exposed on
     ///   [`Claim::cancel_token`] and
     ///   [`LeaseHandle::cancel_token`](crate::LeaseHandle::cancel_token).
     ///   Returns [`CancelOutcome::Requested`].
@@ -1010,7 +1080,8 @@ impl Queue {
         id: &str,
         effects: SettlementEffects,
     ) -> Result<(CancelOutcome, Vec<EnqueueResult>)> {
-        self.core.cancel(id, effects).await
+        let prepared = self.core.prepare_effects(effects)?;
+        self.core.cancel(id, prepared).await
     }
 
     /// Move a `Scheduled` job to pending immediately, before its `run_at`.
@@ -1117,8 +1188,11 @@ impl Queue {
         self.core.inbox.as_ref().map(|inbox| inbox.retention)
     }
 
-    /// Shut down the background tasks, persist each queue's claim-scan state,
-    /// then close the underlying database.
+    /// Shut down the background tasks, end the committer, which drops each
+    /// transaction that is waiting for it, apply the durable effects of each
+    /// commit, persist each queue's claim-scan state, then close the underlying
+    /// database. The call waits without a bound for the store to reply. A close
+    /// that its caller drops ends as a drop of the queue does.
     ///
     /// The persisted state lets the next open resume claims at the recorded
     /// bound without a scan of the tombstone band left by previously claimed
@@ -1128,31 +1202,48 @@ impl Queue {
     /// committed best-effort as well, so readers can distinguish this close
     /// from a writer that stopped committing beats.
     pub async fn close(self) -> Result<()> {
-        tokio::join!(
-            self.reaper_task.stop(),
-            self.scheduler_task.stop(),
-            async {
-                if let Some(inbox) = self.inbox_task {
-                    inbox.stop().await;
-                }
-            },
-            async {
-                if let Some(sampler) = self.metrics_sampler {
-                    sampler.stop().await;
-                }
+        let Queue {
+            core,
+            reaper_task,
+            scheduler_task,
+            inbox_task,
+            metrics_sampler,
+            heartbeat,
+            close_watcher,
+            durable_task,
+            committer_task,
+            abandoned: _abandoned,
+        } = self;
+        tokio::join!(reaper_task.stop(), scheduler_task.stop(), async {
+            if let Some(inbox) = inbox_task {
+                inbox.stop().await;
             }
-        );
-        if let Some(heartbeat) = self.heartbeat
+        });
+        if let Some(sampler) = metrics_sampler {
+            sampler.stop().await;
+        }
+        // The committer never waits for a flush, so it ends once the store has
+        // taken each queued transaction.
+        core.committer.close();
+        committer_task.join().await;
+        // Every commit of the queue precedes this flush, so the durable task
+        // applies each entry of its log in its last pass.
+        if let Err(e) = core.db.flush().await {
+            warn!("the flush after the last commit failed: {e}");
+        }
+        core.durable.drain();
+        durable_task.join().await;
+        if let Some(heartbeat) = heartbeat
             && let Some(task) = heartbeat.stop().await
         {
             task.write_closing_beat().await;
         }
-        if let Err(e) = crate::claim_cursor::persist_cursor_state(&self.core).await {
+        if let Err(e) = crate::claim_cursor::persist_cursor_state(&core).await {
             warn!("persisting the claim-scan state failed: {e}");
         }
-        self.core.db.close().await?;
-        self.close_watcher.stop().await;
-        Ok(())
+        let closed = core.db.close().await;
+        close_watcher.stop().await;
+        Ok(closed?)
     }
 }
 

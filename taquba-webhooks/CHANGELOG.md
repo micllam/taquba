@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `enqueue_webhook` can still enqueue its delivery when its call is dropped at a
+  timeout, because `taquba` commits a write that its task has taken. A caller
+  that retries after a timeout must now enqueue the result of
+  `webhook_enqueue_request` with `EnqueueOptions::dedup_key` set.
+
 ### Fixed
 
 - A `WebhookRequest::timeout` of `Duration::MAX` reaches the worker as the

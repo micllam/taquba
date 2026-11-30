@@ -56,6 +56,22 @@ impl<T: Send + 'static> BackgroundTask<T> {
         }
     }
 
+    /// Wait for the task to finish without a shutdown signal, for a task that
+    /// ends by another signal. Returns its output, or `None` when the task
+    /// panicked. A drop of the call signals shutdown.
+    pub(crate) async fn join(self) -> Option<T> {
+        let Self { shutdown, handle } = self;
+        let output = match handle.await {
+            Ok(output) => Some(output),
+            Err(e) => {
+                error!("background task ended abnormally: {e}");
+                None
+            }
+        };
+        drop(shutdown.disarm());
+        output
+    }
+
     #[cfg(test)]
     pub(crate) fn is_finished(&self) -> bool {
         self.handle.is_finished()

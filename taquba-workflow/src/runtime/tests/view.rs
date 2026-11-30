@@ -64,7 +64,7 @@ async fn the_listing_pages_the_runs_in_run_id_order_and_a_run_reads_as_it_lists(
     for run_id in ["c", "a", "b"] {
         runtime
             .submit(RunSpec {
-                run_id: Some(rid(run_id)),
+                run_id: rid(run_id),
                 options: RunOptions {
                     headers: HashMap::from([("tenant".to_string(), run_id.to_string())]),
                     ..Default::default()
@@ -136,7 +136,7 @@ async fn a_run_that_terminates_during_the_listing_lists_once() {
     for run_id in ["a", "b"] {
         runtime
             .submit(RunSpec {
-                run_id: Some(rid(run_id)),
+                run_id: rid(run_id),
                 ..Default::default()
             })
             .await
@@ -155,16 +155,18 @@ async fn a_run_that_terminates_during_the_listing_lists_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn generated_run_ids_list_in_submission_order_at_the_time_of_the_queue_clock() {
+async fn run_ids_from_next_job_id_list_in_submission_order_at_the_time_of_the_queue_clock() {
     let (queue, store, _clock) = open_queue_at(10_000).await;
-    let runtime = WorkflowRuntime::builder(queue, store, UnreachableRunner)
+    let runtime = WorkflowRuntime::builder(queue.clone(), store, UnreachableRunner)
         .build()
         .unwrap();
     // The clock stays in one millisecond, where ULIDs with fresh random bits
     // sort at random.
     let mut submitted = Vec::new();
     for _ in 0..10 {
-        let outcome = runtime.submit(RunSpec::default()).await.unwrap();
+        let run_id = RunId::new(queue.next_job_id()).unwrap();
+        let spec = RunSpec::new(run_id, Vec::new());
+        let outcome = runtime.submit(spec).await.unwrap();
         submitted.push(outcome.run_id.to_string());
     }
 
@@ -223,7 +225,7 @@ async fn a_pointer_over_a_missing_job_is_an_inconsistent_run_state() {
         .unwrap();
     let submitted = runtime
         .submit(RunSpec {
-            run_id: Some(rid("torn")),
+            run_id: rid("torn"),
             input: Vec::new(),
             ..Default::default()
         })

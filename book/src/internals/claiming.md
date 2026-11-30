@@ -135,7 +135,8 @@ does not delete the entry that B owns.
 The claim transaction commits inside the claim lock without waiting for the WAL
 flush ([Durability](store.md#durability)). The claim releases the lock, waits
 for the flush and then delivers its jobs. The next claim on the queue waits only
-for the release of the lock.
+for the release of the lock. The lease of each job starts at the flush, so the
+wait for the flush does not shorten it.
 
 ```text
           claim commits in memory and releases the claim lock
@@ -198,8 +199,28 @@ more at the next open.
 
 After the commit the queue removes the lease registry entry of the claim. Each
 claim has its own entry, so a new claim of the job that registers between the
-commit and the removal keeps its entry. That is the second of the
+commit and the removal keeps its entry. That is the third of the
 [registry rules](leases.md#the-lease-registry).
+
+Two consequences of a transition wait for its flush on every path: the outcome
+that `Queue::wait_for_completion` returns, and the delete of the payload object
+of a removed record. The commit records both under its sequence number. The
+durable task applies them once the durable sequence number of the store reaches
+that number, in sequence order within a flush.
+
+A transition that does not wait for its flush leaves both consequences to the
+durable task: a dead letter of the reaper, a retention sweep and a cancel
+through the inbox. Once the store reports a close, a commit above the durable
+sequence number has an unknown outcome. The task then drops the outcome of that
+commit and keeps its payload object.
+
+A terminal transition registers a mark for its job when it is staged, and the
+mark ends when the durable task delivers the outcome. A call of
+`Queue::wait_for_completion` that reads a terminal or absent record while the
+job has a mark waits for the end of the mark. A wait that starts during the
+flush therefore receives the outcome of the transition. A mark that ends without
+an outcome, after a conflict or a close of the store, makes the wait read the
+record again.
 
 ### The settlement fence
 

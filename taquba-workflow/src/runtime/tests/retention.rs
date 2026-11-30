@@ -16,7 +16,6 @@ async fn terminal_marker_is_written_at_the_runtime_clock() {
     .memo_retention(Duration::from_secs(60))
     .build()
     .unwrap();
-    let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
         .submit(RunSpec {
@@ -26,6 +25,9 @@ async fn terminal_marker_is_written_at_the_runtime_clock() {
         .await
         .unwrap();
     advance(&clock, Duration::from_secs(30)).await;
+    // The worker starts after the advance, so the step runs at the advanced
+    // clock.
+    let shutdown = spawn_runtime(runtime.clone());
     let _ = wait_for(&runtime, &handle.run_id).await;
 
     let markers = terminal_markers(&runtime.inner.core.queue).await;
@@ -180,7 +182,7 @@ async fn a_terminated_run_keeps_its_run_id_until_the_memo_sweep_removes_it() {
     .build()
     .unwrap();
     let spec = RunSpec {
-        run_id: Some(rid("once")),
+        run_id: rid("once"),
         input: b"x".to_vec(),
         ..Default::default()
     };
@@ -230,7 +232,7 @@ async fn the_memo_sweep_deletes_the_run_kv_entries_with_the_run() {
     .unwrap();
     let handle = runtime
         .submit(RunSpec {
-            run_id: Some(rid("once")),
+            run_id: rid("once"),
             ..Default::default()
         })
         .await
