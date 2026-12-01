@@ -100,13 +100,14 @@ impl RuntimeCore {
 
     /// Enqueue step 0 of `run_id` unless the run is known. The run record is
     /// written with the step-0 enqueue and replaced by the terminal record at
-    /// the termination, so it identifies a run whichever process submitted it,
-    /// and the step's dedup key serialises two submissions that both find the
-    /// record absent. A `membership` is set on the step job, and its pending
-    /// member record and the increment of the count of its group commit with
-    /// the enqueue. A `cancel_request` is written on the run record. The
-    /// submission of an owned run compares the owner's set of queues, and a
-    /// change of the set before the commit starts the submission again.
+    /// the termination, so it identifies a run whichever process submitted it.
+    /// The enqueue compares the absence of the record, so of two submissions
+    /// that both find it absent, one commits and the other reads the run again.
+    /// A `membership` is set on the step job, and its pending member record and
+    /// the increment of the count of its group commit with the enqueue. A
+    /// `cancel_request` is written on the run record. The submission of an
+    /// owned run compares the owner's set of queues, and a change of the set
+    /// before the commit starts the submission again.
     async fn enqueue_run(
         &self,
         run_id: &RunId,
@@ -207,6 +208,7 @@ impl RuntimeCore {
         }));
         let mut effects = spec
             .effects
+            .kv_compare(KvCompare::absent(self.namespace.run(run_id)))
             .kv_put(self.namespace.run(run_id), record_bytes)
             .kv_put(self.namespace.step(run_id), current_step_bytes(0, &job_id));
         if let Some(compare) = compare {
@@ -315,6 +317,16 @@ impl RuntimeCore {
         UNIX_EPOCH + Duration::from_millis(self.clock.now_ms().saturating_add(delay_ms))
     }
 
+    /// The compare of the current-step pointer of the run of `claimed` with the
+    /// claimed step, which every settlement of the step requires. A settlement
+    /// of a step that another transition replaced fails it.
+    pub(crate) fn pointer_compare(&self, claimed: &ClaimedStep<'_>) -> KvCompare {
+        KvCompare::value(
+            self.namespace.step(&claimed.run_id),
+            current_step_bytes(claimed.step_number, &claimed.job.id),
+        )
+    }
+
     /// Build the effects that advance the run of `claimed` to its next step,
     /// the job [`next_step_job_id`] of the claimed job: the next step's enqueue
     /// joins the current step's acknowledgement transaction, so the transition
@@ -338,6 +350,7 @@ impl RuntimeCore {
             opts,
         );
         SettlementEffects::default()
+            .kv_compare(self.pointer_compare(claimed))
             .enqueues(vec![request])
             .kv_writes(HashMap::from([(self.namespace.step(run_id), pointer)]))
     }

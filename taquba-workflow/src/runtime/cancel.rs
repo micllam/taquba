@@ -133,17 +133,28 @@ impl RuntimeCore {
 
     /// Settle the current step of `run_id` for the recorded `request`: remove
     /// the step while it is queued, or fire the claim's cancellation token, the
-    /// parent of `Delivery::cancel_token`, while it runs. A step that settles
-    /// in between is followed to its successor. A step claimed after the
-    /// request terminates the run on its own, and the call then returns
-    /// [`CancelRunOutcome::NotActive`].
+    /// parent of `Delivery::cancel_token`, while it is running. A step that
+    /// settles in between is followed to its successor. A step claimed after
+    /// the request terminates the run on its own, and the call then returns
+    /// [`CancelRunOutcome::NotActive`], as it does once the run record belongs
+    /// to another submission. The removal compares the run record of each read.
     pub(super) async fn cancel_current_step(
         &self,
         run_id: &RunId,
         submission: Submission,
         request: &DurableCancelRequest,
     ) -> Result<CancelRunOutcome> {
+        let run_key = self.namespace.run(run_id);
         loop {
+            let Some(stored) = self.queue.view().kv_get(&run_key).await? else {
+                return Ok(CancelRunOutcome::NotActive);
+            };
+            let DurableRun::Active(record) = durable::decode(&stored)? else {
+                return Ok(CancelRunOutcome::NotActive);
+            };
+            if record.submission_id != submission.submission_id {
+                return Ok(CancelRunOutcome::NotActive);
+            }
             let Some((_, job)) = self.view.current_job(run_id).await? else {
                 // Terminated on its own after the request was recorded.
                 return Ok(CancelRunOutcome::NotActive);
@@ -162,11 +173,17 @@ impl RuntimeCore {
                 .owned_queues(submission.owner(self.namespace.queue(), run_id))
                 .await?;
             let ending = Ending::cancelled(request.origin.into(), request.reason.clone());
-            let effects = self.termination_effects(&claimed, ending, None, submission, &owned);
-            match self.queue.cancel_with(&job.id, effects).await?.0 {
-                taquba::CancelOutcome::Removed => return Ok(CancelRunOutcome::Removed),
-                taquba::CancelOutcome::Requested => return Ok(CancelRunOutcome::Requested),
-                taquba::CancelOutcome::NotFound => continue,
+            let effects = self
+                .termination_effects(&claimed, ending, None, submission, &owned)
+                .kv_compare(KvCompare::value(run_key.clone(), stored.to_vec()));
+            match self.queue.cancel_with(&job.id, effects).await {
+                Ok((taquba::CancelOutcome::Removed, _)) => return Ok(CancelRunOutcome::Removed),
+                Ok((taquba::CancelOutcome::Requested, _)) => {
+                    return Ok(CancelRunOutcome::Requested);
+                }
+                Ok((taquba::CancelOutcome::NotFound, _))
+                | Err(taquba::Error::KvCompareFailed { .. }) => continue,
+                Err(err) => return Err(err.into()),
             }
         }
     }

@@ -49,7 +49,10 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// using distinct queue names, and the name scopes the runtime's state in
     /// the queue's KV namespace. The settings of
     /// [`taquba::OpenOptions::queue_configs`] apply to the steps under this
-    /// name.
+    /// name. The runtime owns the jobs of this queue: a caller must cancel a
+    /// run with [`WorkflowRuntime::cancel`], because a
+    /// [`taquba::Queue::cancel`] of a pending step job removes the step without
+    /// terminating its run.
     #[must_use]
     pub fn queue_name(mut self, name: QueueName) -> Self {
         self.queue_name = name;

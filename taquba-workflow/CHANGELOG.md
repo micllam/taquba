@@ -78,6 +78,20 @@ and this project adheres to
   one fails with `Error::GroupMismatch`. In 0.16.0 a forget could delete the
   manifest of a group submitted during it, fail after a partial removal or leave
   objects after an interruption, and both first submissions succeeded.
+- A run terminates once, also when two calls of `run` on one runtime reconcile
+  its dead step together or a worker settles the step after a
+  `Queue::requeue_dead_job`. In 0.16.0 both terminated it, which applied the
+  effects of the terminal hook twice and took the count of its group below zero.
+- Two submissions of one run id start one run, also when the second read the run
+  as absent before the claim of the first step. In 0.16.0 the second enqueued
+  another first step, and the run ran twice.
+- The reconciliation of `WorkflowRuntime::run` terminates a run whose step was
+  dead-lettered outside the worker also when a requeue of another dead job in
+  the same poll interval leaves `QueueStats::dead` unchanged. In 0.16.0 the run
+  stayed active until the next change of the dead count.
+- A step job that the current step of its run does not name, such as a requeued
+  step of an ended submission, does not run. In 0.16.0 it ran with the state of
+  the current submission of the run id.
 
 ## [0.16.0] - 2026-11-06
 

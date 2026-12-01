@@ -718,6 +718,8 @@ async fn a_cancel_request_does_not_reach_a_re_submission_of_the_run_id() {
         ..Default::default()
     };
     runtime.submit(spec.clone()).await.unwrap();
+    let core = &runtime.inner.core;
+    let earlier = core.view.run_record(&rid("again")).await.unwrap().unwrap();
     assert_eq!(
         runtime.cancel(&rid("again"), None).await.unwrap(),
         CancelRunOutcome::Removed
@@ -736,6 +738,17 @@ async fn a_cancel_request_does_not_reach_a_re_submission_of_the_run_id() {
         .unwrap()
         .unwrap();
     assert_eq!(record.cancel_request, None);
+    // A cancel that read the earlier submission before the re-submission leaves
+    // the new run alone.
+    let request = crate::durable::DurableCancelRequest {
+        reason: None,
+        origin: CancelOrigin::Request.into(),
+        requested_at_ms: 10_000,
+    };
+    let submission = crate::durable::Submission::from(&earlier);
+    let run_id = rid("again");
+    let stale = core.cancel_current_step(&run_id, submission, &request);
+    assert_eq!(stale.await.unwrap(), CancelRunOutcome::NotActive);
     let status = runtime.status(&rid("again")).await.unwrap().unwrap();
     assert_eq!(status.state, RunState::Pending);
 }

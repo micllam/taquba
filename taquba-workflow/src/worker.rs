@@ -313,6 +313,22 @@ impl<R: StepRunner> RuntimeInner<R> {
         let run_id = &claimed.run_id;
         let step_number = claimed.step_number;
 
+        // A step job that the current-step pointer does not name, such as a
+        // requeued step of an ended submission, is acknowledged without
+        // running.
+        let current = self
+            .core
+            .view
+            .current_step_if_active(run_id)
+            .await
+            .map_err(worker_error)?;
+        if current
+            .is_none_or(|current| current.step_number != step_number || current.job_id != job.id)
+        {
+            debug!(job_id = %job.id, run_id = %run_id, "step job is not the current step of its run");
+            return Ok(SettlementEffects::default());
+        }
+
         // A cancellation requested before this claim is recorded on the run
         // record, and the step is settled as cancelled without running.
         let record = self

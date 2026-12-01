@@ -352,3 +352,53 @@ async fn submit_applies_the_deletes_expiry_entries_and_count_changes_of_the_spec
         .unwrap();
     assert_eq!(seen, [(8_000, b"run".to_vec()), (9_000, b"later".to_vec())]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn two_submissions_that_read_a_run_as_absent_start_it_once() {
+    use taquba::object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    let payloads = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let payload_store: Arc<dyn ObjectStore> = payloads.clone();
+    let (queue, store, _clock) = open_queue_at_with(
+        10_000,
+        OpenOptions::default()
+            .payload_offload_threshold(0)
+            .payload_store(payload_store),
+    )
+    .await;
+    let runtime = WorkflowRuntime::builder(queue.clone(), store, UnreachableRunner)
+        .build()
+        .unwrap();
+    let spec = || RunSpec {
+        run_id: rid("once"),
+        input: b"in".to_vec(),
+        ..Default::default()
+    };
+    // The second submission reads the run as absent, then offloads its payload
+    // for five seconds.
+    payloads.config_mut(|config| config.wait_put_per_call = Duration::from_secs(5));
+    let second = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.submit(spec()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    payloads.config_mut(|config| config.wait_put_per_call = Duration::ZERO);
+    let first = runtime.submit(spec()).await.unwrap();
+    // The claim of step 0 releases its dedup key.
+    let claim = queue
+        .claim("workflow-steps", Duration::from_secs(60))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let second = second.await.unwrap().unwrap();
+
+    assert_eq!(claim.id, first.job_id);
+    assert!(!second.newly_submitted);
+    assert_eq!(second.job_id, first.job_id);
+    let current = runtime.inner.core.current_step(&rid("once")).await.unwrap();
+    assert_eq!(current.job_id, first.job_id);
+}

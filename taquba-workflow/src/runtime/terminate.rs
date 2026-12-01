@@ -113,7 +113,9 @@ impl RuntimeCore {
             };
             hook.stage_effects(&outcome, &staging);
         }
-        let mut effects = staging.seal_into_settlement();
+        let mut effects = staging
+            .seal_into_settlement()
+            .kv_compare(self.pointer_compare(terminal_step));
         effects.kv_deletes.push(self.namespace.step(run_id));
         effects.kv_writes.insert(
             self.namespace.run(run_id),
@@ -141,14 +143,17 @@ impl RuntimeCore {
     /// dead-lettered by crash recovery when the queue was opened. Such a
     /// settlement does not run workflow code, so the run record and the
     /// current-step pointer remain after it. A dead step job that the run's
-    /// current-step pointer refers to identifies the case exactly, because
-    /// every worker-path dead-letter deletes the pointer in its own transaction
-    /// and a re-submission of the run id refers to a new job. The run
-    /// terminates as [`TerminalStatus::Failed`](crate::TerminalStatus::Failed)
-    /// with the queue record's last error, through the same effects as a
-    /// worker-path termination committed as one transaction without a
-    /// transition of their own. The runner's failure writes cannot apply,
-    /// because no runner returned. Returns the number of runs terminated.
+    /// current-step pointer refers to identifies the case, because every
+    /// worker-path dead-letter deletes the pointer in its own transaction and a
+    /// re-submission of the run id refers to a new job. The termination
+    /// compares the pointer and that the job is still dead, so a requeue of the
+    /// job or another pass after the read leaves the run to the first
+    /// transition. The run terminates as
+    /// [`TerminalStatus::Failed`](crate::TerminalStatus::Failed) with the queue
+    /// record's last error, through the same effects as a worker-path
+    /// termination committed as one transaction without a transition of their
+    /// own. The runner's failure writes cannot apply, because no runner
+    /// returned. Returns the number of runs terminated.
     pub(crate) async fn reconcile_dead_steps(&self) -> Result<usize> {
         const PAGE: usize = 256;
         let mut terminated = 0usize;
@@ -183,8 +188,18 @@ impl RuntimeCore {
             let owned = self
                 .owned_queues(submission.owner(self.namespace.queue(), run_id))
                 .await?;
-            let effects = self.termination_effects(&claimed, ending, None, submission, &owned);
-            self.queue.commit_effects(effects).await?;
+            let effects = self
+                .termination_effects(&claimed, ending, None, submission, &owned)
+                .job_compare(job.id.clone(), JobStatus::Dead);
+            match self.queue.commit_effects(effects).await {
+                Ok(_) => {}
+                Err(
+                    taquba::Error::KvCompareFailed { .. } | taquba::Error::JobCompareFailed { .. },
+                ) => {
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
             warn!(run_id = %run_id, step_number = claimed.step_number, job_id = %job.id, "terminated a run whose step was dead-lettered outside the worker");
             terminated += 1;
         }
@@ -192,8 +207,9 @@ impl RuntimeCore {
     }
 
     /// The reconciliation loop: a pass when the worker starts, then a pass
-    /// whenever the queue's dead count differs from its value at the last
-    /// successful pass, checked every poll interval, until `stop` is cancelled.
+    /// whenever the queue's cumulative count of dead-letters differs from its
+    /// value at the last successful pass, checked every poll interval, until
+    /// `stop` is cancelled.
     pub(super) async fn run_dead_step_reconciliation(&self, stop: CancellationToken) {
         run_periodically(
             self.poll_interval,
@@ -201,9 +217,9 @@ impl RuntimeCore {
             None,
             |reconciled_at: Option<i64>| async move {
                 match self.queue.view().stats(self.namespace.queue()).await {
-                    Ok(stats) if reconciled_at != Some(stats.dead) => {
+                    Ok(stats) if reconciled_at != Some(stats.dead_lettered) => {
                         match self.reconcile_dead_steps().await {
-                            Ok(_) => Some(stats.dead),
+                            Ok(_) => Some(stats.dead_lettered),
                             Err(err) => {
                                 warn!("dead-step reconciliation failed: {err}");
                                 reconciled_at
