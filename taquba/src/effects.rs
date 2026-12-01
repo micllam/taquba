@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::count::{stage_count_change, stage_count_wait};
+use crate::count::{count_matches, stage_count_change, stage_count_wait};
 use crate::error::{Error, Result};
 use crate::expiry::ExpiryIndex;
 use crate::job::{JobRecord, JobStatus};
@@ -62,6 +62,16 @@ impl KvCompare {
     }
 }
 
+/// A condition of [`SettlementEffects`] on a count: the number of active items
+/// that the count `name` must contain before the count changes of the effects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountCompare {
+    /// The compared count.
+    pub name: String,
+    /// The number of active items, zero for a count without a record.
+    pub active: i64,
+}
+
 /// Effects applied in the same transaction as a settlement: an acknowledgement
 /// via [`Queue::ack_with`](crate::Queue::ack_with), a dead-letter via
 /// [`Queue::dead_letter_with`](crate::Queue::dead_letter_with) or
@@ -80,12 +90,14 @@ impl KvCompare {
 /// [`Self::count_down`] apply before the enqueues, so an enqueue that waits for
 /// a count reads the changed count.
 ///
-/// The settlement tests every compare of [`Self::kv_compares`] in its
-/// transaction before it applies the effects, on the branches that apply them.
-/// A compare that does not match fails the settlement with
-/// [`Error::KvCompareFailed`], and nothing commits. A commit of a compared key
-/// by another transaction before this one commits retries the settlement, which
-/// tests the compares again. The effects can write or delete a compared key.
+/// The settlement tests every compare of [`Self::kv_compares`] and
+/// [`Self::count_compares`] in its transaction before it applies the effects,
+/// on the branches that apply them. A compare that does not match fails the
+/// settlement with [`Error::KvCompareFailed`] or [`Error::CountCompareFailed`],
+/// and nothing commits. A commit of a compared key or count by another
+/// transaction before this one commits retries the settlement, which tests the
+/// compares again. The effects can write or delete a compared key and change a
+/// compared count.
 #[derive(Debug, Clone, Default)]
 pub struct SettlementEffects {
     /// The conditions on user KV keys under which the effects apply.
@@ -106,9 +118,22 @@ pub struct SettlementEffects {
     /// The net change of each count, by name, applied once at the commit.
     /// [`Self::count_up`] and [`Self::count_down`] change an entry by one.
     pub count_changes: HashMap<String, i64>,
+    /// The conditions on counts under which the effects apply.
+    pub count_compares: Vec<CountCompare>,
 }
 
 impl SettlementEffects {
+    /// Add one compare to [`Self::count_compares`]: the count `name` must
+    /// contain `active` items before the count changes of the effects.
+    #[must_use]
+    pub fn count_compare(mut self, name: impl Into<String>, active: i64) -> Self {
+        self.count_compares.push(CountCompare {
+            name: name.into(),
+            active,
+        });
+        self
+    }
+
     /// Add one compare to [`Self::kv_compares`].
     #[must_use]
     pub fn kv_compare(mut self, compare: KvCompare) -> Self {
@@ -214,6 +239,7 @@ pub(crate) struct PreparedEffects {
     /// Recorded on their indexes once the effects apply.
     pub(crate) expiry_entries: Vec<(ExpiryIndex, u64)>,
     pub(crate) count_changes: HashMap<String, i64>,
+    pub(crate) count_compares: Vec<CountCompare>,
 }
 
 impl QueueCore {
@@ -321,6 +347,7 @@ impl QueueCore {
             kv_deletes: effects.kv_deletes,
             expiry_entries: effects.expiry_entries,
             count_changes: effects.count_changes,
+            count_compares: effects.count_compares,
         })
     }
 
@@ -337,13 +364,22 @@ impl QueueCore {
         self.stage_effect_writes(txn, prepared).await
     }
 
-    /// Stage the count changes of `prepared`. They precede every enqueue of the
-    /// transaction, so a job that waits for a count reads the changed count.
+    /// Test the count compares of `prepared`, then stage its count changes. The
+    /// changes precede every enqueue of the transaction, so a job that waits
+    /// for a count reads the changed count. A compare that does not match
+    /// returns [`Error::CountCompareFailed`].
     pub(crate) async fn stage_effect_counts(
         &self,
         txn: &mut Txn,
         prepared: &PreparedEffects,
     ) -> Result<()> {
+        for compare in &prepared.count_compares {
+            if !count_matches(txn, &compare.name, compare.active).await? {
+                return Err(Error::CountCompareFailed {
+                    name: compare.name.clone(),
+                });
+            }
+        }
         for (name, delta) in &prepared.count_changes {
             stage_count_change(txn, name, *delta).await?;
         }

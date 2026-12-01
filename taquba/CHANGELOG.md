@@ -17,6 +17,11 @@ and this project adheres to
   listing or a job read returned, and fetches an offloaded payload from the
   payload store. The writer's view returns `None` for a job that was removed
   after the read of the record.
+- `SettlementEffects::count_compare` and `CountCompare`: the effects apply only
+  while a count contains a number of active items, and a settlement fails with
+  `Error::CountCompareFailed` otherwise. A struct literal of `SettlementEffects`
+  must now add `count_compares: Vec::new()`, and a match on `Error` needs the
+  new variant.
 
 ### Changed
 

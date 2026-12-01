@@ -60,6 +60,15 @@ pub enum Error {
         key: Vec<u8>,
     },
 
+    /// A [`crate::CountCompare`] of a [`crate::SettlementEffects`] did not
+    /// match the count, so neither the settlement nor its effects committed.
+    /// The count can match on a later attempt.
+    #[error("count {name:?} does not match the compare of the settlement")]
+    CountCompareFailed {
+        /// The compared count.
+        name: String,
+    },
+
     /// A value written to the user KV namespace exceeded the configured maximum
     /// size. The cap is enforced at the API boundary to keep bulk payload out
     /// of the LSM tree. Store large blobs in the underlying object store and
@@ -285,6 +294,7 @@ impl Error {
             | Self::InboxPathWithinQueue { .. } => true,
             Self::Storage(_)
             | Self::KvCompareFailed { .. }
+            | Self::CountCompareFailed { .. }
             | Self::PayloadStore(_)
             | Self::StoreNotInitialized { .. }
             | Self::InboxStore(_) => false,

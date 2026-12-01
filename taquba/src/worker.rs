@@ -505,7 +505,7 @@ async fn process_and_settle<W: Worker>(
     };
     match settlement {
         Ok(()) => {}
-        Err(err @ Error::KvCompareFailed { .. }) => {
+        Err(err @ (Error::KvCompareFailed { .. } | Error::CountCompareFailed { .. })) => {
             if let Err(e) = queue_handle
                 .nack_with(claim, &err.to_string(), SettlementEffects::default())
                 .await

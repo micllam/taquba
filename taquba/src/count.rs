@@ -37,6 +37,15 @@ async fn read_record(txn: &Txn, key: &[u8]) -> Result<CountRecord> {
     })
 }
 
+/// Whether the count `name` contains `active` items in `txn`. The key of the
+/// count joins the read set of `txn`, so a commit of a change of the count by
+/// another transaction conflicts with it.
+pub(crate) async fn count_matches(txn: &Txn, name: &str, active: i64) -> Result<bool> {
+    let key = count_key(name);
+    txn.mark_read([&key])?;
+    Ok(read_record(txn, &key).await?.active == active)
+}
+
 /// Stage the net change `delta` of the count `name` in `txn`. The change that
 /// leaves the count at zero deletes the record and wakes the waiting job.
 pub(crate) async fn stage_count_change(txn: &mut Txn, name: &str, delta: i64) -> Result<()> {
@@ -251,6 +260,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(job(&q, outcome.id()).await.status, JobStatus::Scheduled);
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_count_compare_fails_a_settlement_whose_count_changed_before_its_commit() {
+        use crate::txn::{Commit, Durability};
+        let q = open(&MockClock::new(INITIAL)).await;
+        let core = &q.core;
+        let compared = || {
+            SettlementEffects::default()
+                .count_compare("g", 0)
+                .kv_put(b"applied".to_vec(), b"v".to_vec())
+        };
+        let changed = SettlementEffects::default().count_up("g");
+        let compared_prepared = core.prepare_effects(compared()).unwrap();
+        let changed_prepared = core.prepare_effects(changed).unwrap();
+        // Both transactions read the count at zero before either commits.
+        let mut compared_txn = core.begin().unwrap();
+        let mut changed_txn = core.begin().unwrap();
+        core.stage_effects(&mut compared_txn, &compared_prepared)
+            .await
+            .unwrap();
+        core.stage_effects(&mut changed_txn, &changed_prepared)
+            .await
+            .unwrap();
+
+        let first = core.commit(changed_txn, Durability::Awaited).await.unwrap();
+        let second = core.commit(compared_txn, Durability::Awaited).await;
+        assert!(matches!(first, Commit::Committed(_)));
+        assert!(matches!(second.unwrap(), Commit::Conflict));
+        let retried = q.commit_effects(compared()).await.unwrap_err();
+        assert!(matches!(retried, Error::CountCompareFailed { name } if name == "g"));
+        assert!(q.view().kv_get(b"applied").await.unwrap().is_none());
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_count_compare_reads_the_count_before_the_changes_of_its_effects() {
+        let q = open(&MockClock::new(INITIAL)).await;
+        let up = SettlementEffects::default()
+            .count_compare("g", 0)
+            .count_up("g");
+        change(&q, up).await;
+        let down = SettlementEffects::default()
+            .count_compare("g", 1)
+            .count_down("g");
+        change(&q, down).await;
+        let again = SettlementEffects::default().count_compare("g", 1);
+        let err = q.commit_effects(again).await.unwrap_err();
+        assert!(matches!(err, Error::CountCompareFailed { .. }));
         q.close().await.unwrap();
     }
 
