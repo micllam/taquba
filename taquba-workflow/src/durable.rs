@@ -129,6 +129,18 @@ impl From<&DurableRunRecord> for Submission {
     }
 }
 
+/// The cancel record of a run. A submission command of the run whose job was
+/// enqueued at or before `enqueued_at_ms` applies with a cancellation request
+/// for `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DurableCancelRecord {
+    pub(crate) reason: Option<String>,
+    /// The latest `enqueued_at` of the jobs of the cancel commands of the run.
+    pub(crate) enqueued_at_ms: u64,
+    /// The runtime clock's time of the write, which dates the record's marker.
+    pub(crate) marked_at_ms: u64,
+}
+
 /// The cancellation request of a run, on its run record: the reason and the
 /// origin of the first request and the runtime clock's time of its write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -134,6 +134,14 @@ pub(crate) const STEP_KV_PREFIX: &[u8] = b"workflow/steps/";
 /// entries of a [`taquba::ExpiryIndex`] with the run id as the suffix.
 pub(crate) const TERMINAL_KV_PREFIX: &[u8] = b"workflow/terminals/";
 
+/// Prefix of the cancel records of runs, read by each submission command of the
+/// run.
+pub(crate) const CANCEL_KV_PREFIX: &[u8] = b"workflow/cancels/";
+
+/// Prefix of the markers of the cancel records, read by the memo retention
+/// sweep: entries of a [`taquba::ExpiryIndex`] with the run id as the suffix.
+pub(crate) const CANCEL_MARKER_KV_PREFIX: &[u8] = b"workflow/cancel-markers/";
+
 /// Prefix of the run KV entries: `workflow/run-kv/{run_id}/{key}`, staged
 /// through [`EffectsHandle::put_run_kv`](crate::EffectsHandle::put_run_kv) and
 /// removed with the run by the memo sweep and the group sweep.
@@ -382,6 +390,10 @@ pub(crate) fn step_kv_key(run_id: &RunId) -> Vec<u8> {
     prefixed(STEP_KV_PREFIX, run_id)
 }
 
+pub(crate) fn cancel_kv_key(run_id: &RunId) -> Vec<u8> {
+    prefixed(CANCEL_KV_PREFIX, run_id)
+}
+
 /// The prefix of the run KV entries of `run_id`. A run id does not contain `/`,
 /// so the prefix of one run does not contain the entries of another.
 fn run_kv_entries_prefix(run_id: &RunId) -> Vec<u8> {
@@ -411,6 +423,8 @@ mod tests {
             RUN_KV_PREFIX,
             STEP_KV_PREFIX,
             TERMINAL_KV_PREFIX,
+            CANCEL_KV_PREFIX,
+            CANCEL_MARKER_KV_PREFIX,
             RUN_KV_ENTRY_PREFIX,
             GROUP_KV_PREFIX,
             GROUP_TERMINAL_KV_PREFIX,

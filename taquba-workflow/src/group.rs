@@ -455,7 +455,10 @@ impl Clearable for GroupStore {
         if superseded || !self.remove(removal).await? {
             return Ok(Cleared::Superseded);
         }
-        Ok(Cleared::Removed(Vec::new()))
+        Ok(Cleared::Removed {
+            keys: Vec::new(),
+            guard: None,
+        })
     }
 }
 

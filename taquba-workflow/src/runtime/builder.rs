@@ -4,10 +4,11 @@ use std::time::Duration;
 use taquba::object_store::ObjectStore;
 use taquba::{Clock, Queue};
 
+use super::cancel::CancelStore;
 use super::{DEFAULT_QUEUE_NAME, RunStore, RuntimeCore, WorkflowRuntime};
 use crate::error::{ControlQueueError, Error, Result};
 use crate::group::GroupStore;
-use crate::keys::{GROUP_TERMINAL_KV_PREFIX, TERMINAL_KV_PREFIX};
+use crate::keys::{CANCEL_MARKER_KV_PREFIX, GROUP_TERMINAL_KV_PREFIX, TERMINAL_KV_PREFIX};
 use crate::memo::MemoStore;
 use crate::runner::StepRunner;
 use crate::sweep::Sweep;
@@ -90,9 +91,11 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// With retention set, a sweep removes the state of a run `retention` after
     /// its termination. The state comprises the memo entries, the step-output
     /// replay records, the result object, the terminal record and the run KV
-    /// entries. The sweep runs when the worker starts and at every poll
-    /// interval, so it removes a run within a poll interval of the end of its
-    /// window.
+    /// entries. The sweep also removes the record of a [`CancelCommand`]
+    /// `retention` after its last write, and a submission command applies
+    /// normally after that. The sweep runs when the worker starts and at every
+    /// poll interval, so it removes a run within a poll interval of the end of
+    /// its window.
     ///
     /// A run id submitted again after [`RunGroup::forget`] keeps the state of
     /// its new run. Every reader tolerates absence: a step that finds an entry
@@ -105,6 +108,7 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// ```
     ///
     /// [`RunGroup::forget`]: crate::RunGroup::forget
+    /// [`CancelCommand`]: crate::CancelCommand
     #[must_use]
     pub fn memo_retention(mut self, retention: Duration) -> Self {
         self.memo_retention = Some(retention);
@@ -276,6 +280,15 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
                 },
             ))
         });
+        let cancel_sweep = self.memo_retention.map(|retention| {
+            Arc::new(Sweep::new(
+                CANCEL_MARKER_KV_PREFIX,
+                retention,
+                CancelStore {
+                    view: self.queue.view().clone(),
+                },
+            ))
+        });
         let group_sweep = self.group_retention.map(|retention| {
             Arc::new(Sweep::new(
                 GROUP_TERMINAL_KV_PREFIX,
@@ -292,6 +305,7 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
             memo_store,
             group_store,
             memo_sweep,
+            cancel_sweep,
             group_sweep,
             step_output_replay: self.step_output_replay,
             clock: self.clock,

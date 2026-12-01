@@ -4,7 +4,8 @@ All notable changes to the `taquba-workflow` crate will be documented in this
 file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
@@ -19,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run. After the upgrade, a caller must pass a run id, which
   `taquba::Queue::next_job_id` can generate, and must end a struct literal with
   `..RunSpec::new(run_id, input)`.
+- A `SubmitCommand` enqueued at or before a `CancelCommand` of its run applies
+  as cancelled at its own application, until the memo retention ends. In 0.16.0
+  the cancel claimed each waiting submission at once, after a scan of the
+  control queue and of every scheduled job. A sender that delays a submission
+  past the memo retention must cancel its command job with a `CancelEntry`.
 
 ### Fixed
 
@@ -37,9 +43,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `WorkflowView::command` returns the state of a command job whose payload
   object is missing. In 0.16.0 it failed with `Error::Queue` of
   `taquba::Error::PayloadMissing`.
-- A `CancelCommand` for an inactive run cancels the run of a waiting submission
-  whose payload the queue offloaded. In 0.16.0 the command left that submission
-  on the control queue, and the run started when the worker applied it.
 
 ## [0.16.0] - 2026-11-06
 

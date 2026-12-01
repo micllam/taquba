@@ -196,7 +196,7 @@ impl Clearable for RunStore {
         let mut keys = run_swept_keys(self.queue.view(), run_id).await?;
         self.memo_store.clear_memos_for_run(run_id).await?;
         keys.push(run_kv_key(run_id));
-        Ok(Cleared::Removed(keys))
+        Ok(Cleared::Removed { keys, guard: None })
     }
 }
 
@@ -241,6 +241,9 @@ pub(crate) struct RuntimeCore {
     /// [`WorkflowRuntimeBuilder::memo_retention`] is set. Without it no
     /// terminal marker is written.
     pub(crate) memo_sweep: Option<Arc<Sweep>>,
+    /// The sweep that removes the cancel record of a run after the memo
+    /// retention. Without it no cancel marker is written.
+    pub(crate) cancel_sweep: Option<Arc<Sweep>>,
     /// The sweep that removes the state of a group a window after its last
     /// member terminated, when [`WorkflowRuntimeBuilder::group_retention`] is
     /// set. Without it no group marker is written.
@@ -336,9 +339,8 @@ impl<R: StepRunner> WorkflowRuntime<R> {
     /// The run terminates as
     /// [`TerminalStatus::Cancelled`](crate::TerminalStatus::Cancelled):
     ///
-    /// - **Pending / scheduled step**: the queued step job is removed
-    ///   and the run terminated in one transaction before this call
-    ///   returns.
+    /// - **Pending / scheduled step**: the queued step job is removed and the
+    ///   run terminated in one transaction before this call returns.
     /// - **Running step**: cancellation is delivered to the runner via
     ///   [`Delivery::cancel_token`](crate::Delivery::cancel_token). Runners
     ///   that watch the token short-circuit immediately. Runners that ignore
@@ -347,13 +349,13 @@ impl<R: StepRunner> WorkflowRuntime<R> {
     ///   [`StepError`](crate::StepError) is discarded and the worker settles
     ///   the run once the step returns, with any pending transient retry
     ///   suppressed and the step acked, never nacked.
-    /// - A step claimed after the request is settled as cancelled
-    ///   without running.
+    /// - A step claimed after the request is settled as cancelled without
+    ///   running.
     ///
     /// Cancellation is best-effort: a run whose terminal step settles while the
-    /// request is recorded keeps the outcome it committed. A request applies
-    /// only to the run it is recorded on, and a later submission of the same
-    /// run id starts without it.
+    /// request is being recorded keeps the outcome it committed. A request
+    /// applies only to the run it is recorded on, and a later submission of the
+    /// same run id starts without it.
     ///
     /// [`RunTermination::error`]: crate::RunTermination::error
     /// [`RunTermination::cancelled_by`]: crate::RunTermination::cancelled_by
@@ -518,7 +520,10 @@ impl RuntimeCore {
 
     /// The retention sweeps [`WorkflowRuntime::run`] runs.
     fn sweeps(&self) -> impl Iterator<Item = &Arc<Sweep>> {
-        self.memo_sweep.iter().chain(self.group_sweep.iter())
+        self.memo_sweep
+            .iter()
+            .chain(self.cancel_sweep.iter())
+            .chain(self.group_sweep.iter())
     }
 
     /// One pass of every retention sweep. Returns the number of markers

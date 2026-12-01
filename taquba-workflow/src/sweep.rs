@@ -1,20 +1,21 @@
-//! Retention sweeps. A [`Sweep`] is the [`ExpiryIndex`] of the terminal markers
-//! of one kind of entity (a run, a group), the window after an entity's marker
-//! during which its state is retained and the store that removes one entity's
-//! state ([`Clearable`]). A marker is an entry of the index with the id of the
-//! entity as its suffix and an empty value. A pass removes each expired
-//! entity's object-store state, then its KV state and its marker in one
-//! transaction. A marker that its entity superseded is removed alone. A store
-//! removes an entity's state while its records are those of the marker, read
-//! before the transaction. The removal itself is unguarded: every consumer of a
-//! swept memo or step-output entry tolerates its absence and re-executes the
-//! step.
+//! Retention sweeps. A [`Sweep`] is the [`ExpiryIndex`] of the markers of one
+//! kind of entity (a terminated run, a group, the cancel record of a run), the
+//! window after an entity's marker during which its state is retained and the
+//! store that removes one entity's state ([`Clearable`]). A marker is an entry
+//! of the index with the id of the entity as its suffix and an empty value. A
+//! pass removes each expired entity's object-store state, then its KV state and
+//! its marker in one transaction. A marker that its entity superseded is
+//! removed alone. A store removes an entity's state while its records are those
+//! of the marker, read before the transaction. A guard of the transaction can
+//! test a record again. The removal of the object-store state is unguarded:
+//! every consumer of a swept memo or step-output entry tolerates its absence
+//! and re-executes the step.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use taquba::{Clock, Expired, ExpiryIndex, Queue, SettlementEffects};
+use taquba::{Clock, Expired, ExpiryIndex, KvCompare, Queue, SettlementEffects};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -27,9 +28,13 @@ type ClearFuture<'a> =
 
 /// The outcome of [`Clearable::clear`] for one marker.
 pub(crate) enum Cleared {
-    /// The object-store state of the entity is removed. The pass deletes these
-    /// KV keys with the marker in one transaction.
-    Removed(Vec<Vec<u8>>),
+    /// The object-store state of the entity is removed. The pass deletes the KV
+    /// keys `keys` with the marker in one transaction while the compare `guard`
+    /// matches, and the marker alone otherwise.
+    Removed {
+        keys: Vec<Vec<u8>>,
+        guard: Option<KvCompare>,
+    },
     /// The entity changed after the marker, so its state is retained and the
     /// pass deletes the marker alone.
     Superseded,
@@ -140,8 +145,16 @@ impl Sweep {
                     return Expired::Delete(SettlementEffects::default());
                 };
                 match store.clear_dyn(&id, at_ms).await {
-                    Ok(Cleared::Removed(kv_deletes)) => {
-                        Expired::Delete(SettlementEffects::default().kv_deletes(kv_deletes))
+                    Ok(Cleared::Removed { keys, guard }) => {
+                        let effects = SettlementEffects::default().kv_deletes(keys);
+                        match guard {
+                            None => Expired::Delete(effects),
+                            Some(KvCompare { key, expected }) => Expired::DeleteIf {
+                                key,
+                                expected,
+                                effects,
+                            },
+                        }
                     }
                     Ok(Cleared::Superseded) => Expired::Delete(SettlementEffects::default()),
                     Err(err) => {
@@ -171,6 +184,54 @@ pub(crate) async fn run_periodically<S, Fut>(
         tokio::select! {
             _ = stop.cancelled() => return,
             _ = tokio::time::sleep(interval) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+    use crate::test_util::{open_queue_at, rid};
+
+    /// A store whose removal deletes `key` under the guard that `key` contains
+    /// `b"read"`.
+    struct Guarded {
+        key: Vec<u8>,
+    }
+
+    impl Clearable for Guarded {
+        type Error = Error;
+
+        async fn clear(&self, _id: &RunId, _marked_at_ms: u64) -> Result<Cleared> {
+            Ok(Cleared::Removed {
+                keys: vec![self.key.clone()],
+                guard: Some(KvCompare::value(self.key.clone(), b"read".to_vec())),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_deletes_the_keys_of_a_guarded_removal_only_while_the_guard_matches() {
+        let (queue, _store, clock) = open_queue_at(10_000).await;
+        let retention = Duration::from_secs(60);
+        for (value, kept) in [(&b"read"[..], false), (&b"written"[..], true)] {
+            let key = b"app/state".to_vec();
+            let sweep = Sweep::new(b"app/markers/", retention, Guarded { key: key.clone() });
+            queue.kv_put(&key, value).await.unwrap();
+            let marked = sweep.mark(SettlementEffects::default(), &rid("r"), clock.now_ms());
+            queue.commit_effects(marked).await.unwrap();
+
+            clock.advance(retention);
+            assert_eq!(sweep.pass(&queue, &clock).await.unwrap(), 1);
+            let state = queue.view().kv_get(&key).await.unwrap();
+            assert_eq!(state.is_some(), kept, "{value:?}");
+            let markers = queue
+                .view()
+                .kv_scan(b"app/markers/", .., taquba::KvOrder::Ascending, 10)
+                .await
+                .unwrap();
+            assert!(markers.entries.is_empty(), "{value:?}");
         }
     }
 }

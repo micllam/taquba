@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use taquba::{EnqueueOptions, EnqueueRequest, EnqueueResult, SettlementEffects};
+use taquba::{EnqueueOptions, EnqueueRequest, EnqueueResult, KvCompare, SettlementEffects};
 use tracing::{debug, instrument};
 
 use super::{RunSpec, RuntimeCore, SubmitOutcome};
@@ -92,7 +92,7 @@ impl RuntimeCore {
     }
 
     /// Check `spec`'s headers and effects, and return its run id.
-    fn validate_spec(&self, spec: &RunSpec) -> Result<RunId> {
+    pub(super) fn validate_spec(&self, spec: &RunSpec) -> Result<RunId> {
         check_headers(&spec.options.headers)?;
         check_effects(&spec.effects, &self.queue_name)?;
         Ok(spec.run_id.clone())
@@ -116,7 +116,13 @@ impl RuntimeCore {
     ) -> Result<SubmitOutcome> {
         loop {
             let attempt = self
-                .enqueue_run_once(run_id, spec.clone(), membership, cancel_request.clone())
+                .enqueue_run_once(
+                    run_id,
+                    spec.clone(),
+                    membership,
+                    cancel_request.clone(),
+                    None,
+                )
                 .await;
             match attempt {
                 Err(Error::Queue(taquba::Error::KvCompareFailed { .. })) => continue,
@@ -125,13 +131,15 @@ impl RuntimeCore {
         }
     }
 
-    /// One attempt of [`Self::enqueue_run`].
-    async fn enqueue_run_once(
+    /// One attempt of [`Self::enqueue_run`]. The enqueue of a new run also
+    /// tests `compare`.
+    pub(super) async fn enqueue_run_once(
         &self,
         run_id: &RunId,
         spec: RunSpec,
         membership: Option<&Membership>,
         cancel_request: Option<DurableCancelRequest>,
+        compare: Option<KvCompare>,
     ) -> Result<SubmitOutcome> {
         let input_hash = hash_input(&spec.input);
         let duplicate = |job_id: String| SubmitOutcome {
@@ -194,6 +202,9 @@ impl RuntimeCore {
             .effects
             .kv_put(run_kv_key(run_id), record_bytes)
             .kv_put(step_kv_key(run_id), current_step_bytes(0, &job_id));
+        if let Some(compare) = compare {
+            effects = effects.kv_compare(compare);
+        }
         if let Some(membership) = membership {
             effects = effects
                 .kv_put(

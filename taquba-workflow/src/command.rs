@@ -5,17 +5,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use taquba::{
-    Claim, ClaimOutcome, EnqueueEntry, JobRecord, JobStatus, LeaseHandle, PermanentFailure,
-    Rejection, WorkerError,
-};
+use taquba::{EnqueueEntry, JobRecord, LeaseHandle, PermanentFailure, Rejection, WorkerError};
 
 use crate::durable;
 use crate::error::worker_error;
 use crate::keys::RunId;
-use crate::runtime::{CancelRunOutcome, RunOptions, RunSpec, RuntimeCore};
+use crate::runtime::{RunOptions, RunSpec, RuntimeCore};
 
 /// A request to a runtime from another process: the payload of a job on the
 /// runtime's control queue,
@@ -85,8 +81,9 @@ impl From<Command> for EnqueueEntry {
 /// the `run_at` of its [`EnqueueEntry`] applies at that time. It applies as a
 /// duplicate while the terminal record of an earlier run of its id is retained,
 /// and starts a new run after the memo sweep removes that record. A
-/// cancellation of the run applies each waiting submission of it: the first
-/// creates the run as cancelled, and the others apply against that run.
+/// cancellation of the run applies the command as cancelled when the command
+/// job was enqueued at or before the job of the cancellation, until the memo
+/// sweep removes the record of the cancellation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitCommand {
     /// [`RunSpec::run_id`].
@@ -162,13 +159,9 @@ impl CancelCommand {
 /// The worker of the control queue: it applies each command job. A payload that
 /// does not decode as a [`Command`] dead-letters the job.
 ///
-/// A cancellation of an inactive run claims each waiting submission of the run
-/// on the control queue. The first that applies creates the run with the
-/// cancellation request on its run record and without its `run_at`, and the
-/// cancellation then cancels the run. The others apply against the cancelled
-/// run. Each claimed submission settles by its own outcome, and a permanent
-/// error dead-letters it. A cancellation retries while another worker has
-/// claimed a submission of its run.
+/// A cancellation records the cancel under the run id. A submission of the run
+/// whose job was enqueued before the cancellation applies as cancelled: it
+/// creates the run as cancelled or applies against the existing run.
 pub(crate) struct CommandWorker {
     pub(crate) core: Arc<RuntimeCore>,
 }
@@ -185,131 +178,33 @@ impl taquba::Worker for CommandWorker {
         match command {
             Command::Submit(submit) => {
                 self.core
-                    .submit(submit.into_spec())
+                    .submit_command(submit.into_spec(), job.enqueued_at)
                     .await
                     .map_err(worker_error)?;
             }
-            Command::Cancel(cancel) => self.cancel(&job.queue, cancel).await?,
+            Command::Cancel(cancel) => self.cancel(job, cancel).await?,
         }
         Ok(())
     }
 }
 
 impl CommandWorker {
-    /// Apply `cancel` from the control queue `queue`.
-    async fn cancel(&self, queue: &str, cancel: CancelCommand) -> Result<(), WorkerError> {
-        let outcome = self
-            .core
-            .cancel_run(&cancel.run_id, cancel.reason.clone())
+    /// Apply `cancel`, the command of `job`: record the cancel, then cancel the
+    /// run.
+    async fn cancel(&self, job: &JobRecord, cancel: CancelCommand) -> Result<(), WorkerError> {
+        self.core
+            .record_cancel(&cancel.run_id, cancel.reason.clone(), job.enqueued_at)
             .await
             .map_err(worker_error)?;
-        if outcome != CancelRunOutcome::NotActive {
-            return Ok(());
-        }
-        let mut claims = self
-            .claim_submissions(queue, &cancel.run_id)
-            .await?
-            .into_iter();
-        for (claim, submit) in claims.by_ref() {
-            let mut spec = submit.into_spec();
-            spec.options.run_at = None;
-            let applied = self
-                .core
-                .submit_cancelled(spec, cancel.reason.clone())
-                .await
-                .map(drop);
-            if applied.is_ok() {
-                self.core
-                    .cancel_run(&cancel.run_id, cancel.reason.clone())
-                    .await
-                    .map_err(worker_error)?;
-                self.settle(&claim, applied).await?;
-                break;
-            }
-            self.settle(&claim, applied).await?;
-        }
-        for (claim, submit) in claims {
-            let applied = self.core.submit(submit.into_spec()).await.map(drop);
-            self.settle(&claim, applied).await?;
-        }
+        // A submission that commits its run before the record leaves an active
+        // run for this cancel, and one that commits after it reads the record.
+        self.core
+            .cancel_run(&cancel.run_id, cancel.reason)
+            .await
+            .map_err(worker_error)?;
         Ok(())
     }
-
-    /// Claim each submission of `run_id` that is pending or scheduled on
-    /// `queue`, in the order of the scan. Fails while another worker has
-    /// claimed a submission of the run.
-    async fn claim_submissions(
-        &self,
-        queue: &str,
-        run_id: &RunId,
-    ) -> Result<Vec<(Claim, SubmitCommand)>, WorkerError> {
-        let being_applied = || format!("a submission of run `{run_id}` is being applied").into();
-        let waiting = self
-            .submissions(queue, run_id)
-            .await
-            .map_err(worker_error)?;
-        let lease = self.core.queue.queue_config(queue).lease_duration;
-        let mut claims = Vec::with_capacity(waiting.len());
-        for (job, submit) in waiting {
-            if job.status == JobStatus::Claimed {
-                return Err(being_applied());
-            }
-            match self.core.queue.claim_by_id(&job.id, lease).await {
-                Ok(ClaimOutcome::Claimed(claim)) => claims.push((*claim, submit)),
-                Ok(ClaimOutcome::NotClaimable) => return Err(being_applied()),
-                Ok(ClaimOutcome::NotFound) => {}
-                Err(err) => return Err(worker_error(err)),
-            }
-        }
-        Ok(claims)
-    }
-
-    /// The submissions of `run_id` that are pending, scheduled or claimed on
-    /// `queue`, with their jobs. The scan skips a job that was removed after
-    /// its listing and a job whose payload object is missing.
-    async fn submissions(
-        &self,
-        queue: &str,
-        run_id: &RunId,
-    ) -> taquba::Result<Vec<(JobRecord, SubmitCommand)>> {
-        let view = self.core.queue.view();
-        let mut submissions = Vec::new();
-        for status in [JobStatus::Pending, JobStatus::Scheduled, JobStatus::Claimed] {
-            let mut jobs = std::pin::pin!(view.jobs(queue, status, SCAN_PAGE));
-            while let Some(job) = jobs.try_next().await? {
-                let payload = match view.payload(&job).await {
-                    Ok(Some(payload)) => payload,
-                    // A job removed after the scan read its record, or a job
-                    // without its payload object, which never starts a run.
-                    Ok(None) | Err(taquba::Error::PayloadMissing { .. }) => continue,
-                    Err(err) => return Err(err),
-                };
-                if let Ok(Command::Submit(submit)) = decode(&payload)
-                    && submit.run_id == *run_id
-                {
-                    submissions.push((job, submit));
-                }
-            }
-        }
-        Ok(submissions)
-    }
-
-    /// Settle `claim` by `applied`: an ack, or a dead letter for a permanent
-    /// error. Another error leaves the claim to the expiry of its lease.
-    async fn settle(&self, claim: &Claim, applied: crate::Result<()>) -> Result<(), WorkerError> {
-        let settled = match applied {
-            Ok(()) => self.core.queue.ack(claim).await,
-            Err(err) if err.is_permanent() => {
-                self.core.queue.dead_letter(claim, &err.to_string()).await
-            }
-            Err(err) => return Err(worker_error(err)),
-        };
-        settled.map_err(worker_error)
-    }
 }
-
-/// The page size of a scan of the control queue.
-const SCAN_PAGE: usize = 256;
 
 /// The command of `payload`.
 #[expect(
@@ -647,28 +542,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_cancel_settles_each_waiting_submission_of_its_run() {
+    async fn a_cancel_of_an_inactive_run_cancels_each_submission_enqueued_before_it() {
         let (queue, sender, runtime, clock) = open().await;
         let shutdown = spawn(&runtime);
-        // The submissions wait an hour on the control queue for their `run_at`,
-        // so the cancellation sent after them reaches the worker first.
+        // The submissions are waiting on the control queue for their `run_at`,
+        // within the memo retention, so the cancellation sent after them
+        // applies first.
         let delayed = |input: &[u8]| {
             let mut submit =
                 EnqueueEntry::from(Command::Submit(SubmitCommand::new(rid("run-3"), input)));
-            submit.options.run_at = Some(UNIX_EPOCH + Duration::from_millis(INITIAL + 3_600_000));
+            submit.options.run_at = Some(UNIX_EPOCH + Duration::from_millis(INITIAL + 30_000));
             submit
         };
+        let first = sender.send(CONTROL, delayed(b"x")).await.unwrap();
+        let other = sender.send(CONTROL, delayed(b"y")).await.unwrap();
+        queue.apply_inbox_now().await.unwrap();
+        advance(&clock, Duration::from_millis(1)).await;
         let cancel = Command::Cancel(CancelCommand {
             reason: Some("operator".to_string()),
             ..CancelCommand::new(rid("run-3"))
         });
-        let first = sender.send(CONTROL, delayed(b"x")).await.unwrap();
-        let other = sender.send(CONTROL, delayed(b"y")).await.unwrap();
-        sender
-            .send(CONTROL, EnqueueEntry::from(cancel))
-            .await
-            .unwrap();
-        queue.apply_inbox_now().await.unwrap();
+        let cancelled = send(&queue, &sender, cancel.into()).await;
+        assert_eq!(cancelled.status, JobStatus::Done);
+        assert!(runtime.status(&rid("run-3")).await.unwrap().is_none());
+
+        advance(&clock, Duration::from_secs(30)).await;
+        queue.promote_scheduled_now().await.unwrap();
         let mut states = (None, None);
         for _ in 0..500 {
             states = (
@@ -693,93 +592,125 @@ mod tests {
         assert_eq!(end.termination.status, TerminalStatus::Cancelled);
         assert_eq!(end.termination.error.as_deref(), Some("operator"));
         assert_eq!(end.result, None);
-
-        // Once the `run_at` of the submissions and the memo retention have
-        // passed, a sweep removes the run: this pass, or the sweep task of
-        // `run` before it. No submission starts a new run of its id.
-        advance(&clock, Duration::from_secs(3_600)).await;
-        queue.promote_scheduled_now().await.unwrap();
-        runtime.inner.core.sweep_once().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(runtime.status(&rid("run-3")).await.unwrap().is_none());
         let _ = shutdown.send(());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_cancel_cancels_the_run_of_a_waiting_submission_with_an_offloaded_payload() {
-        let opts = OpenOptions::default().payload_offload_threshold(Some(64));
-        let (queue, sender, runtime, _clock) = open_with(opts).await;
+    async fn a_submission_enqueued_after_a_cancel_starts_its_run() {
+        let (queue, sender, runtime, clock) = open().await;
         let shutdown = spawn(&runtime);
-        let mut submit = EnqueueEntry::from(Command::Submit(SubmitCommand::new(
-            rid("run-7"),
-            [7u8; 512],
-        )));
-        submit.options.run_at = Some(UNIX_EPOCH + Duration::from_millis(INITIAL + 3_600_000));
-        let cancel = Command::Cancel(CancelCommand {
-            reason: Some("operator".to_string()),
-            ..CancelCommand::new(rid("run-7"))
-        });
-        let submitted = sender.send(CONTROL, submit).await.unwrap();
-        sender
-            .send(CONTROL, EnqueueEntry::from(cancel))
-            .await
-            .unwrap();
-        queue.apply_inbox_now().await.unwrap();
+        let cancel = Command::Cancel(CancelCommand::new(rid("run-10")));
+        send(&queue, &sender, cancel.into()).await;
+        advance(&clock, Duration::from_millis(1)).await;
 
-        let mut state = None;
-        for _ in 0..500 {
-            state = runtime.view().command(CONTROL, &submitted).await.unwrap();
-            if state == Some(CommandState::Applied) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(state, Some(CommandState::Applied));
-        let end = runtime
-            .view()
-            .terminated_run(&rid("run-7"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(end.termination.status, TerminalStatus::Cancelled);
-        assert_eq!(end.termination.error.as_deref(), Some("operator"));
+        let submit = Command::Submit(SubmitCommand::new(rid("run-10"), b"x"));
+        let submitted = send(&queue, &sender, submit.into()).await;
+        assert_eq!(submitted.status, JobStatus::Done);
+        let end = runtime.wait(&rid("run-10")).await.unwrap();
+        assert_eq!(end.termination.status, TerminalStatus::Succeeded);
         let _ = shutdown.send(());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_scan_skips_a_submission_without_its_payload_object_or_removed_after_its_listing() {
-        // A read of a payload object takes ten seconds, so the removal
-        // completes while the scan reads the payload of the first listed job.
+    async fn a_submission_applies_as_cancelled_when_a_cancel_is_recorded_before_its_commit() {
+        // A write of a payload object takes ten seconds, so the cancel records
+        // while the submission is writing the payload of its first step, after
+        // its read of the absent record.
         let throttle = ThrottleConfig {
-            wait_get_per_call: Duration::from_secs(10),
+            wait_put_per_call: Duration::from_secs(10),
             ..ThrottleConfig::default()
         };
         let payloads: Arc<dyn ObjectStore> =
             Arc::new(ThrottledStore::new(InMemory::new(), throttle));
         let opts = OpenOptions::default()
             .payload_offload_threshold(Some(64))
-            .payload_store(Some(payloads.clone()));
-        let (queue, _sender, runtime, _clock) = open_with(opts).await;
-        let submit = Command::Submit(SubmitCommand::new(rid("run-9"), [7u8; 512]));
-        let payload = EnqueueEntry::from(submit).payload;
-        queue.enqueue(CONTROL, payload.clone()).await.unwrap();
-        delete_payload_objects(&payloads).await;
-        let kept = queue.enqueue(CONTROL, payload.clone()).await.unwrap();
-        let removed = queue.enqueue(CONTROL, payload).await.unwrap();
-
-        let worker = CommandWorker {
-            core: runtime.inner.core.clone(),
-        };
-        let run_id = rid("run-9");
-        let removal = async {
+            .payload_store(Some(payloads));
+        let (_queue, _sender, runtime, _clock) = open_with(opts).await;
+        let core = &runtime.inner.core;
+        let run_id = rid("run-11");
+        let spec = SubmitCommand::new(run_id.clone(), [7u8; 512]).into_spec();
+        let cancel = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            queue.cancel(&removed).await.unwrap()
+            let reason = Some("operator".to_string());
+            core.record_cancel(&run_id, reason, INITIAL).await.unwrap();
         };
-        let (found, outcome) = tokio::join!(worker.submissions(CONTROL, &run_id), removal);
+        let (submitted, ()) = tokio::join!(core.submit_command(spec, INITIAL), cancel);
 
-        assert_eq!(outcome, taquba::CancelOutcome::Removed);
-        let found: Vec<String> = found.unwrap().into_iter().map(|(job, _)| job.id).collect();
-        assert_eq!(found, [kept]);
+        assert!(submitted.unwrap().newly_submitted);
+        let end = runtime.view().terminated_run(&run_id).await.unwrap();
+        let end = end.unwrap();
+        assert_eq!(end.termination.status, TerminalStatus::Cancelled);
+        assert_eq!(end.termination.error.as_deref(), Some("operator"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_covered_submission_cancels_the_run_that_an_earlier_attempt_created() {
+        let (_queue, _sender, runtime, _clock) = open().await;
+        let core = &runtime.inner.core;
+        let run_id = rid("run-13");
+        let reason = Some("operator".to_string());
+        // An earlier attempt created the run with the cancellation request and
+        // ended before its cancel. The first step waits an hour.
+        let mut spec = SubmitCommand::new(run_id.clone(), b"x").into_spec();
+        spec.options.run_at = Some(UNIX_EPOCH + Duration::from_millis(INITIAL + 3_600_000));
+        core.submit_cancelled(spec.clone(), reason.clone())
+            .await
+            .unwrap();
+        core.record_cancel(&run_id, reason, INITIAL).await.unwrap();
+
+        let outcome = core.submit_command(spec, INITIAL).await.unwrap();
+
+        assert!(!outcome.newly_submitted);
+        let end = runtime.view().terminated_run(&run_id).await.unwrap();
+        assert_eq!(end.unwrap().termination.status, TerminalStatus::Cancelled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_covered_submission_leaves_a_run_without_a_request_running() {
+        let (_queue, _sender, runtime, _clock) = open().await;
+        let core = &runtime.inner.core;
+        let run_id = rid("run-15");
+        let spec = SubmitCommand::new(run_id.clone(), b"x").into_spec();
+        core.record_cancel(&run_id, None, INITIAL + 5)
+            .await
+            .unwrap();
+        // A submission enqueued after the cancel starts the run.
+        core.submit_command(spec.clone(), INITIAL + 10)
+            .await
+            .unwrap();
+
+        let outcome = core.submit_command(spec, INITIAL).await.unwrap();
+
+        assert!(!outcome.newly_submitted);
+        let record = core.view.run_record(&run_id).await.unwrap().unwrap();
+        assert_eq!(record.cancel_request, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_record_keeps_the_later_cancel_until_the_memo_retention_after_its_write() {
+        let (queue, _sender, runtime, clock) = open().await;
+        let core = &runtime.inner.core;
+        let run_id = rid("run-12");
+        let key = crate::keys::cancel_kv_key(&run_id);
+        let record = async || {
+            let bytes = queue.view().kv_get(&key).await.unwrap()?;
+            Some(durable::decode::<durable::DurableCancelRecord>(&bytes).unwrap())
+        };
+        core.record_cancel(&run_id, None, INITIAL + 1)
+            .await
+            .unwrap();
+        advance(&clock, Duration::from_secs(30)).await;
+        // A cancel enqueued before the first applies after it.
+        core.record_cancel(&run_id, None, INITIAL).await.unwrap();
+        assert_eq!(record().await.unwrap().enqueued_at_ms, INITIAL + 1);
+
+        // The marker of the first write expires and leaves the record.
+        advance(&clock, Duration::from_secs(31)).await;
+        core.sweep_once().await.unwrap();
+        assert!(record().await.is_some());
+        advance(&clock, Duration::from_secs(30)).await;
+        core.sweep_once().await.unwrap();
+        assert!(record().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -831,56 +762,6 @@ mod tests {
         assert_eq!(end.termination.status, TerminalStatus::Cancelled);
         assert_eq!(end.termination.error.as_deref(), Some("operator"));
         assert_eq!(end.result, None);
-        let _ = shutdown.send(());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_cancel_retries_while_another_worker_has_claimed_a_submission_of_its_run() {
-        let (queue, sender, runtime, _clock) = open().await;
-        let submit = Command::Submit(SubmitCommand::new(rid("run-5"), b"x"));
-        let cancel = Command::Cancel(CancelCommand::new(rid("run-5")));
-        sender
-            .send(CONTROL, EnqueueEntry::from(submit))
-            .await
-            .unwrap();
-        let cancel_id = sender
-            .send(CONTROL, EnqueueEntry::from(cancel))
-            .await
-            .unwrap();
-        queue.apply_inbox_now().await.unwrap();
-        // The test claims the submission in place of a second command worker.
-        let claimed = queue
-            .claim(CONTROL, Duration::from_secs(3_600))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            decode(claimed.payload.inline().unwrap()),
-            Ok(Command::Submit(_))
-        ));
-
-        let shutdown = spawn(&runtime);
-        let mut state = None;
-        for _ in 0..500 {
-            state = runtime.view().command(CONTROL, &cancel_id).await.unwrap();
-            if matches!(
-                state,
-                Some(CommandState::Queued {
-                    last_error: Some(_)
-                })
-            ) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let Some(CommandState::Queued {
-            last_error: Some(error),
-        }) = state
-        else {
-            panic!("the cancel did not retry: {state:?}");
-        };
-        assert!(error.contains("being applied"), "{error}");
-        assert!(runtime.status(&rid("run-5")).await.unwrap().is_none());
         let _ = shutdown.send(());
     }
 }

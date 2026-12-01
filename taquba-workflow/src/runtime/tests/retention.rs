@@ -377,3 +377,34 @@ async fn sweeper_keeps_memos_of_runs_without_a_terminal_marker() {
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_sweep_of_a_cancel_record_requires_the_record_that_it_read() {
+    use crate::sweep::{Clearable, Cleared};
+
+    let (queue, store, _clock) = open_queue_at(10_000).await;
+    let runtime = WorkflowRuntime::builder(queue.clone(), store, ScriptedRunner::new(vec![]))
+        .memo_retention(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let run_id = rid("r");
+    runtime
+        .inner
+        .core
+        .record_cancel(&run_id, None, 10_000)
+        .await
+        .unwrap();
+    let key = crate::keys::cancel_kv_key(&run_id);
+    let read = queue.view().kv_get(&key).await.unwrap().unwrap();
+    let record: durable::DurableCancelRecord = durable::decode(&read).unwrap();
+
+    let store = super::super::cancel::CancelStore {
+        view: queue.view().clone(),
+    };
+    let cleared = store.clear(&run_id, record.marked_at_ms).await.unwrap();
+    let Cleared::Removed { keys, guard } = cleared else {
+        panic!("the sweep keeps the record of its marker");
+    };
+    assert_eq!(keys, std::slice::from_ref(&key));
+    assert_eq!(guard, Some(taquba::KvCompare::value(key, read.to_vec())));
+}
