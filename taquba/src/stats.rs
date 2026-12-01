@@ -93,7 +93,19 @@ pub(crate) fn update_stats(
     status: JobStatus,
     delta: i64,
 ) -> Result<()> {
-    let key = stats_key(queue, metric_name(status));
+    merge_counter(txn, queue, metric_name(status), delta)?;
+    if status == JobStatus::Dead && delta > 0 {
+        merge_counter(txn, queue, DEAD_LETTERED, delta)?;
+    }
+    Ok(())
+}
+
+/// The metric name of the cumulative count of dead-lettered jobs.
+pub(crate) const DEAD_LETTERED: &str = "dead_lettered";
+
+/// Merge `delta` into the counter `metric` of `queue` within `txn`.
+fn merge_counter(txn: &DbTransaction, queue: &QueueName, metric: &str, delta: i64) -> Result<()> {
+    let key = stats_key(queue, metric);
     txn.merge(&key, delta.to_le_bytes())?;
     // Counter merges are commutative, so two transactions merging the same
     // stats key do not actually conflict. Without this, every job-state
@@ -123,6 +135,10 @@ pub struct QueueStats {
     /// [`Queue::requeue_dead_job`](crate::Queue::requeue_dead_job) and on
     /// retention sweeps.
     pub dead: i64,
+    /// Jobs dead-lettered on the queue (cumulative, which requeues and
+    /// retention sweeps do not decrement). A change reports a dead-letter that
+    /// a requeue in the same interval hides from [`Self::dead`].
+    pub dead_lettered: i64,
     /// Jobs waiting for their `run_at` time before becoming pending. Includes
     /// jobs in retry-backoff between a [`Queue::nack`](crate::Queue::nack) and
     /// the scheduler's next promotion sweep.

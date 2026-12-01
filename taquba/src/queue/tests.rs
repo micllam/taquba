@@ -462,6 +462,12 @@ async fn test_stats_nack_dead_letter() {
     assert_eq!(s.pending, 0);
     assert_eq!(s.claimed, 0);
     assert_eq!(s.dead, 1);
+    assert_eq!(s.dead_lettered, 1);
+
+    // A requeue lowers the dead gauge and keeps the cumulative count.
+    q.requeue_dead_job(&job.id).await.unwrap();
+    let s = q.view().stats("email").await.unwrap();
+    assert_eq!((s.dead, s.dead_lettered), (0, 1));
 
     q.close().await.unwrap();
 }

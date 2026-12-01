@@ -25,7 +25,7 @@ use crate::kv::{KvOrder, KvPage, KvRange};
 use crate::liveness::{HeartbeatRecord, WriterHeartbeat};
 use crate::payload_store::PayloadStore;
 use crate::queue::JobPage;
-use crate::stats::{QueueStats, metric_name};
+use crate::stats::{DEAD_LETTERED, QueueStats, metric_name};
 use crate::txn::get_indexed_job;
 
 /// The store handle a view reads through: the writer's [`Db`] or a
@@ -90,12 +90,17 @@ impl QueueView {
             done: self.count_for(&queue, JobStatus::Done).await?,
             dead: self.count_for(&queue, JobStatus::Dead).await?,
             scheduled: self.count_for(&queue, JobStatus::Scheduled).await?,
+            dead_lettered: self.counter(&queue, DEAD_LETTERED).await?,
             queue: queue.into_string(),
         })
     }
 
     async fn count_for(&self, queue: &QueueName, status: JobStatus) -> Result<i64> {
-        let key = stats_key(queue, metric_name(status));
+        self.counter(queue, metric_name(status)).await
+    }
+
+    async fn counter(&self, queue: &QueueName, metric: &str) -> Result<i64> {
+        let key = stats_key(queue, metric);
         match self.handle.get(&key).await? {
             None => Ok(0),
             Some(bytes) => bytes
