@@ -17,7 +17,7 @@ use taquba::{KvCompare, KvOrder, Queue, QueueView, SettlementEffects};
 use tracing::warn;
 
 use crate::blob::ObjectPrefix;
-use crate::durable::{self, DurableMember, DurableTermination};
+use crate::durable::{self, DurableMember, DurableRun, DurableTermination};
 use crate::error::{Error, Result};
 use crate::keys::{
     HEADER_GROUP, HEADER_GROUP_KEY, RunId, group_count_name, group_member_kv_key,
@@ -338,11 +338,30 @@ impl GroupStore {
         })
     }
 
+    /// Clear the objects of every submission of `run_id` other than the one in
+    /// its run record. The listing precedes the read of the record, so the
+    /// record contains a submission that commits in between.
+    async fn clear_stale_submissions(&self, run_id: &RunId) -> Result<()> {
+        let listed = self.memo_store.submissions(run_id).await?;
+        let named = match durable::kv_record(self.queue.view(), &run_kv_key(run_id)).await? {
+            Some(DurableRun::Active(record)) => Some(record.submission_id),
+            Some(DurableRun::Terminated(termination)) => Some(termination.submission_id),
+            None => None,
+        };
+        for submission in listed {
+            if Some(submission) != named {
+                self.memo_store.clear_submission(run_id, submission).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Remove the state that `removal` read: the member records, and the
     /// terminal record and the run KV entries of every run of every member of
-    /// the manifest, then the memo entries of those runs and the manifest. A
-    /// group without a manifest has its member records removed and nothing
-    /// else.
+    /// the manifest, then the objects of every submission of those run ids that
+    /// no run record contains, and the manifest. A group without a manifest has
+    /// its member records removed and nothing else. The manifest stays until
+    /// the end, so a call that ends early leaves the run ids to a later call.
     ///
     /// A transaction removes the KV state of [`MEMBER_PAGE_SIZE`] members and
     /// compares the record of each with the state that `removal` read. Returns
@@ -382,7 +401,7 @@ impl GroupStore {
         }
         for member in removal.members.values() {
             for run_id in member.run_ids(&removal.group_id) {
-                self.memo_store.clear_memos_for_run(&run_id).await?;
+                self.clear_stale_submissions(&run_id).await?;
             }
         }
         let objects = self.memo_store.objects();
@@ -845,6 +864,10 @@ mod tests {
     use crate::runner::{Step, StepError, StepOutcome, StepRunner};
     use crate::runtime::{RunSpec, WorkflowRuntime};
     use crate::terminal::{CancelOrigin, RunTermination};
+    use taquba::object_store::ObjectStore;
+    use taquba::object_store::memory::InMemory;
+    use taquba::object_store::throttle::{ThrottleConfig, ThrottledStore};
+
     use crate::test_util::{open_queue, open_queue_at, rid};
     use crate::view::{RunState, StepRef};
 
@@ -1284,13 +1307,18 @@ mod tests {
             member_run_id(&rid("g"), "a", 0),
             member_run_id(&rid("g"), "a", 1),
         ];
+        let mut submissions = Vec::new();
         for run_id in &run_ids {
             group
                 .submit(vec![member("a")], &RunOptions::default())
                 .await
                 .unwrap();
             assert_eq!(group.cancel(None).await.unwrap(), 1);
-            memos.new_run_memo(run_id).put("k", b"v").await.unwrap();
+            let termination = runtime.inner.core.view.terminal_record(run_id).await;
+            let submission = termination.unwrap().unwrap().submission_id;
+            submissions.push(submission);
+            let memo = memos.new_run_memo(run_id, submission);
+            memo.put("k", b"v").await.unwrap();
             queue
                 .commit_effects(
                     SettlementEffects::default().kv_put(run_kv_entry_key(run_id, b"k"), "v"),
@@ -1330,7 +1358,7 @@ mod tests {
             group.manifest().await,
             Err(Error::GroupNotFound(_))
         ));
-        for run_id in &run_ids {
+        for (run_id, submission) in run_ids.iter().zip(submissions) {
             assert!(
                 queue
                     .view()
@@ -1340,7 +1368,8 @@ mod tests {
                     .is_none(),
                 "the terminal record of every run is removed with the group"
             );
-            assert!(memos.new_run_memo(run_id).get("k").await.unwrap().is_none());
+            let memo = memos.new_run_memo(run_id, submission);
+            assert!(memo.get("k").await.unwrap().is_none());
             assert!(
                 queue
                     .view()
@@ -1382,6 +1411,143 @@ mod tests {
         clock.advance(Duration::from_secs(60));
         assert_eq!(runtime.inner.core.sweep_once().await.unwrap(), 1);
         assert!(runtime.view().run_record(&run_id).await.unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_memo_sweep_keeps_a_member_run_submitted_again_during_its_pass() {
+        let memos = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let (queue, _store, clock) = open_queue_at(10_000).await;
+        let objects: Arc<dyn ObjectStore> = memos.clone();
+        let runtime = WorkflowRuntime::builder(queue, objects, TwoSteps)
+            .memo_retention(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        let group = runtime.group(rid("g"));
+        let run_id = member_run_id(&rid("g"), "a", 0);
+        group
+            .submit(vec![member("a")], &RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(group.cancel(None).await.unwrap(), 1);
+        let core = &runtime.inner.core;
+        clock.advance(Duration::from_secs(60));
+
+        // The first list of the sweep takes ten seconds, and the second
+        // submission commits during it, with lists that return at once.
+        memos.config_mut(|config| config.wait_list_per_call = Duration::from_secs(10));
+        let resubmission = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            memos.config_mut(|config| config.wait_list_per_call = Duration::ZERO);
+            group.forget().await.unwrap();
+            group
+                .submit(vec![member("a")], &RunOptions::default())
+                .await
+                .unwrap();
+            // The result of the new run, as its termination writes it.
+            let new = core.view.run_record(&run_id).await.unwrap().unwrap();
+            let job_id = core.current_step(&run_id).await.unwrap().job_id;
+            core.memo_store
+                .put_result(&run_id, new.submission_id, &job_id, 1, b"new")
+                .await
+                .unwrap();
+            (new.submission_id, job_id)
+        };
+        let (swept, (submission, job_id)) = tokio::join!(core.sweep_once(), resubmission);
+        swept.unwrap();
+        assert!(runtime.view().run_record(&run_id).await.unwrap().is_some());
+        let memos = &core.memo_store;
+        let result = memos.get_result(&run_id, submission, &job_id, 1).await;
+        assert_eq!(result.unwrap().as_deref(), Some(&b"new"[..]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_forget_of_a_group_keeps_a_member_run_submitted_again_during_it() {
+        let memos = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let (queue, _store, _clock) = open_queue_at(10_000).await;
+        let objects: Arc<dyn ObjectStore> = memos.clone();
+        let runtime = WorkflowRuntime::builder(queue, objects, TwoSteps)
+            .build()
+            .unwrap();
+        let group = runtime.group(rid("g"));
+        let run_id = member_run_id(&rid("g"), "a", 0);
+        group
+            .submit(vec![member("a")], &RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(group.cancel(None).await.unwrap(), 1);
+
+        // The first list of the forget takes ten seconds, after its removal of
+        // the records, and the second submission commits during it.
+        memos.config_mut(|config| config.wait_list_per_call = Duration::from_secs(10));
+        let core = &runtime.inner.core;
+        let resubmission = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            memos.config_mut(|config| config.wait_list_per_call = Duration::ZERO);
+            group
+                .submit(vec![member("a")], &RunOptions::default())
+                .await
+                .unwrap();
+            // The result of the new run, as its termination writes it.
+            let new = core.view.run_record(&run_id).await.unwrap().unwrap();
+            let job_id = core.current_step(&run_id).await.unwrap().job_id;
+            core.memo_store
+                .put_result(&run_id, new.submission_id, &job_id, 1, b"new")
+                .await
+                .unwrap();
+            (new.submission_id, job_id)
+        };
+        let (forgotten, (submission, job_id)) = tokio::join!(group.forget(), resubmission);
+        forgotten.unwrap();
+
+        let result = core.memo_store.get_result(&run_id, submission, &job_id, 1);
+        assert_eq!(result.await.unwrap().as_deref(), Some(&b"new"[..]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forget_after_an_interrupted_forget_removes_the_objects_of_its_runs() {
+        let memos = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let (queue, _store, _clock) = open_queue_at(10_000).await;
+        let objects: Arc<dyn ObjectStore> = memos.clone();
+        let runtime = WorkflowRuntime::builder(queue, objects, TwoSteps)
+            .build()
+            .unwrap();
+        let group = runtime.group(rid("g"));
+        let run_id = member_run_id(&rid("g"), "a", 0);
+        group
+            .submit(vec![member("a")], &RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(group.cancel(None).await.unwrap(), 1);
+        let core = &runtime.inner.core;
+        let termination = core.view.terminal_record(&run_id).await.unwrap().unwrap();
+        let memo = core
+            .memo_store
+            .new_run_memo(&run_id, termination.submission_id);
+        memo.put("k", b"v").await.unwrap();
+
+        // The first forget ends during the list that follows its removal of the
+        // records.
+        memos.config_mut(|config| config.wait_list_per_call = Duration::from_secs(10));
+        let first = tokio::time::timeout(Duration::from_secs(1), group.forget()).await;
+        assert!(first.is_err());
+        assert!(core.view.terminal_record(&run_id).await.unwrap().is_none());
+        memos.config_mut(|config| config.wait_list_per_call = Duration::ZERO);
+        group.forget().await.unwrap();
+
+        assert!(memo.get("k").await.unwrap().is_none());
+        assert!(matches!(
+            group.manifest().await,
+            Err(Error::GroupNotFound(_))
+        ));
     }
 
     /// Submits any `members` as the group `g` of `members_runtime` and

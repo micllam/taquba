@@ -345,7 +345,12 @@ impl WorkflowView {
             (TerminalStatus::Succeeded, Some(DurableResult::Empty)) => Some(Vec::new()),
             (TerminalStatus::Succeeded, Some(DurableResult::Object { attempt })) => {
                 let job_id = &termination.final_step.job_id;
-                match self.memos.get_result(run_id, job_id, attempt).await? {
+                let submission = termination.submission_id;
+                match self
+                    .memos
+                    .get_result(run_id, submission, job_id, attempt)
+                    .await?
+                {
                     Some(result) => Some(result),
                     None => return Ok(None),
                 }

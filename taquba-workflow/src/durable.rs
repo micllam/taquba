@@ -378,6 +378,8 @@ pub(crate) struct DurableTermination {
     pub(crate) error_kind: Option<DurableErrorKind>,
     pub(crate) final_step: DurableStepRef,
     pub(crate) terminated_at_ms: u64,
+    /// The submission of the run, whose objects the memo sweep removes.
+    pub(crate) submission_id: SubmissionId,
     pub(crate) input_hash: [u8; 32],
     pub(crate) submitted_at_ms: u64,
     pub(crate) headers: HashMap<String, String>,

@@ -60,6 +60,16 @@ impl ObjectPrefix {
         }
     }
 
+    /// The names of the directories directly under `prefix`.
+    pub(crate) async fn children(&self, prefix: &Path) -> Result<Vec<String>> {
+        let listing = self.store.list_with_delimiter(Some(prefix)).await?;
+        Ok(listing
+            .common_prefixes
+            .iter()
+            .filter_map(|path| path.filename().map(str::to_string))
+            .collect())
+    }
+
     /// Every object under `prefix`.
     pub(crate) fn list(
         &self,

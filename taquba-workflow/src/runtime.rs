@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use taquba::{Clock, Queue, SettlementEffects, WaitOutcome, WorkerHandle};
+use taquba::{Clock, KvCompare, Queue, SettlementEffects, WaitOutcome, WorkerHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::command::CommandWorker;
-use crate::durable::DurableStepRef;
+use crate::durable::{self, DurableRun, DurableStepRef};
 use crate::error::{Error, Result};
 use crate::group::{GroupStore, RunGroup};
 use crate::keys::{RunId, run_kv_key};
@@ -175,7 +175,6 @@ impl<R> WorkflowRuntime<R> {
 struct RunStore {
     memo_store: MemoStore,
     queue: Arc<Queue>,
-    view: WorkflowView,
 }
 
 impl Clearable for RunStore {
@@ -183,20 +182,29 @@ impl Clearable for RunStore {
 
     /// A run id without the terminal record of the marker belongs to a later
     /// submission, after [`RunGroup::forget`] removed the record of the run
-    /// that the marker names.
+    /// that the marker names, also when that submission commits between the
+    /// read and the removal. The objects of that submission stay, because the
+    /// sweep removes the objects of the submission of the record read.
     async fn clear(&self, run_id: &RunId, marked_at_ms: u64) -> Result<Cleared> {
-        let marked = self
-            .view
-            .terminal_record(run_id)
-            .await?
-            .is_some_and(|termination| termination.terminated_at_ms == marked_at_ms);
-        if !marked {
+        let key = run_kv_key(run_id);
+        let Some(read) = self.queue.view().kv_get(&key).await? else {
             return Ok(Cleared::Superseded);
-        }
+        };
+        let termination = match durable::decode(&read)? {
+            DurableRun::Terminated(termination) if termination.terminated_at_ms == marked_at_ms => {
+                termination
+            }
+            _ => return Ok(Cleared::Superseded),
+        };
         let mut keys = run_swept_keys(self.queue.view(), run_id).await?;
-        self.memo_store.clear_memos_for_run(run_id).await?;
-        keys.push(run_kv_key(run_id));
-        Ok(Cleared::Removed { keys, guard: None })
+        self.memo_store
+            .clear_submission(run_id, termination.submission_id)
+            .await?;
+        keys.push(key.clone());
+        Ok(Cleared::Removed {
+            keys,
+            guard: Some(KvCompare::value(key, read.to_vec())),
+        })
     }
 }
 
@@ -249,7 +257,7 @@ pub(crate) struct RuntimeCore {
     /// set. Without it no group marker is written.
     pub(crate) group_sweep: Option<Arc<Sweep>>,
     /// Whether runner-returned step outcomes are persisted and replayed by
-    /// `(run_id, step_number, SHA-256(step payload))`.
+    /// `(run_id, submission, step_number, SHA-256(step payload))`.
     pub(crate) step_output_replay: bool,
     /// Time source. Defaults to the queue's clock. A test can substitute a
     /// [`MockClock`](taquba::MockClock) to virtualise time.

@@ -12,7 +12,7 @@ use crate::effects::TerminalEffects;
 use crate::error::Result;
 use crate::group::terminated_member;
 use crate::keys::{owned_run_kv_key, run_kv_key, step_kv_key};
-use crate::owner::OwnedQueues;
+use crate::owner::{OwnedQueues, SubmissionId};
 use crate::sweep::run_periodically;
 use crate::terminal::{RunTermination, TerminatedRun};
 use crate::worker::{ClaimedStep, Ending};
@@ -38,6 +38,7 @@ impl RuntimeCore {
                 job_id: claimed.job.id.clone(),
             },
             terminated_at_ms: self.clock.now_ms(),
+            submission_id: submission.submission_id,
             input_hash: submission.input_hash,
             submitted_at_ms: submission.submitted_at_ms,
             headers: claimed.headers.clone(),
@@ -51,6 +52,7 @@ impl RuntimeCore {
     pub(crate) async fn store_result(
         &self,
         claimed: &ClaimedStep<'_>,
+        submission: SubmissionId,
         result: &[u8],
     ) -> Result<DurableResult> {
         if result.is_empty() {
@@ -58,7 +60,13 @@ impl RuntimeCore {
         }
         let attempt = claimed.job.attempts;
         self.memo_store
-            .put_result(&claimed.run_id, &claimed.job.id, attempt, result)
+            .put_result(
+                &claimed.run_id,
+                submission,
+                &claimed.job.id,
+                attempt,
+                result,
+            )
             .await?;
         Ok(DurableResult::Object { attempt })
     }

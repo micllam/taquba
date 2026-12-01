@@ -98,8 +98,9 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// its window.
     ///
     /// A run id submitted again after [`RunGroup::forget`] keeps the state of
-    /// its new run. Every reader tolerates absence: a step that finds an entry
-    /// absent runs the work again, as a redelivery does.
+    /// its new run, because the sweep removes the objects of the submission
+    /// that a terminal record names. Every reader tolerates absence: a step
+    /// that finds an entry absent runs the work again, as a redelivery does.
     ///
     /// ```rust,ignore
     /// let runtime = WorkflowRuntime::builder(queue, store, runner)
@@ -276,7 +277,6 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
                 RunStore {
                     memo_store: memo_store.clone(),
                     queue: self.queue.clone(),
-                    view: view.clone(),
                 },
             ))
         });

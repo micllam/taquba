@@ -199,7 +199,10 @@ async fn a_result_written_by_a_settlement_that_did_not_commit_is_not_reported() 
         .await
         .unwrap();
     let memos = &runtime.inner.core.memo_store;
-    let written = memos.get_result(&rid("r"), &claim.id, claim.attempts).await;
+    let submission = crate::owner::SubmissionId::of_job(&claim.id);
+    let written = memos
+        .get_result(&rid("r"), submission, &claim.id, claim.attempts)
+        .await;
     assert_eq!(written.unwrap().as_deref(), Some(b"done".as_slice()));
     queue.dead_letter(&claim, "hung").await.unwrap();
     assert_eq!(runtime.inner.core.reconcile_dead_steps().await.unwrap(), 1);
@@ -250,7 +253,10 @@ async fn settled_success(result: &[u8]) -> (WorkflowRuntime<FixedRunner>, String
 async fn an_empty_result_is_reported_without_an_object() {
     let (runtime, job_id, attempt) = settled_success(b"").await;
     let memos = &runtime.inner.core.memo_store;
-    let object = memos.get_result(&rid("r"), &job_id, attempt).await;
+    let submission = crate::owner::SubmissionId::of_job(&job_id);
+    let object = memos
+        .get_result(&rid("r"), submission, &job_id, attempt)
+        .await;
     assert_eq!(object.unwrap(), None);
     let run = runtime.wait(&rid("r")).await.unwrap();
     assert_eq!(run.result.as_deref(), Some(b"".as_slice()));
@@ -292,6 +298,7 @@ async fn a_succeeded_terminal_record_without_a_result_reference_is_inconsistent(
             job_id: "job".to_string(),
         },
         terminated_at_ms: 10_000,
+        submission_id: crate::owner::SubmissionId::detached(),
         input_hash: [0; 32],
         submitted_at_ms: 10_000,
         headers: HashMap::new(),

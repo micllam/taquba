@@ -103,7 +103,13 @@ async fn corrupt_step_output_replay_entry_falls_back_to_runner() {
         .inner
         .core
         .memo_store
-        .put_step_output(&rid("corrupt-run"), 0, inline(&job), b"not msgpack")
+        .put_step_output(
+            &rid("corrupt-run"),
+            crate::owner::SubmissionId::of_job(&job.id),
+            0,
+            inline(&job),
+            b"not msgpack",
+        )
         .await
         .unwrap();
 
@@ -399,4 +405,51 @@ async fn a_replayed_step_outcome_restores_its_staged_effects() {
         Some(b"v".as_slice())
     );
     assert!(queue.view().kv_get(b"app/stale").await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_writes_its_memos_and_step_output_under_the_submission_of_its_run() {
+    struct MemoWriter;
+    impl StepRunner for MemoWriter {
+        async fn run_step(&self, step: &Step) -> std::result::Result<StepOutcome, StepError> {
+            let fail = |e: crate::Error| StepError::transient(e.to_string());
+            step.memo.put("k", b"step").await.map_err(fail)?;
+            step.run_memo.put("k", b"run").await.map_err(fail)?;
+            Ok(StepOutcome::continue_now(b"next".to_vec()))
+        }
+    }
+
+    let (queue, store) = open_queue().await;
+    let runtime = WorkflowRuntime::builder(queue.clone(), store, MemoWriter)
+        .step_output_replay()
+        .build()
+        .unwrap();
+    runtime
+        .submit(RunSpec {
+            run_id: rid("keyed"),
+            input: b"input".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let job = queue
+        .claim("workflow-steps", Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    runtime
+        .inner
+        .process_step(&job, inline(&job), &LeaseHandle::detached())
+        .await
+        .unwrap();
+
+    let memos = &runtime.inner.core.memo_store;
+    let run_id = rid("keyed");
+    let submission = crate::owner::SubmissionId::of_job(&job.id);
+    let step = memos.new_memo(&run_id, submission, 0).get("k").await;
+    assert_eq!(step.unwrap().as_deref(), Some(&b"step"[..]));
+    let run = memos.new_run_memo(&run_id, submission).get("k").await;
+    assert_eq!(run.unwrap().as_deref(), Some(&b"run"[..]));
+    let output = memos.get_step_output(&run_id, submission, 0, inline(&job));
+    assert!(output.await.unwrap().is_some());
 }

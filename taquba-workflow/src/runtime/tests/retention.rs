@@ -1,4 +1,5 @@
 use super::*;
+use crate::owner::SubmissionId;
 
 #[tokio::test(start_paused = true)]
 async fn terminal_marker_is_written_at_the_runtime_clock() {
@@ -88,7 +89,7 @@ async fn a_malformed_terminal_marker_is_deleted_without_clearing_memos() {
 
     let memos = MemoStore::new(store, "workflow-steps-memo");
     memos
-        .new_memo(&rid("bystander"), 0)
+        .new_memo(&rid("bystander"), SubmissionId::detached(), 0)
         .put("k", b"expensive")
         .await
         .unwrap();
@@ -102,7 +103,11 @@ async fn a_malformed_terminal_marker_is_deleted_without_clearing_memos() {
     advance(&clock, Duration::from_secs(3_600)).await;
     runtime.inner.core.sweep_once().await.unwrap();
     assert_eq!(
-        memos.new_memo(&rid("bystander"), 0).get("k").await.unwrap(),
+        memos
+            .new_memo(&rid("bystander"), SubmissionId::detached(), 0)
+            .get("k")
+            .await
+            .unwrap(),
         Some(b"expensive".to_vec()),
         "an unrelated run's memo entries must survive",
     );
@@ -128,7 +133,11 @@ async fn the_sweep_clears_only_markers_older_than_the_cutoff() {
     let sweep = runtime.inner.core.memo_sweep.as_ref().unwrap();
     for (run_id, at_ms) in [("old", 1_000u64), ("young", 9_500u64)] {
         let run_id = rid(run_id);
-        memos.new_memo(&run_id, 0).put("k", b"v").await.unwrap();
+        memos
+            .new_memo(&run_id, SubmissionId::detached(), 0)
+            .put("k", b"v")
+            .await
+            .unwrap();
         let termination = DurableTermination {
             status: TerminalStatus::Succeeded.into(),
             error: None,
@@ -139,6 +148,7 @@ async fn the_sweep_clears_only_markers_older_than_the_cutoff() {
                 job_id: "job".to_string(),
             },
             terminated_at_ms: at_ms,
+            submission_id: SubmissionId::detached(),
             input_hash: [0; 32],
             submitted_at_ms: at_ms,
             headers: HashMap::new(),
@@ -161,9 +171,20 @@ async fn the_sweep_clears_only_markers_older_than_the_cutoff() {
     let remaining = terminal_markers(&queue).await;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].0, "young");
-    assert_eq!(memos.new_memo(&rid("old"), 0).get("k").await.unwrap(), None);
     assert_eq!(
-        memos.new_memo(&rid("young"), 0).get("k").await.unwrap(),
+        memos
+            .new_memo(&rid("old"), SubmissionId::detached(), 0)
+            .get("k")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        memos
+            .new_memo(&rid("young"), SubmissionId::detached(), 0)
+            .get("k")
+            .await
+            .unwrap(),
         Some(b"v".to_vec()),
     );
 }
@@ -312,10 +333,18 @@ async fn the_background_sweeper_clears_an_expired_marker() {
         .await
         .unwrap();
     let _ = wait_for(&runtime, &handle.run_id).await;
+    let termination = runtime.inner.core.view.terminal_record(&handle.run_id);
+    let submission = termination.await.unwrap().unwrap().submission_id;
     let memos = MemoStore::new(store.clone(), "workflow-steps-memo");
     memos
-        .new_memo(&handle.run_id, 0)
+        .new_memo(&handle.run_id, submission, 0)
         .put("k", b"cached")
+        .await
+        .unwrap();
+    // A result of an earlier step job of the run, whose settlement was lost.
+    let earlier = "01EARLIERSTEPJOB0000000000";
+    memos
+        .put_result(&handle.run_id, submission, earlier, 1, b"old")
         .await
         .unwrap();
 
@@ -326,10 +355,18 @@ async fn the_background_sweeper_clears_an_expired_marker() {
     .await;
     assert!(cleared, "sweeper did not clear the expired marker");
     assert_eq!(
-        memos.new_memo(&handle.run_id, 0).get("k").await.unwrap(),
+        memos
+            .new_memo(&handle.run_id, submission, 0)
+            .get("k")
+            .await
+            .unwrap(),
         None,
         "sweeper did not clear the run's memo entries",
     );
+    let result = memos
+        .get_result(&handle.run_id, submission, earlier, 1)
+        .await;
+    assert_eq!(result.unwrap(), None, "sweeper left a result of the run");
     assert!(
         runtime.status(&handle.run_id).await.unwrap().is_none(),
         "sweeper did not clear the run's terminal record",
@@ -354,7 +391,7 @@ async fn sweeper_keeps_memos_of_runs_without_a_terminal_marker() {
 
     let memos = MemoStore::new(store.clone(), "workflow-steps-memo");
     memos
-        .new_memo(&rid("in-flight-run"), 0)
+        .new_memo(&rid("in-flight-run"), SubmissionId::detached(), 0)
         .put("k", b"cached")
         .await
         .unwrap();
@@ -367,7 +404,7 @@ async fn sweeper_keeps_memos_of_runs_without_a_terminal_marker() {
 
     assert_eq!(
         memos
-            .new_memo(&rid("in-flight-run"), 0)
+            .new_memo(&rid("in-flight-run"), SubmissionId::detached(), 0)
             .get("k")
             .await
             .unwrap(),

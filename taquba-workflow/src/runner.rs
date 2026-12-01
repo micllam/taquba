@@ -156,8 +156,8 @@ impl Delivery {
             max_attempts: 3,
             cancel_token: CancellationToken::new(),
             lease: LeaseHandle::detached(),
-            memo: memo_store.new_memo(&run_id, 0),
-            run_memo: memo_store.new_run_memo(&run_id),
+            memo: memo_store.new_memo(&run_id, SubmissionId::detached(), 0),
+            run_memo: memo_store.new_run_memo(&run_id, SubmissionId::detached()),
             effects: EffectsHandle::detached(),
             kv: KvReadHandle::detached(),
             owner: Owner {

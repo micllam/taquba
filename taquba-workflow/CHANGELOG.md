@@ -25,6 +25,16 @@ and this project adheres to
   the cancel claimed each waiting submission at once, after a scan of the
   control queue and of every scheduled job. A sender that delays a submission
   past the memo retention must cancel its command job with a `CancelEntry`.
+- The memo entries, the step-output replay entries and the result of a run are
+  stored under its submission, so a run id submitted again starts with empty
+  memos. In 0.16.0 they were stored under the run id alone. An upgrade needs a
+  new store, as the new layout of `taquba` does.
+
+### Removed
+
+- `MemoStore::new_memo` and `MemoStore::new_run_memo`. A test must take its
+  memos from `Delivery::detached`, and clone the delivery to share them between
+  two attempts.
 
 ### Fixed
 
@@ -43,6 +53,9 @@ and this project adheres to
 - `WorkflowView::command` returns the state of a command job whose payload
   object is missing. In 0.16.0 it failed with `Error::Queue` of
   `taquba::Error::PayloadMissing`.
+- The memo sweep and `RunGroup::forget` keep the state of a run whose id a
+  submission reuses while they remove the earlier run of the id. In 0.16.0 they
+  deleted its objects, and the sweep also its run record and run KV entries.
 
 ## [0.16.0] - 2026-11-06
 

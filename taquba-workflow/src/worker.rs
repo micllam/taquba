@@ -16,7 +16,9 @@ use crate::error::{self, Error, worker_error};
 use crate::group::Membership;
 use crate::keys::{HEADER_RUN_ID, HEADER_STEP, RunId, next_step_job_id, submitter_headers};
 use crate::kv::KvReadHandle;
-use crate::owner::{HEADER_OWNED, HEADER_OWNER, OwnedQueues, Owner, OwnerRef, OwnerStep};
+use crate::owner::{
+    HEADER_OWNED, HEADER_OWNER, OwnedQueues, Owner, OwnerRef, OwnerStep, SubmissionId,
+};
 use crate::runner::{Delivery, Step, StepError, StepErrorKind, StepOutcome, StepRunner, Trigger};
 use crate::runtime::{RuntimeCore, RuntimeInner, StepEnqueueOpts};
 use crate::terminal::{CancelOrigin, TerminalStatus};
@@ -203,7 +205,7 @@ impl RuntimeCore {
         let result = match result {
             Some(result) => {
                 let reference = self
-                    .store_result(claimed, &result)
+                    .store_result(claimed, submission.submission_id, &result)
                     .await
                     .map_err(worker_error)?;
                 Some((reference, result))
@@ -345,8 +347,14 @@ impl<R: StepRunner> RuntimeInner<R> {
                 max_attempts: job.max_attempts,
                 cancel_token: claim_cancel.child_token(),
                 lease: lease.clone(),
-                memo: self.core.memo_store.new_memo(run_id, step_number),
-                run_memo: self.core.memo_store.new_run_memo(run_id),
+                memo: self
+                    .core
+                    .memo_store
+                    .new_memo(run_id, record.submission_id, step_number),
+                run_memo: self
+                    .core
+                    .memo_store
+                    .new_run_memo(run_id, record.submission_id),
                 effects: effects_handle.clone(),
                 kv: KvReadHandle::for_delivery(self.core.queue.clone(), run_id.clone()),
                 owner: Owner {
@@ -362,7 +370,7 @@ impl<R: StepRunner> RuntimeInner<R> {
 
         let replayed = if self.core.step_output_replay {
             self.core
-                .load_step_output(run_id, step_number, payload)
+                .load_step_output(run_id, record.submission_id, step_number, payload)
                 .await
                 .map_err(worker_error)?
         } else {
@@ -420,7 +428,14 @@ impl<R: StepRunner> RuntimeInner<R> {
             && let Ok(ref outcome) = outcome
         {
             self.core
-                .store_step_output(run_id, step_number, payload, outcome, &caller_effects)
+                .store_step_output(
+                    run_id,
+                    record.submission_id,
+                    step_number,
+                    payload,
+                    outcome,
+                    &caller_effects,
+                )
                 .await
                 .map_err(worker_error)?;
         }
@@ -460,12 +475,13 @@ impl RuntimeCore {
     pub(crate) async fn load_step_output(
         &self,
         run_id: &RunId,
+        submission: SubmissionId,
         step_number: u32,
         step_payload: &[u8],
     ) -> error::Result<Option<(StepOutcome, StagedEffects)>> {
         let Some(bytes) = self
             .memo_store
-            .get_step_output(run_id, step_number, step_payload)
+            .get_step_output(run_id, submission, step_number, step_payload)
             .await?
         else {
             return Ok(None);
@@ -499,6 +515,7 @@ impl RuntimeCore {
     pub(crate) async fn store_step_output(
         &self,
         run_id: &RunId,
+        submission: SubmissionId,
         step_number: u32,
         step_payload: &[u8],
         outcome: &StepOutcome,
@@ -510,7 +527,13 @@ impl RuntimeCore {
             effects: effects.clone(),
         };
         self.memo_store
-            .put_step_output(run_id, step_number, step_payload, &durable::encode(&record))
+            .put_step_output(
+                run_id,
+                submission,
+                step_number,
+                step_payload,
+                &durable::encode(&record),
+            )
             .await
     }
 }

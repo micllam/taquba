@@ -69,7 +69,7 @@ impl SubmissionId {
         Self([0; 16])
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         ulid::Ulid::from_string(text)
             .ok()
             .map(|id| Self(id.to_bytes()))

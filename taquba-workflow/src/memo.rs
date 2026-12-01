@@ -7,31 +7,33 @@
 //! operations (LLM calls, paid external APIs, multi-step side effects) re-run
 //! silently on each retry.
 //!
-//! Each per-step memo entry uses `(run_id, step_number, user_key)` as its key,
-//! so distinct steps and runs see independent namespaces. A run-scoped memo
-//! drops the step dimension and is shared by every step of its run. User keys
-//! are SHA-256-hashed before becoming object-store path segments so any string
-//! is a valid key regardless of length or characters.
+//! Each per-step memo entry uses `(run_id, submission, step_number, user_key)`
+//! as its key, so distinct steps and runs see independent namespaces. The
+//! submission tells apart two runs of one run id, so a run id submitted again
+//! starts with empty memos. A run-scoped memo drops the step dimension and is
+//! shared by every step of its run. User keys are SHA-256-hashed before
+//! becoming object-store path segments so any string is a valid key regardless
+//! of length or characters.
 //!
 //! # Layout
 //!
 //! [`MemoStore`] owns a single object-store prefix and partitions it into these
-//! sub-prefixes:
+//! sub-prefixes, where `<submission>` is the ULID of the first step job of the
+//! run:
 //!
-//! - `<prefix>/memos/<run_id>/<step_number>/<sha256(user_key)>`: per-step
-//!   memo entries written by [`Memo::put`]. A content-addressed entry
+//! - `<prefix>/memos/<run_id>/<submission>/<step_number>/<sha256(user_key)>`:
+//!   per-step memo entries written by [`Memo::put`]. A content-addressed entry
 //!   ([`Memo::content_put`]) is stored with the user key
-//!   `content:<sha256(msgpack(input))>`, so its path segment is the
-//!   digest of that key.
-//! - `<prefix>/memos/<run_id>/run/<sha256(user_key)>`: run-scoped memo
-//!   entries. The `run` segment is a sibling of the numeric step segments,
+//!   `content:<sha256(msgpack(input))>`, so its path segment is the digest of
+//!   that key.
+//! - `<prefix>/memos/<run_id>/<submission>/run/<sha256(user_key)>`: run-scoped
+//!   memo entries. The `run` segment is a sibling of the numeric step segments,
 //!   so [`MemoStore::clear_memos_for_run`] removes both kinds together.
-//! - `<prefix>/step-outputs/<run_id>/<step_number>/<sha256(step_payload)>`:
-//!   step-output replay entries written by the workflow runtime when
-//!   enabled.
-//! - `<prefix>/results/<run_id>/<job_id>/<attempt>`: the result of a run that
-//!   succeeded, written by the attempt `attempt` of its final step's job
-//!   `job_id` before the settlement that terminates the run.
+//! - `<prefix>/step-outputs/<run_id>/<submission>/<step_number>/<sha256(step_payload)>`:
+//!   step-output replay entries written by the workflow runtime when enabled.
+//! - `<prefix>/results/<run_id>/<submission>/<job_id>/<attempt>`: the result of
+//!   a run that succeeded, written by the attempt `attempt` of its final step's
+//!   job `job_id` before the settlement that terminates the run.
 //! - `<prefix>/groups/<group_id>/manifest`: the manifest of a run group,
 //!   written by the group module.
 //!
@@ -39,11 +41,10 @@
 //!
 //! The [`Memo`] primitive does not manage its own lifecycle.
 //! [`MemoStore::clear_memos_for_run`] removes every memo entry, step-output
-//! replay entry and result object for a given run. Deciding *which* runs are
-//! eligible is the caller's concern: the workflow runtime records a terminal
-//! marker for each finished run in the queue's key-value namespace, in the same
-//! transaction that settles the run, and its retention sweep pairs that marker
-//! with `clear_memos_for_run`.
+//! replay entry and result object of a run id, for every submission of it.
+//! Deciding *which* runs are eligible is the caller's concern. The retention
+//! sweep of the runtime removes the objects of the submission that a terminal
+//! record names.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -57,9 +58,10 @@ use crate::blob::ObjectPrefix;
 use crate::durable::decode_or_absent;
 use crate::error::{Error, Result};
 use crate::keys::{RunId, hex_sha256};
+use crate::owner::SubmissionId;
 
 /// Backing store for [`Memo`] entries, parametrised by an [`ObjectStore`] and a
-/// path prefix. Builds per-step [`Memo`] views via [`MemoStore::new_memo`].
+/// path prefix. The runtime builds the [`Memo`] views of each step from it.
 ///
 /// The prefix contains the memo entries of each run, the step-output replay
 /// records, the results of succeeded runs and the manifests of run groups.
@@ -94,22 +96,33 @@ impl MemoStore {
         &self.objects
     }
 
-    /// Build a [`Memo`] bound to `(run_id, step_number)`.
-    pub fn new_memo(&self, run_id: &RunId, step_number: u32) -> Memo {
-        Memo::new(self.clone(), run_id, MemoScope::Step(step_number))
+    /// Build a [`Memo`] bound to the step `step_number` of the submission
+    /// `submission` of `run_id`.
+    pub(crate) fn new_memo(
+        &self,
+        run_id: &RunId,
+        submission: SubmissionId,
+        step_number: u32,
+    ) -> Memo {
+        Memo::new(
+            self.clone(),
+            run_id,
+            submission,
+            MemoScope::Step(step_number),
+        )
     }
 
-    /// Build a [`Memo`] scoped to `run_id` as a whole, shared by every step of
-    /// the run.
-    pub fn new_run_memo(&self, run_id: &RunId) -> Memo {
-        Memo::new(self.clone(), run_id, MemoScope::Run)
+    /// Build a [`Memo`] scoped to the submission `submission` of `run_id` as a
+    /// whole, shared by every step of the run.
+    pub(crate) fn new_run_memo(&self, run_id: &RunId, submission: SubmissionId) -> Memo {
+        Memo::new(self.clone(), run_id, submission, MemoScope::Run)
     }
 
     /// Delete every memo entry, runtime step-output replay entry and result
-    /// object for `run_id`. Returns the number of entries removed. Errors
-    /// during individual deletes are logged (best-effort cleanup) but do not
-    /// stop the sweep. An aggregated error is returned only if a list operation
-    /// fails.
+    /// object for `run_id`, of every submission of it. Returns the number of
+    /// entries removed. Errors during individual deletes are logged
+    /// (best-effort cleanup) but do not stop the sweep. An aggregated error is
+    /// returned only if a list operation fails.
     ///
     /// A custom cleanup should select the terminated runs with
     /// [`WorkflowView::runs`](crate::WorkflowView::runs) and
@@ -157,27 +170,66 @@ impl MemoStore {
     pub(crate) async fn get_step_output(
         &self,
         run_id: &RunId,
+        submission: SubmissionId,
         step_number: u32,
         step_payload: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        self.objects
-            .get(&self.step_output_path(run_id, step_number, step_payload))
-            .await
+        let path = self.step_output_path(run_id, submission, step_number, step_payload);
+        self.objects.get(&path).await
     }
 
     pub(crate) async fn put_step_output(
         &self,
         run_id: &RunId,
+        submission: SubmissionId,
         step_number: u32,
         step_payload: &[u8],
         value: &[u8],
     ) -> Result<()> {
-        self.objects
-            .put(
-                &self.step_output_path(run_id, step_number, step_payload),
-                value,
-            )
-            .await
+        let path = self.step_output_path(run_id, submission, step_number, step_payload);
+        self.objects.put(&path, value).await
+    }
+
+    /// The submissions of `run_id` with an object in the store.
+    pub(crate) async fn submissions(&self, run_id: &RunId) -> Result<Vec<SubmissionId>> {
+        let mut found = Vec::new();
+        for prefix in [
+            self.memos_run_prefix(run_id),
+            self.step_outputs_run_prefix(run_id),
+            self.results_run_prefix(run_id),
+        ] {
+            for name in self.objects.children(&prefix).await? {
+                if let Some(submission) = SubmissionId::parse(&name)
+                    && !found.contains(&submission)
+                {
+                    found.push(submission);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Delete every memo entry, runtime step-output replay entry and result
+    /// object of the submission `submission` of `run_id`, as
+    /// [`Self::clear_memos_for_run`] does for every submission. The objects of
+    /// another submission of the run id stay.
+    pub(crate) async fn clear_submission(
+        &self,
+        run_id: &RunId,
+        submission: SubmissionId,
+    ) -> Result<usize> {
+        let submission = submission.to_string();
+        let mut deleted = 0;
+        for (prefix, kind) in [
+            (self.memos_run_prefix(run_id), "memo"),
+            (self.step_outputs_run_prefix(run_id), "step output"),
+            (self.results_run_prefix(run_id), "result"),
+        ] {
+            deleted += self
+                .clear_prefix(run_id, prefix.join(submission.as_str()), kind)
+                .await?;
+        }
+        Ok(deleted)
     }
 
     /// The result object of `run_id` written by the attempt `attempt` of the
@@ -185,12 +237,12 @@ impl MemoStore {
     pub(crate) async fn get_result(
         &self,
         run_id: &RunId,
+        submission: SubmissionId,
         job_id: &str,
         attempt: u32,
     ) -> Result<Option<Vec<u8>>> {
-        self.objects
-            .get(&self.result_path(run_id, job_id, attempt))
-            .await
+        let path = self.result_path(run_id, submission, job_id, attempt);
+        self.objects.get(&path).await
     }
 
     /// Write `result` as the result object of `run_id` for the attempt
@@ -198,21 +250,28 @@ impl MemoStore {
     pub(crate) async fn put_result(
         &self,
         run_id: &RunId,
+        submission: SubmissionId,
         job_id: &str,
         attempt: u32,
         result: &[u8],
     ) -> Result<()> {
-        self.objects
-            .put(&self.result_path(run_id, job_id, attempt), result)
-            .await
+        let path = self.result_path(run_id, submission, job_id, attempt);
+        self.objects.put(&path, result).await
     }
 
-    fn memo_path(&self, run_id: &RunId, scope: MemoScope, key: &str) -> Path {
+    fn memo_path(
+        &self,
+        run_id: &RunId,
+        submission: SubmissionId,
+        scope: MemoScope,
+        key: &str,
+    ) -> Path {
         let segment = match scope {
             MemoScope::Step(step_number) => step_number.to_string(),
             MemoScope::Run => "run".to_string(),
         };
         self.memos_run_prefix(run_id)
+            .join(submission.to_string())
             .join(segment)
             .join(hex_sha256(&[key.as_bytes()]))
     }
@@ -229,14 +288,28 @@ impl MemoStore {
         self.objects.path(&format!("results/{run_id}"))
     }
 
-    fn result_path(&self, run_id: &RunId, job_id: &str, attempt: u32) -> Path {
+    fn result_path(
+        &self,
+        run_id: &RunId,
+        submission: SubmissionId,
+        job_id: &str,
+        attempt: u32,
+    ) -> Path {
         self.results_run_prefix(run_id)
+            .join(submission.to_string())
             .join(job_id)
             .join(attempt.to_string())
     }
 
-    fn step_output_path(&self, run_id: &RunId, step_number: u32, step_payload: &[u8]) -> Path {
+    fn step_output_path(
+        &self,
+        run_id: &RunId,
+        submission: SubmissionId,
+        step_number: u32,
+        step_payload: &[u8],
+    ) -> Path {
         self.step_outputs_run_prefix(run_id)
+            .join(submission.to_string())
             .join(step_number.to_string())
             .join(hex_sha256(&[step_payload]))
     }
@@ -260,16 +333,23 @@ enum MemoScope {
 pub struct Memo {
     store: MemoStore,
     run_id: RunId,
+    submission: SubmissionId,
     scope: MemoScope,
 }
 
 impl Memo {
-    fn new(store: MemoStore, run_id: &RunId, scope: MemoScope) -> Self {
+    fn new(store: MemoStore, run_id: &RunId, submission: SubmissionId, scope: MemoScope) -> Self {
         Self {
             store,
             run_id: run_id.clone(),
+            submission,
             scope,
         }
+    }
+
+    fn path(&self, key: &str) -> Path {
+        self.store
+            .memo_path(&self.run_id, self.submission, self.scope, key)
     }
 
     /// The run identifier this memo is bound to.
@@ -288,10 +368,7 @@ impl Memo {
     /// Read the value stored for `key`, or `Ok(None)` if no value was written
     /// for it.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        self.store
-            .objects
-            .get(&self.store.memo_path(&self.run_id, self.scope, key))
-            .await
+        self.store.objects.get(&self.path(key)).await
     }
 
     /// Store `value` for `key`, overwriting any prior value.
@@ -301,10 +378,7 @@ impl Memo {
     /// handler is not fully idempotent, and the memo contains the value of the
     /// most recent attempt.
     pub async fn put(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.store
-            .objects
-            .put(&self.store.memo_path(&self.run_id, self.scope, key), value)
-            .await
+        self.store.objects.put(&self.path(key), value).await
     }
 
     /// Return the value stored under `key`, or run `compute`, store its value
@@ -438,13 +512,21 @@ mod tests {
     }
 
     fn make_memo() -> Memo {
-        MemoStore::new(Arc::new(InMemory::new()), "memo").new_memo(&rid("run-1"), 0)
+        MemoStore::new(Arc::new(InMemory::new()), "memo").new_memo(
+            &rid("run-1"),
+            SubmissionId::detached(),
+            0,
+        )
     }
 
     #[tokio::test]
     async fn put_get_round_trips() {
         let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let memo = MemoStore::new(backing.clone(), "memo").new_memo(&rid("run-1"), 0);
+        let memo = MemoStore::new(backing.clone(), "memo").new_memo(
+            &rid("run-1"),
+            SubmissionId::detached(),
+            0,
+        );
         assert_eq!(memo.get("missing").await.unwrap(), None);
         memo.put("k", b"first").await.unwrap();
         assert_eq!(memo.get("k").await.unwrap(), Some(b"first".to_vec()));
@@ -454,16 +536,17 @@ mod tests {
         assert_eq!(memo.get("k2").await.unwrap(), Some(Vec::new()));
         assert_eq!(memo.get("k").await.unwrap(), Some(b"second".to_vec()));
         // A memo of another store over the same storage reads the entry.
-        let reader = MemoStore::new(backing, "memo").new_memo(&rid("run-1"), 0);
+        let reader =
+            MemoStore::new(backing, "memo").new_memo(&rid("run-1"), SubmissionId::detached(), 0);
         assert_eq!(reader.get("k").await.unwrap(), Some(b"second".to_vec()));
     }
 
     #[tokio::test]
     async fn run_and_step_namespaces_are_isolated() {
         let store = MemoStore::new(Arc::new(InMemory::new()), "memo");
-        let in_run_a = store.new_memo(&rid("run-a"), 0);
-        let in_run_a_step_1 = store.new_memo(&rid("run-a"), 1);
-        let in_run_b = store.new_memo(&rid("run-b"), 0);
+        let in_run_a = store.new_memo(&rid("run-a"), SubmissionId::detached(), 0);
+        let in_run_a_step_1 = store.new_memo(&rid("run-a"), SubmissionId::detached(), 1);
+        let in_run_b = store.new_memo(&rid("run-b"), SubmissionId::detached(), 0);
         in_run_a.put("k", b"a-0").await.unwrap();
         in_run_a_step_1.put("k", b"a-1").await.unwrap();
         in_run_b.put("k", b"b-0").await.unwrap();
@@ -478,13 +561,18 @@ mod tests {
     #[tokio::test]
     async fn a_run_memo_is_scoped_beside_the_step_memos() {
         let store = MemoStore::new(Arc::new(InMemory::new()), "memo");
-        let at_step_0 = store.new_memo(&rid("run-1"), 0);
-        let for_run = store.new_run_memo(&rid("run-1"));
+        let at_step_0 = store.new_memo(&rid("run-1"), SubmissionId::detached(), 0);
+        let for_run = store.new_run_memo(&rid("run-1"), SubmissionId::detached());
         assert_eq!(
             (at_step_0.run_id().as_str(), at_step_0.step_number()),
             ("run-1", Some(0))
         );
-        assert_eq!(store.new_memo(&rid("run-1"), 1).step_number(), Some(1));
+        assert_eq!(
+            store
+                .new_memo(&rid("run-1"), SubmissionId::detached(), 1)
+                .step_number(),
+            Some(1)
+        );
         assert_eq!(
             (for_run.run_id().as_str(), for_run.step_number()),
             ("run-1", None)
@@ -494,11 +582,19 @@ mod tests {
         assert_eq!(at_step_0.get("k").await.unwrap(), Some(b"step-0".to_vec()));
         assert_eq!(for_run.get("k").await.unwrap(), Some(b"run".to_vec()));
         assert_eq!(
-            store.new_run_memo(&rid("run-1")).get("k").await.unwrap(),
+            store
+                .new_run_memo(&rid("run-1"), SubmissionId::detached())
+                .get("k")
+                .await
+                .unwrap(),
             Some(b"run".to_vec()),
         );
         assert_eq!(
-            store.new_run_memo(&rid("run-2")).get("k").await.unwrap(),
+            store
+                .new_run_memo(&rid("run-2"), SubmissionId::detached())
+                .get("k")
+                .await
+                .unwrap(),
             None
         );
     }
@@ -628,20 +724,26 @@ mod tests {
         let store = MemoStore::new(Arc::new(InMemory::new()), "memo");
 
         store
-            .put_step_output(&rid("run-1"), 0, b"payload-a", b"out-a")
+            .put_step_output(
+                &rid("run-1"),
+                SubmissionId::detached(),
+                0,
+                b"payload-a",
+                b"out-a",
+            )
             .await
             .unwrap();
 
         assert_eq!(
             store
-                .get_step_output(&rid("run-1"), 0, b"payload-a")
+                .get_step_output(&rid("run-1"), SubmissionId::detached(), 0, b"payload-a")
                 .await
                 .unwrap(),
             Some(b"out-a".to_vec()),
         );
         assert!(
             store
-                .get_step_output(&rid("run-1"), 0, b"payload-b")
+                .get_step_output(&rid("run-1"), SubmissionId::detached(), 0, b"payload-b")
                 .await
                 .unwrap()
                 .is_none(),
@@ -653,26 +755,38 @@ mod tests {
         let backing = Arc::new(InMemory::new());
         let store = MemoStore::new(backing.clone(), "memo");
         store
-            .new_memo(&rid("run-1"), 0)
+            .new_memo(&rid("run-1"), SubmissionId::detached(), 0)
             .put("k", b"step")
             .await
             .unwrap();
         store
-            .new_run_memo(&rid("run-1"))
+            .new_run_memo(&rid("run-1"), SubmissionId::detached())
             .put("k", b"run")
             .await
             .unwrap();
         store
-            .new_memo(&rid("run-1"), 0)
+            .new_memo(&rid("run-1"), SubmissionId::detached(), 0)
             .content_put("hello", b"content")
             .await
             .unwrap();
         store
-            .put_step_output(&rid("run-1"), 0, b"payload", b"out")
+            .put_step_output(
+                &rid("run-1"),
+                SubmissionId::detached(),
+                0,
+                b"payload",
+                b"out",
+            )
             .await
             .unwrap();
         store
-            .put_result(&rid("run-1"), "job-1", 2, b"result")
+            .put_result(
+                &rid("run-1"),
+                SubmissionId::detached(),
+                "job-1",
+                2,
+                b"result",
+            )
             .await
             .unwrap();
 
@@ -689,11 +803,11 @@ mod tests {
         assert_eq!(
             paths,
             [
-                "memo/memos/run-1/0/1adc4f8ba16f15ba2172dab9b84bb9ba73f5cf4f156f50df4dda663b4f9c61ba",
-                "memo/memos/run-1/0/8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a",
-                "memo/memos/run-1/run/8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a",
-                "memo/results/run-1/job-1/2",
-                "memo/step-outputs/run-1/0/239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5",
+                "memo/memos/run-1/00000000000000000000000000/0/1adc4f8ba16f15ba2172dab9b84bb9ba73f5cf4f156f50df4dda663b4f9c61ba",
+                "memo/memos/run-1/00000000000000000000000000/0/8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a",
+                "memo/memos/run-1/00000000000000000000000000/run/8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a",
+                "memo/results/run-1/00000000000000000000000000/job-1/2",
+                "memo/step-outputs/run-1/00000000000000000000000000/0/239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5",
             ],
         );
     }
@@ -702,21 +816,33 @@ mod tests {
     async fn clear_memos_for_run_removes_step_output_run_memo_and_result_entries() {
         let store = MemoStore::new(Arc::new(InMemory::new()), "memo");
         store
-            .new_memo(&rid("run-1"), 0)
+            .new_memo(&rid("run-1"), SubmissionId::detached(), 0)
             .put("k", b"memo")
             .await
             .unwrap();
         store
-            .new_run_memo(&rid("run-1"))
+            .new_run_memo(&rid("run-1"), SubmissionId::detached())
             .put("k", b"run")
             .await
             .unwrap();
         store
-            .put_step_output(&rid("run-1"), 0, b"payload", b"out")
+            .put_step_output(
+                &rid("run-1"),
+                SubmissionId::detached(),
+                0,
+                b"payload",
+                b"out",
+            )
             .await
             .unwrap();
         store
-            .put_result(&rid("run-1"), "job-1", 1, b"result")
+            .put_result(
+                &rid("run-1"),
+                SubmissionId::detached(),
+                "job-1",
+                1,
+                b"result",
+            )
             .await
             .unwrap();
 
@@ -725,14 +851,14 @@ mod tests {
         assert_eq!(deleted, 4);
         assert!(
             store
-                .get_result(&rid("run-1"), "job-1", 1)
+                .get_result(&rid("run-1"), SubmissionId::detached(), "job-1", 1)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             store
-                .new_memo(&rid("run-1"), 0)
+                .new_memo(&rid("run-1"), SubmissionId::detached(), 0)
                 .get("k")
                 .await
                 .unwrap()
@@ -740,7 +866,7 @@ mod tests {
         );
         assert!(
             store
-                .new_run_memo(&rid("run-1"))
+                .new_run_memo(&rid("run-1"), SubmissionId::detached())
                 .get("k")
                 .await
                 .unwrap()
@@ -748,7 +874,7 @@ mod tests {
         );
         assert!(
             store
-                .get_step_output(&rid("run-1"), 0, b"payload")
+                .get_step_output(&rid("run-1"), SubmissionId::detached(), 0, b"payload")
                 .await
                 .unwrap()
                 .is_none(),
@@ -778,10 +904,10 @@ mod tests {
     #[tokio::test]
     async fn clear_memos_for_run_removes_only_that_runs_entries() {
         let store = MemoStore::new(Arc::new(InMemory::new()), "memo");
-        let at_step_0 = store.new_memo(&rid("run"), 0);
-        let at_step_1 = store.new_memo(&rid("run"), 1);
+        let at_step_0 = store.new_memo(&rid("run"), SubmissionId::detached(), 0);
+        let at_step_1 = store.new_memo(&rid("run"), SubmissionId::detached(), 1);
         // A run id that starts with the cleared one.
-        let other = store.new_memo(&rid("run-suffix"), 0);
+        let other = store.new_memo(&rid("run-suffix"), SubmissionId::detached(), 0);
         at_step_0.put("k", b"step-0").await.unwrap();
         at_step_1.put("k", b"step-1").await.unwrap();
         other.put("k", b"other").await.unwrap();
