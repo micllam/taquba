@@ -3,7 +3,8 @@
 All notable changes to the `taquba` crate will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
@@ -79,9 +80,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   winning claim. In 0.17.0, the losing claim replaced it: the winner's
   settlement failed with `Error::ClaimLost`, a cancel fired the loser's token,
   and the reaper requeued the job at the loser's expiry.
-- `run_worker_concurrent` lets its in-flight jobs finish after a claim error or
-  a failure of the payload store and then returns the error. In 0.17.0 it
-  dropped them, and each job lost an attempt at the expiry of its lease.
+- `run_worker_concurrent` lets its in-flight jobs finish after a claim error and
+  then returns the error. In 0.17.0 it dropped them, and each job lost an
+  attempt at the expiry of its lease.
 - The dead retention sweep keeps a job that `Queue::requeue_dead_job` revived
   and that was dead-lettered again during the sweep. In 0.17.0 the sweep removed
   its new dead record, its attempt history and its payload object.
@@ -100,8 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   payload read of its job. In 0.17.0 it failed the claim call, and every job of
   the batch stayed claimed until its lease expired.
 - `run_worker` and `run_worker_concurrent` dead-letter a job whose payload
-  object is missing and claim the next job. In 0.17.0 the loop ended with
-  `Error::PayloadMissing`.
+  object is missing, nack a job whose payload read the payload store fails, and
+  claim the next job. In 0.17.0 the loop ended with the error of the read.
 - `QueueView::get_job` returns a job whose payload object is missing, and
   `Queue::wait_for_completion` returns `WaitOutcome::Dead` for such a dead job.
   In 0.17.0 both failed with `Error::PayloadMissing`.

@@ -224,10 +224,11 @@ pub trait Worker: Send + Sync {
 /// the payload bytes to [`Worker::process`]. The loop dead-letters a job whose
 /// payload object is missing, with [`Error::PayloadMissing`] as the error. A
 /// job that was removed before the read has lost its claim, and the loop
-/// continues without a settlement, as after [`Error::ClaimLost`]. A failure of
-/// the payload store terminates the loop and propagates. At the expiry of its
-/// lease, the reaper returns the job to the queue, or dead-letters it with the
-/// error `lease expired` after its last attempt, without a call of the handler.
+/// continues without a settlement, as after [`Error::ClaimLost`]. The fetch is
+/// part of the attempt: the loop nacks a job whose fetch the payload store
+/// fails, with the error of the store, as it nacks a job whose handler fails. A
+/// fetch that outlasts the lease leaves the job to the reaper without a call of
+/// the handler.
 ///
 /// Errors from the claim path terminate the loop and propagate. Settlement
 /// failures do not: they affect only the one job. A settlement that the queue
@@ -236,10 +237,10 @@ pub trait Worker: Send + Sync {
 /// outlives its lease and the reaper requeues it, the late settlement fails
 /// with [`Error::ClaimLost`]. The loop logs it and continues, and the
 /// redelivered attempt settles the job instead. Size the queue's lease to cover
-/// processing time so late settlements are rare, or have a long-running
-/// [`Worker::process`] extend it through the [`LeaseHandle`] it was given:
-/// renewal advances the lease and leaves the claim valid for the settlement the
-/// loop performs afterwards.
+/// the payload fetch and the processing time so late settlements are rare, or
+/// have a long-running [`Worker::process`] extend it through the
+/// [`LeaseHandle`] it was given: renewal advances the lease and leaves the
+/// claim valid for the settlement the loop performs afterwards.
 pub async fn run_worker<W, F>(
     queue_handle: &Queue,
     queue: &str,
@@ -257,7 +258,7 @@ where
             Some(claim) => {
                 // Shutdown does not interrupt `process`, so a job claimed while
                 // shutdown was signalled still finishes.
-                if let Some(delivery) = fetch_payload(queue_handle, queue, claim).await? {
+                if let Some(delivery) = fetch_payload(queue_handle, queue, claim).await {
                     process_and_settle(queue_handle, queue, worker, delivery).await;
                 }
                 if check_shutdown(shutdown.as_mut()) {
@@ -295,14 +296,12 @@ where
 /// returning, without an internal bound. [`run_worker`] describes recovery from
 /// a supervisor kill.
 ///
-/// The loop fetches the payloads of a batch concurrently, before it spawns the
-/// jobs. A claim error or a failure of the payload store ends the loop like a
-/// shutdown: the loop waits for the in-flight set to drain and then returns the
-/// error. The in-flight set includes the jobs of the batch whose payloads the
-/// loop fetched. Settlement failures and panics inside spawned tasks are logged
-/// but do not terminate the loop. [`run_worker`] describes a missing payload
-/// object, the job after a failure of the payload store, the
-/// [`Error::ClaimLost`] case and a closed store.
+/// Each spawned job fetches its own payload, so a slow fetch delays its job
+/// alone. A claim error ends the loop like a shutdown: the loop waits for the
+/// in-flight set to drain and then returns the error. Settlement failures and
+/// panics inside spawned tasks are logged but do not terminate the loop.
+/// [`run_worker`] describes a missing payload object, the job after a failure
+/// of the payload store, the [`Error::ClaimLost`] case and a closed store.
 pub async fn run_worker_concurrent<W, F>(
     queue_handle: &Arc<Queue>,
     queue: &str,
@@ -363,28 +362,17 @@ where
             }
             continue;
         }
-        let fetched = futures_util::future::join_all(
-            jobs.into_iter()
-                .map(|claim| fetch_payload(queue_handle, queue, claim)),
-        )
-        .await;
-        for fetched in fetched {
-            let delivery = match fetched {
-                Ok(Some(delivery)) => delivery,
-                Ok(None) => continue,
-                Err(e) => {
-                    error.get_or_insert(e);
-                    continue;
-                }
-            };
+        for claim in jobs {
             let q = queue_handle.clone();
             let w = worker.clone();
             let queue_owned = queue.to_string();
             set.spawn(async move {
-                process_and_settle(&q, &queue_owned, w.as_ref(), delivery).await;
+                if let Some(delivery) = fetch_payload(&q, &queue_owned, claim).await {
+                    process_and_settle(&q, &queue_owned, w.as_ref(), delivery).await;
+                }
             });
         }
-        if error.is_some() || check_shutdown(shutdown.as_mut()) {
+        if check_shutdown(shutdown.as_mut()) {
             break 'main;
         }
     }
@@ -419,34 +407,42 @@ impl Delivery {
 
 /// Fetch the offloaded payload of `claim` for [`Worker::process`]. The call
 /// returns `None` for a job that it does not deliver: it dead-letters a job
-/// whose payload object is missing, and it leaves a removed job without a
-/// settlement. A failure of the payload store is returned, and the claim is
-/// left to the expiry of its lease.
-async fn fetch_payload(
-    queue_handle: &Queue,
-    queue: &str,
-    claim: Claim,
-) -> Result<Option<Delivery>> {
+/// whose payload object is missing, it nacks a job whose fetch the payload
+/// store fails, and it leaves a removed job and a claim whose lease ended
+/// during the fetch without a settlement.
+async fn fetch_payload(queue_handle: &Queue, queue: &str, claim: Claim) -> Option<Delivery> {
     let fetched = match queue_handle.view().payload(&claim).await {
         Ok(Some(Cow::Borrowed(_))) => None,
         Ok(Some(Cow::Owned(bytes))) => Some(bytes),
         Ok(None) => {
             warn!(queue = queue, job_id = %claim.id, "job removed before its payload fetch; the claim has ended");
-            return Ok(None);
+            return None;
         }
         Err(missing @ Error::PayloadMissing { .. }) => {
             warn!(queue = queue, job_id = %claim.id, "payload object missing; the job is dead-lettered");
             if let Err(e) = queue_handle.dead_letter(&claim, &missing.to_string()).await {
                 warn!(queue = queue, job_id = %claim.id, "dead letter of a job without its payload object failed: {e}");
             }
-            return Ok(None);
+            return None;
         }
         Err(e) => {
-            warn!(queue = queue, job_id = %claim.id, "payload fetch failed; the claim is left to its lease: {e}");
-            return Err(e);
+            warn!(queue = queue, job_id = %claim.id, "payload fetch failed; the job is nacked: {e}");
+            if let Err(e) = queue_handle.nack(&claim, &e.to_string()).await {
+                warn!(queue = queue, job_id = %claim.id, "nack of a job whose payload fetch failed failed: {e}");
+            }
+            return None;
         }
     };
-    Ok(Some(Delivery { claim, fetched }))
+    // The reaper may already have delivered the job of an expired lease again.
+    let now = queue_handle.clock().now_ms();
+    if !queue_handle
+        .lease_expiry(&claim)
+        .is_some_and(|expires_at| expires_at > now)
+    {
+        warn!(queue = queue, job_id = %claim.id, "lease ended during the payload fetch; the job is left to the reaper");
+        return None;
+    }
+    Some(Delivery { claim, fetched })
 }
 
 /// Log a spawned worker task that ended by panic. A settlement failure is
@@ -825,35 +821,17 @@ mod tests {
         );
     }
 
-    struct GatedWorker {
-        started: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-        finished: Arc<AtomicUsize>,
-    }
-
-    impl Worker for GatedWorker {
-        async fn process(
-            &self,
-            _job: &JobRecord,
-            _payload: &[u8],
-            _lease: &LeaseHandle,
-        ) -> std::result::Result<(), WorkerError> {
-            self.started.notify_one();
-            self.release.notified().await;
-            self.finished.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn a_payload_store_failure_of_the_concurrent_loop_lets_the_in_flight_jobs_finish() {
-        let payloads = FaultStore::wrap();
+    async fn a_slow_payload_fetch_of_the_concurrent_loop_delays_its_job_alone() {
+        // A read of a payload object takes ten seconds.
+        let throttle = ThrottleConfig {
+            wait_get_per_call: Duration::from_secs(10),
+            ..ThrottleConfig::default()
+        };
+        let payloads: Arc<dyn slatedb::object_store::ObjectStore> =
+            Arc::new(ThrottledStore::new(InMemory::new(), throttle));
         let opts = OpenOptions {
-            payload_store: Some(payloads.clone()),
-            default_queue_config: QueueConfig {
-                keep_done_jobs: Some(Duration::from_secs(3600)),
-                ..offload_opts().default_queue_config
-            },
+            payload_store: Some(payloads),
             ..offload_opts()
         };
         let queue = Arc::new(
@@ -861,52 +839,58 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let first = queue.enqueue("work", vec![0u8; 8]).await.unwrap();
-        let worker = Arc::new(GatedWorker {
-            started: Arc::new(tokio::sync::Notify::new()),
-            release: Arc::new(tokio::sync::Notify::new()),
-            finished: Arc::new(AtomicUsize::new(0)),
-        });
+        queue
+            .enqueue_batch("work", vec![vec![1u8; 256], vec![2u8; 8]])
+            .await
+            .unwrap();
+        let worker = Arc::new(PayloadWorker::new());
         let run = tokio::spawn({
             let (queue, worker) = (queue.clone(), worker.clone());
             async move {
-                run_worker_concurrent(
-                    &queue,
-                    "work",
-                    worker,
-                    3,
-                    Duration::from_secs(60),
-                    std::future::pending(),
-                )
-                .await
+                let poll = Duration::from_millis(50);
+                let shutdown = std::future::pending();
+                run_worker_concurrent(&queue, "work", worker, 2, poll, shutdown).await
             }
         });
-        worker.started.notified().await;
 
-        // The next batch has a job with an inline payload and a job whose
-        // payload fetch fails, while the queue's own store stays open.
-        payloads.fail_reads_ending(Some(""));
-        let batch = queue
-            .enqueue_batch("work", vec![vec![0u8; 8], vec![0u8; 128]])
-            .await
-            .unwrap();
-        worker.started.notified().await;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        worker.release.notify_one();
-        worker.release.notify_one();
+        assert_eq!(*worker.seen.lock().unwrap(), [vec![2u8; 8]]);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(worker.seen.lock().unwrap().len(), 2);
+        run.abort();
+    }
 
-        let ended = tokio::time::timeout(Duration::from_secs(60), run)
+    #[tokio::test(start_paused = true)]
+    async fn the_concurrent_loop_runs_the_other_jobs_of_a_batch_after_a_failed_payload_fetch() {
+        let payloads = FaultStore::wrap();
+        let opts = OpenOptions {
+            payload_store: Some(payloads.clone()),
+            ..offload_opts()
+        };
+        let queue = Arc::new(
+            Queue::open_with_options(Arc::new(InMemory::new()), "test", opts)
+                .await
+                .unwrap(),
+        );
+        let batch = queue
+            .enqueue_batch("work", vec![vec![1u8; 256], vec![2u8; 8]])
             .await
-            .unwrap()
             .unwrap();
-        assert!(matches!(ended, Err(Error::PayloadStore(_))), "{ended:?}");
-        assert_eq!(worker.finished.load(Ordering::SeqCst), 2);
-        for id in [&first, &batch[0]] {
-            let job = queue.view().get_job(id).await.unwrap().unwrap();
-            assert_eq!(job.status, JobStatus::Done);
-        }
-        let job = queue.view().get_job(&batch[1]).await.unwrap().unwrap();
-        assert_eq!(job.status, JobStatus::Claimed);
+        // Every path ends with the empty suffix.
+        payloads.fail_reads_ending(Some(""));
+
+        let worker = Arc::new(PayloadWorker::new());
+        let shutdown = worker.seen(1);
+        let poll = Duration::from_millis(50);
+        run_worker_concurrent(&queue, "work", worker.clone(), 2, poll, shutdown)
+            .await
+            .unwrap();
+
+        assert_eq!(*worker.seen.lock().unwrap(), [vec![2u8; 8]]);
+        let job = queue.view().get_job(&batch[0]).await.unwrap().unwrap();
+        assert_ne!(job.status, JobStatus::Claimed);
+        let error = job.last_error.unwrap_or_default();
+        assert!(error.starts_with("payload store error"), "{error}");
     }
 
     struct PayloadWorker {
@@ -1084,7 +1068,7 @@ mod tests {
         let second = queue.claim("work", lease).await.unwrap().unwrap();
         queue.ack(&second).await.unwrap();
 
-        let delivery = fetch_payload(&queue, "work", lapsed).await.unwrap();
+        let delivery = fetch_payload(&queue, "work", lapsed).await;
         assert!(delivery.is_none());
         assert!(queue.view().get_job(&id).await.unwrap().is_none());
         assert!(queue.view().attempt_history(&id).await.unwrap().is_empty());
@@ -1092,7 +1076,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_payload_store_failure_ends_the_worker_loop() {
+    async fn a_failed_payload_fetch_counts_its_attempt_and_the_loop_claims_the_next_job() {
         let payloads = FaultStore::wrap();
         let opts = OpenOptions {
             payload_store: Some(payloads.clone()),
@@ -1101,19 +1085,47 @@ mod tests {
         let queue = Queue::open_with_options(Arc::new(InMemory::new()), "test", opts)
             .await
             .unwrap();
-        let id = queue.enqueue("work", vec![1u8; 256]).await.unwrap();
+        let offloaded = queue.enqueue("work", vec![1u8; 256]).await.unwrap();
+        queue.enqueue("work", vec![2u8; 8]).await.unwrap();
         // Every path ends with the empty suffix.
         payloads.fail_reads_ending(Some(""));
 
         let worker = PayloadWorker::new();
         let poll = Duration::from_millis(50);
-        let ended = run_worker(&queue, "work", &worker, poll, std::future::pending()).await;
+        let shutdown = worker.seen(1);
+        run_worker(&queue, "work", &worker, poll, shutdown)
+            .await
+            .unwrap();
 
-        assert!(matches!(ended, Err(Error::PayloadStore(_))), "{ended:?}");
-        assert!(worker.seen.lock().unwrap().is_empty());
+        assert_eq!(*worker.seen.lock().unwrap(), [vec![2u8; 8]]);
+        let job = queue.view().get_job(&offloaded).await.unwrap().unwrap();
+        assert_eq!((job.status, job.attempts), (JobStatus::Dead, 3));
+        let error = job.last_error.unwrap_or_default();
+        assert!(error.starts_with("payload store error"), "{error}");
+        let history = queue.view().attempt_history(&offloaded).await.unwrap();
+        assert_eq!(history.len(), 3);
+        queue.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_payload_fetch_that_outlasts_its_lease_delivers_nothing_and_settles_nothing() {
+        let clock = MockClock::new(1_700_000_000_000);
+        let opts = OpenOptions {
+            clock: Arc::new(clock.clone()),
+            reaper_interval: Duration::from_secs(3600),
+            ..offload_opts()
+        };
+        let queue = Queue::open_with_options(make_store(), "test", opts)
+            .await
+            .unwrap();
+        let id = queue.enqueue("work", vec![1u8; 256]).await.unwrap();
+        let lease = Duration::from_secs(30);
+        let claim = queue.claim("work", lease).await.unwrap().unwrap();
+        clock.advance(lease + Duration::from_millis(1));
+
+        assert!(fetch_payload(&queue, "work", claim).await.is_none());
         let job = queue.view().get_job(&id).await.unwrap().unwrap();
-        assert_eq!(job.status, JobStatus::Claimed);
-        assert_eq!(job.attempts, 1);
+        assert_eq!((job.status, job.attempts), (JobStatus::Claimed, 1));
         assert!(queue.view().attempt_history(&id).await.unwrap().is_empty());
         queue.close().await.unwrap();
     }

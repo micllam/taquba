@@ -180,9 +180,14 @@ handles a failed read by its cause:
   later attempt reads the same payload path.
 - **A removed job.** The loop continues without a settlement, as after a lost
   claim.
-- **A failure of the payload store.** The loop ends with the error. At the
-  expiry of the lease, the reaper returns the job to the queue, or dead-letters
-  it with `lease expired` after its last attempt.
+- **A failure of the payload store.** The loop nacks the job with the error of
+  the store, as it nacks a job whose handler fails, and claims the next job. The
+  fetch is part of the attempt, so a job whose object fails every read reaches
+  the dead-letter set after its last attempt.
+
+A fetch that outlasts the lease of its claim leaves the job to the reaper,
+without a call of `Worker::process`, because the reaper may already have
+delivered the job again.
 
 ## Settlement
 

@@ -31,8 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   results in the order of the first submission. In 0.16.0 the submission failed
   with `Error::GroupMismatch`.
 - `WorkflowRuntime::run` dead-letters a step job or a command job whose payload
-  object is missing, and the dead letter of a step fails its run. In 0.16.0
-  `run` ended with `Error::Queue` of `taquba::Error::PayloadMissing`.
+  object is missing, and nacks one whose read of the payload store fails. The
+  dead letter of a step fails its run. In 0.16.0 `run` ended with the error of
+  the read.
 - `WorkflowView::command` returns the state of a command job whose payload
   object is missing. In 0.16.0 it failed with `Error::Queue` of
   `taquba::Error::PayloadMissing`.
