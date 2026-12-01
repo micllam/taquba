@@ -92,6 +92,9 @@ and this project adheres to
 - A step job that the current step of its run does not name, such as a requeued
   step of an ended submission, does not run. In 0.16.0 it ran with the state of
   the current submission of the run id.
+- The memo sweep deletes the run KV entries of a run in transactions of at most
+  256 keys. In 0.16.0 it deleted them in one transaction, whose size grew with
+  the entries that the run wrote.
 
 ## [0.16.0] - 2026-11-06
 

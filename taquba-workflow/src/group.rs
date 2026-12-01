@@ -35,7 +35,7 @@ use crate::error::{Error, Result};
 use crate::keys::{
     GroupRef, HEADER_GROUP, HEADER_GROUP_KEY, HEADER_GROUP_MANIFEST, Namespace, RunId, Section,
 };
-use crate::kv::run_swept_keys;
+use crate::kv::delete_run_state;
 use crate::memo::MemoStore;
 use crate::owner::{Owner, OwnerRef};
 use crate::runtime::{
@@ -754,13 +754,12 @@ impl GroupStore {
                     .map(move |rerun| member_run_id(group_id, manifest_id, key, rerun))
             })
             .collect();
+        for run_id in &run_ids {
+            delete_run_state(&self.queue, &self.namespace, run_id, None).await?;
+        }
         for page in run_ids.chunks(MEMBER_PAGE_SIZE) {
-            let mut deletes = Vec::new();
-            for run_id in page {
-                deletes.extend(run_swept_keys(self.queue.view(), &self.namespace, run_id).await?);
-                deletes.push(self.namespace.run(run_id));
-            }
-            let effects = SettlementEffects::default().kv_deletes(deletes);
+            let deletes = page.iter().map(|run_id| self.namespace.run(run_id));
+            let effects = SettlementEffects::default().kv_deletes(deletes.collect());
             self.queue.commit_effects(effects).await?;
         }
         for run_id in &run_ids {

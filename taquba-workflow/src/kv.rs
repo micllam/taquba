@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
-use taquba::{KvOrder, Queue, QueueView};
+use futures_util::{StreamExt, TryStreamExt};
+use taquba::{KvCompare, KvOrder, Queue, SettlementEffects};
 
 use crate::error::Result;
 use crate::keys::{Namespace, RunId, Section};
@@ -88,38 +88,54 @@ impl KvReadHandle {
     }
 }
 
-/// The keys that a sweep removes with the run `run_id` of the runtime with the
-/// namespace `namespace` besides its record, read through `view`: its run KV
-/// entries and the queues of its owned work. Until the removal commits, a
-/// caller must exclude a later submission of the run id, which writes to the
-/// same ranges. The memo sweep compares the run record, and a forget of a group
-/// commits its decision first.
-pub(crate) async fn run_swept_keys(
-    view: &QueueView,
+/// Delete the run KV entries and the queues of the owned work of the run
+/// `run_id` of the runtime with the namespace `namespace`, besides its record,
+/// in transactions of at most [`RUN_KV_PAGE_SIZE`] keys. Each transaction
+/// compares `guard`, so the deletion stops once a later submission of the run
+/// id can exist, which writes to the same ranges. Returns `false` when the
+/// guard failed. A caller without a guard must exclude a later submission
+/// otherwise, as the run ids of an ended group incarnation do.
+pub(crate) async fn delete_run_state(
+    queue: &Queue,
     namespace: &Namespace,
     run_id: &RunId,
-) -> Result<Vec<Vec<u8>>> {
-    let mut keys = Vec::new();
+    guard: Option<&KvCompare>,
+) -> Result<bool> {
     for (section, range) in [
         (Section::RunKv, namespace.run_kv_entries(run_id)),
         (Section::OwnerQueues, namespace.owner_queues_of(run_id)),
     ] {
-        let page: Vec<Vec<u8>> = view
-            .kv_entries(
-                namespace.prefix(section),
-                range,
-                KvOrder::Ascending,
-                RUN_KV_PAGE_SIZE,
-            )
-            .map_ok(|(key, _)| key)
-            .try_collect()
-            .await?;
-        keys.extend(page);
+        loop {
+            let page: Vec<Vec<u8>> = queue
+                .view()
+                .kv_entries(
+                    namespace.prefix(section),
+                    range.clone(),
+                    KvOrder::Ascending,
+                    RUN_KV_PAGE_SIZE,
+                )
+                .map_ok(|(key, _)| key)
+                .take(RUN_KV_PAGE_SIZE)
+                .try_collect()
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            let mut effects = SettlementEffects::default().kv_deletes(page);
+            if let Some(guard) = guard {
+                effects = effects.kv_compare(guard.clone());
+            }
+            match queue.commit_effects(effects).await {
+                Ok(_) => {}
+                Err(taquba::Error::KvCompareFailed { .. }) => return Ok(false),
+                Err(err) => return Err(err.into()),
+            }
+        }
     }
-    Ok(keys)
+    Ok(true)
 }
 
-/// The page size of [`run_swept_keys`].
+/// The page size of [`delete_run_state`].
 const RUN_KV_PAGE_SIZE: usize = 256;
 
 #[cfg(test)]

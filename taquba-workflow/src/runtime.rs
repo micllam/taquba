@@ -12,7 +12,7 @@ use crate::durable::{self, DurableRun, DurableStepRef};
 use crate::error::{Error, Result};
 use crate::group::{GroupStore, RunGroup};
 use crate::keys::{Namespace, RunId};
-use crate::kv::run_swept_keys;
+use crate::kv::delete_run_state;
 use crate::memo::MemoStore;
 use crate::owner::Owner;
 use crate::runner::StepRunner;
@@ -196,14 +196,16 @@ impl Clearable for RunStore {
             }
             _ => return Ok(Cleared::Superseded),
         };
-        let mut keys = run_swept_keys(self.queue.view(), &self.namespace, run_id).await?;
+        let guard = KvCompare::value(key.clone(), read.to_vec());
+        if !delete_run_state(&self.queue, &self.namespace, run_id, Some(&guard)).await? {
+            return Ok(Cleared::Superseded);
+        }
         self.memo_store
             .clear_submission(run_id, termination.submission_id)
             .await?;
-        keys.push(key.clone());
         Ok(Cleared::Removed {
-            keys,
-            guard: Some(KvCompare::value(key, read.to_vec())),
+            keys: vec![key],
+            guard: Some(guard),
         })
     }
 }

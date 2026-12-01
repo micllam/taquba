@@ -259,12 +259,12 @@ async fn the_memo_sweep_deletes_the_run_kv_entries_with_the_run() {
         })
         .await
         .unwrap();
-    // The id `once-x` begins with the swept run id, and its entry stays.
-    let entries = [
-        ns().run_kv_entry(&rid("once"), b"a"),
-        ns().run_kv_entry(&rid("once"), b"b"),
-        ns().run_kv_entry(&rid("once-x"), b"a"),
-    ];
+    // More entries than one page of the deletion. The id `once-x` begins with
+    // the swept run id, and its entry stays.
+    let mut entries: Vec<Vec<u8>> = (0..300)
+        .map(|i| ns().run_kv_entry(&rid("once"), format!("k{i:03}").as_bytes()))
+        .collect();
+    entries.push(ns().run_kv_entry(&rid("once-x"), b"a"));
     let mut effects = SettlementEffects::default();
     for key in &entries {
         effects = effects.kv_put(key.clone(), "v");
@@ -285,9 +285,11 @@ async fn the_memo_sweep_deletes_the_run_kv_entries_with_the_run() {
 
     assert_eq!(runtime.inner.core.sweep_once().await.unwrap(), 1);
     assert!(runtime.status(&handle.run_id).await.unwrap().is_none());
-    for (key, kept) in entries.iter().zip([false, false, true]) {
-        assert_eq!(queue.view().kv_get(key).await.unwrap().is_some(), kept);
+    let (kept, swept) = entries.split_last().unwrap();
+    for key in swept {
+        assert!(queue.view().kv_get(key).await.unwrap().is_none());
     }
+    assert!(queue.view().kv_get(kept).await.unwrap().is_some());
 }
 
 /// Yield up to `iters` times waiting for `cond` to become true. Used in sweeper
