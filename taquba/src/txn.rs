@@ -347,6 +347,26 @@ pub(crate) async fn get_indexed_job(
     Ok(Some((index_key, current_key, job)))
 }
 
+/// Whether the job `id` has `status` in `txn`. The index key of the job and its
+/// record key join the read set of `txn`, so a commit that moves or removes the
+/// job conflicts with it.
+pub(crate) async fn job_status_matches(
+    txn: &DbTransaction,
+    id: &str,
+    status: JobStatus,
+) -> Result<bool> {
+    let index_key = job_index_key(id);
+    txn.mark_read([&index_key])?;
+    let Some(current_key) = txn.get(&index_key).await? else {
+        return Ok(false);
+    };
+    txn.mark_read([&current_key])?;
+    let Some(bytes) = txn.get(&current_key).await? else {
+        return Ok(false);
+    };
+    Ok(JobRecord::decode(&current_key, &bytes)?.status == status)
+}
+
 /// Verify that the claim `claim` is still live, without ending it: the claimed
 /// record joins the read set of `txn`, so a commit that ends the claim before
 /// `txn` commits fails `txn` with a conflict. Returns the record's key and the
@@ -757,8 +777,11 @@ impl QueueCore {
                 };
                 let now = self.now_ms();
                 let end = end_for(&job, now);
-                txn.stage_claim_end(&from, &mut job, &end, now)?;
                 let terminal = end.is_terminal();
+                if terminal {
+                    self.test_compares(&mut txn, effects).await?;
+                }
+                txn.stage_claim_end(&from, &mut job, &end, now)?;
                 let results = if terminal {
                     Some(self.stage_effects(&mut txn, effects).await?)
                 } else {

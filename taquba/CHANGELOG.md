@@ -22,6 +22,11 @@ and this project adheres to
   `Error::CountCompareFailed` otherwise. A struct literal of `SettlementEffects`
   must now add `count_compares: Vec::new()`, and a match on `Error` needs the
   new variant.
+- `SettlementEffects::job_compare` and `JobCompare`: the effects apply only
+  while a job has a status, and a settlement fails with
+  `Error::JobCompareFailed` otherwise. A struct literal of `SettlementEffects`
+  must now add `job_compares: Vec::new()`, and a match on `Error` needs the new
+  variant.
 
 ### Changed
 

@@ -279,6 +279,9 @@ mod tests {
         // Both transactions read the count at zero before either commits.
         let mut compared_txn = core.begin().unwrap();
         let mut changed_txn = core.begin().unwrap();
+        core.test_compares(&mut compared_txn, &compared_prepared)
+            .await
+            .unwrap();
         core.stage_effects(&mut compared_txn, &compared_prepared)
             .await
             .unwrap();
@@ -297,16 +300,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_count_compare_reads_the_count_before_the_changes_of_its_effects() {
+    async fn a_compare_reads_the_state_before_the_writes_of_its_settlement() {
         let q = open(&MockClock::new(INITIAL)).await;
         let up = SettlementEffects::default()
             .count_compare("g", 0)
             .count_up("g");
         change(&q, up).await;
+        let waiter = q.enqueue_with("jobs", b"w".to_vec(), waiting("g")).await;
+        let waiter = waiter.unwrap();
+        q.enqueue("work", b"x".to_vec()).await.unwrap();
+        let claim = q
+            .claim("work", Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The ack ends the claim, and its count change wakes the waiter.
         let down = SettlementEffects::default()
             .count_compare("g", 1)
+            .job_compare(waiter.clone(), JobStatus::Scheduled)
+            .job_compare(claim.id.clone(), JobStatus::Claimed)
             .count_down("g");
-        change(&q, down).await;
+        q.ack_with(&claim, down).await.unwrap();
+
+        assert_eq!(job(&q, &waiter).await.status, JobStatus::Pending);
         let again = SettlementEffects::default().count_compare("g", 1);
         let err = q.commit_effects(again).await.unwrap_err();
         assert!(matches!(err, Error::CountCompareFailed { .. }));

@@ -617,11 +617,12 @@ impl Queue {
     /// transition of its own, such as reconciling the state of a job the reaper
     /// dead-lettered.
     ///
-    /// A compare of [`SettlementEffects::kv_compares`] or
-    /// [`SettlementEffects::count_compares`] that does not match returns
-    /// [`Error::KvCompareFailed`] or [`Error::CountCompareFailed`] and leaves
-    /// the store as it was. The effects are durable before the call returns
-    /// `Ok`.
+    /// A compare of [`SettlementEffects::kv_compares`],
+    /// [`SettlementEffects::count_compares`] or
+    /// [`SettlementEffects::job_compares`] that does not match returns
+    /// [`Error::KvCompareFailed`], [`Error::CountCompareFailed`] or
+    /// [`Error::JobCompareFailed`] and leaves the store as it was. The effects
+    /// are durable before the call returns `Ok`.
     pub async fn commit_effects(&self, effects: SettlementEffects) -> Result<Vec<EnqueueResult>> {
         let prepared = self.core.prepare_effects(effects)?;
         self.core.commit_effects(prepared).await

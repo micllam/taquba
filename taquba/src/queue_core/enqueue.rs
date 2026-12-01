@@ -18,6 +18,7 @@ impl QueueCore {
         let committed = self
             .transition(Durability::Awaited, offloads, || async move {
                 let mut txn = self.begin()?;
+                self.test_compares(&mut txn, prepared).await?;
                 let results = self.stage_effects(&mut txn, prepared).await?;
                 Ok(Attempt::Commit(txn, results))
             })
@@ -52,6 +53,7 @@ impl QueueCore {
         let written = self
             .transition(Durability::Awaited, offloads, || async move {
                 let mut txn = self.begin()?;
+                self.test_compares(&mut txn, effects).await?;
                 self.stage_effect_counts(&mut txn, effects).await?;
                 let id = match self.stage_job_writes(&mut txn, prepared).await? {
                     Ok(id) => id,
