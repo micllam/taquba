@@ -6,7 +6,7 @@ use serde_bytes::{ByteBuf, Bytes};
 use taquba::{EnqueueRequest, SettlementEffects};
 
 use crate::error::{Error, Result};
-use crate::keys::{RunId, check_enqueue, check_kv_key, run_kv_entry_key};
+use crate::keys::{Namespace, RunId, check_enqueue, check_kv_key};
 
 /// Application KV effects and enqueues staged during a step, applied in the
 /// same transaction as the settlement that commits the step's outcome.
@@ -37,6 +37,8 @@ use crate::keys::{RunId, check_enqueue, check_kv_key, run_kv_entry_key};
 #[derive(Debug, Clone)]
 pub struct EffectsHandle {
     inner: Arc<Mutex<EffectsState>>,
+    /// The namespace of the delivery's runtime.
+    namespace: Namespace,
     /// The run of the delivery, whose run KV space the handle stages into.
     run_id: RunId,
 }
@@ -168,15 +170,17 @@ impl EffectsHandle {
     pub fn detached() -> Self {
         Self {
             inner: Arc::new(Mutex::new(EffectsState::default())),
+            namespace: Namespace::default_runtime(),
             run_id: RunId::new("detached").expect("a literal run id"),
         }
     }
 
     /// A handle for a delivery of the run `run_id` of the runtime with the
-    /// queue `runtime_queue`.
-    pub(crate) fn for_delivery(runtime_queue: &str, run_id: &RunId) -> Self {
+    /// namespace `namespace`.
+    pub(crate) fn for_delivery(namespace: &Namespace, run_id: &RunId) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(EffectsState::for_delivery(runtime_queue))),
+            inner: Arc::new(Mutex::new(EffectsState::for_delivery(namespace.queue()))),
+            namespace: namespace.clone(),
             run_id: run_id.clone(),
         }
     }
@@ -195,7 +199,7 @@ impl EffectsHandle {
     /// when `key` is already staged for a delete and [`Error::EffectsSealed`]
     /// when the step returned.
     pub fn put_run_kv(&self, key: impl AsRef<[u8]>, value: impl Into<Vec<u8>>) -> Result<()> {
-        let key = run_kv_entry_key(&self.run_id, key.as_ref());
+        let key = self.namespace.run_kv_entry(&self.run_id, key.as_ref());
         self.inner.lock().unwrap().put_run_kv(key, value.into())
     }
 
@@ -206,7 +210,7 @@ impl EffectsHandle {
     /// [`Error::ConflictingKvEffect`] when `key` is already staged for a write
     /// and [`Error::EffectsSealed`] when the step returned.
     pub fn delete_run_kv(&self, key: impl AsRef<[u8]>) -> Result<()> {
-        let key = run_kv_entry_key(&self.run_id, key.as_ref());
+        let key = self.namespace.run_kv_entry(&self.run_id, key.as_ref());
         self.inner.lock().unwrap().delete_run_kv(key)
     }
 
@@ -381,7 +385,8 @@ mod tests {
             options: EnqueueOptions::default()
                 .headers(HashMap::from([(header.to_string(), String::new())])),
         };
-        let bound = EffectsHandle::for_delivery("workflow-steps", &RunId::new("r").unwrap());
+        let bound =
+            EffectsHandle::for_delivery(&Namespace::default_runtime(), &RunId::new("r").unwrap());
         assert!(matches!(
             bound.enqueue(request("workflow-steps", "h")),
             Err(Error::ReservedQueue(_))
@@ -394,17 +399,16 @@ mod tests {
         handle.enqueue(request("workflow-steps", "h")).unwrap();
         let detached = RunId::new("detached").unwrap();
         let staged = handle.seal_and_take();
-        assert!(
-            staged
-                .writes
-                .contains_key(Bytes::new(&run_kv_entry_key(&detached, b"workflow/x")))
-        );
+        assert!(staged.writes.contains_key(Bytes::new(
+            &Namespace::default_runtime().run_kv_entry(&detached, b"workflow/x")
+        )));
     }
 
     #[test]
     fn a_clone_stages_into_the_shared_accumulator_until_the_seal() {
         let run_id = RunId::new("r").unwrap();
-        let handle = EffectsHandle::for_delivery("workflow-steps", &run_id);
+        let namespace = Namespace::default_runtime();
+        let handle = EffectsHandle::for_delivery(&namespace, &run_id);
         let clone = handle.clone();
         clone.put("a", "v").unwrap();
         clone.delete("b").unwrap();
@@ -413,7 +417,7 @@ mod tests {
         assert_eq!(staged.writes[Bytes::new(b"a")].as_slice(), b"v");
         assert!(staged.deletes.contains(Bytes::new(b"b")));
         assert_eq!(
-            staged.writes[Bytes::new(&run_kv_entry_key(&run_id, b"a"))].as_slice(),
+            staged.writes[Bytes::new(&namespace.run_kv_entry(&run_id, b"a"))].as_slice(),
             b"w"
         );
         assert!(matches!(clone.put("c", "v"), Err(Error::EffectsSealed)));

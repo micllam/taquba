@@ -167,7 +167,8 @@ impl RuntimeCore {
         submission: Submission,
     ) -> WorkerError {
         if err.kind == StepErrorKind::Permanent || claimed.job.is_last_attempt() {
-            match self.owned_queues(submission.owner(&claimed.run_id)).await {
+            let owner = submission.owner(self.namespace.queue(), &claimed.run_id);
+            match self.owned_queues(owner).await {
                 Ok(owned) => self.terminating_failure(claimed, err, submission, &owned),
                 Err(read) => worker_error(read),
             }
@@ -213,7 +214,7 @@ impl RuntimeCore {
             None => None,
         };
         let owned = self
-            .owned_queues(submission.owner(&claimed.run_id))
+            .owned_queues(submission.owner(self.namespace.queue(), &claimed.run_id))
             .await
             .map_err(worker_error)?;
         Ok(self.termination_effects(claimed, ending, result, submission, &owned))
@@ -256,9 +257,9 @@ impl RuntimeCore {
                 Trigger::OnSignal { timeout } => {
                     Ok(self.advance_on_signal(claimed, payload, timeout))
                 }
-                Trigger::OnGroup { group_id, timeout } => {
+                Trigger::OnGroup { group, timeout } => {
                     match self
-                        .advance_on_group(claimed, payload, &group_id, timeout)
+                        .advance_on_group(claimed, payload, &group, timeout)
                         .await
                     {
                         Ok(effects) => Ok(effects),
@@ -335,7 +336,7 @@ impl<R: StepRunner> RuntimeInner<R> {
         // its own token is not treated as an external cancellation below.
         let claim_cancel = lease.cancel_token().clone();
 
-        let effects_handle = EffectsHandle::for_delivery(&self.core.queue_name, run_id);
+        let effects_handle = EffectsHandle::for_delivery(&self.core.namespace, run_id);
         let owner_step = lease.fence().map(OwnerStep::new);
         let step = Step {
             delivery: Delivery {
@@ -356,9 +357,13 @@ impl<R: StepRunner> RuntimeInner<R> {
                     .memo_store
                     .new_run_memo(run_id, record.submission_id),
                 effects: effects_handle.clone(),
-                kv: KvReadHandle::for_delivery(self.core.queue.clone(), run_id.clone()),
+                kv: KvReadHandle::for_delivery(
+                    self.core.queue.clone(),
+                    self.core.namespace.clone(),
+                    run_id.clone(),
+                ),
                 owner: Owner {
-                    run: Submission::from(&record).owner(run_id),
+                    run: Submission::from(&record).owner(self.core.namespace.queue(), run_id),
                     queue: Some(self.core.queue.clone()),
                     step: owner_step.clone(),
                 },

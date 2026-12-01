@@ -2,15 +2,12 @@ use super::*;
 use crate::durable::{self, DurableMember, DurableResult, DurableRun, DurableTermination};
 use crate::effects::{EffectsHandle, TerminalEffects};
 use crate::group::GroupMember;
-use crate::keys::TERMINAL_KV_PREFIX;
-use crate::keys::group_member_kv_key;
-use crate::keys::run_kv_entry_key;
-use crate::keys::{HEADER_RUN_ID, HEADER_STEP, step_kv_key};
+use crate::keys::{HEADER_RUN_ID, HEADER_STEP, Section};
 use crate::runner::{Step, StepError, StepErrorKind, StepOutcome, Trigger};
 use crate::terminal::{CancelOrigin, RunTermination, TerminalStatus};
 use crate::test_util::{
-    advance, delete_payload_objects, fast_options, inline, open_queue, open_queue_at,
-    open_queue_at_with, open_queue_with, rid,
+    advance, delete_payload_objects, fast_options, inline, ns, open_queue, open_queue_at,
+    open_queue_at_with, open_queue_with, qn, rid,
 };
 use crate::view::{RunFilter, WorkflowView};
 use crate::view::{RunState, StepRef};
@@ -166,15 +163,16 @@ impl Gate {
     }
 }
 
-/// Every terminal marker in the queue's KV namespace, as
+/// Every terminal marker of the runtime with the default queue name, as
 /// `(run_id, terminal_at_ms)` pairs in key order (oldest first).
 async fn terminal_markers(queue: &Queue) -> Vec<(RunId, u64)> {
+    let prefix = ns().prefix(Section::Terminals).to_vec();
     let page = queue
         .view()
-        .kv_scan(TERMINAL_KV_PREFIX, .., taquba::KvOrder::Ascending, 1_000)
+        .kv_scan(&prefix, .., taquba::KvOrder::Ascending, 1_000)
         .await
         .unwrap();
-    let index = ExpiryIndex::new(TERMINAL_KV_PREFIX);
+    let index = ExpiryIndex::new(prefix);
     page.entries
         .iter()
         .map(|(key, _)| {

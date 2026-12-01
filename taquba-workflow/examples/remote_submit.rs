@@ -29,11 +29,12 @@ use std::time::Duration;
 use taquba::object_store::{ObjectStore, memory::InMemory};
 use taquba::{
     DEFAULT_INBOX_RECORD_RETENTION, EnqueueEntry, InboxOptions, InboxSender, OpenOptions, Queue,
-    QueueConfig, QueueReader, ReaderOptions, default_inbox_path,
+    QueueConfig, QueueName, QueueReader, ReaderOptions, default_inbox_path,
 };
 use taquba_workflow::{
-    CancelCommand, Command, CommandState, MemoStore, RunId, RunState, Step, StepError, StepOutcome,
-    StepRunner, SubmitCommand, TerminatedRun, WorkflowRuntime, WorkflowView,
+    CancelCommand, Command, CommandState, DEFAULT_QUEUE_NAME, MemoStore, RunId, RunState, Step,
+    StepError, StepOutcome, StepRunner, SubmitCommand, TerminatedRun, WorkflowRuntime,
+    WorkflowView,
 };
 use tokio::sync::oneshot;
 
@@ -80,7 +81,11 @@ async fn operator(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
     let sender = InboxSender::new(store.clone(), default_inbox_path(QUEUE_PATH));
     let reader_opts = ReaderOptions::default().manifest_poll_interval(READER_POLL_INTERVAL);
     let reader = QueueReader::open_with_options(store.clone(), QUEUE_PATH, reader_opts).await?;
-    let view = WorkflowView::new(reader.view().clone(), MemoStore::new(store, MEMO_PREFIX));
+    let view = WorkflowView::new(
+        reader.view().clone(),
+        QueueName::new(DEFAULT_QUEUE_NAME)?,
+        MemoStore::new(store, MEMO_PREFIX),
+    );
     let report = RunId::new(REPORT_RUN)?;
     let export = RunId::new(EXPORT_RUN)?;
 

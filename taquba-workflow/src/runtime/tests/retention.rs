@@ -94,10 +94,11 @@ async fn a_malformed_terminal_marker_is_deleted_without_clearing_memos() {
         .await
         .unwrap();
     // A marker with an empty id, which `RunId` rejects.
-    let marker = ExpiryIndex::new(TERMINAL_KV_PREFIX).entry_key(0, b"");
+    let prefix = ns().prefix(Section::Terminals).to_vec();
+    let marker = ExpiryIndex::new(prefix.clone()).entry_key(0, b"");
     queue.kv_put(&marker, b"").await.unwrap();
     // A key too short for a time.
-    let unparseable = [TERMINAL_KV_PREFIX, b"short"].concat();
+    let unparseable = [prefix.as_slice(), b"short"].concat();
     queue.kv_put(&unparseable, b"").await.unwrap();
 
     advance(&clock, Duration::from_secs(3_600)).await;
@@ -155,7 +156,7 @@ async fn the_sweep_clears_only_markers_older_than_the_cutoff() {
             result: Some(DurableResult::Empty),
         };
         let record = SettlementEffects::default().kv_put(
-            run_kv_key(&run_id),
+            ns().run(&run_id),
             durable::encode(&DurableRun::Terminated(termination)),
         );
         queue
@@ -260,9 +261,9 @@ async fn the_memo_sweep_deletes_the_run_kv_entries_with_the_run() {
         .unwrap();
     // The id `once-x` begins with the swept run id, and its entry stays.
     let entries = [
-        run_kv_entry_key(&rid("once"), b"a"),
-        run_kv_entry_key(&rid("once"), b"b"),
-        run_kv_entry_key(&rid("once-x"), b"a"),
+        ns().run_kv_entry(&rid("once"), b"a"),
+        ns().run_kv_entry(&rid("once"), b"b"),
+        ns().run_kv_entry(&rid("once-x"), b"a"),
     ];
     let mut effects = SettlementEffects::default();
     for key in &entries {
@@ -431,12 +432,13 @@ async fn the_sweep_of_a_cancel_record_requires_the_record_that_it_read() {
         .record_cancel(&run_id, None, 10_000)
         .await
         .unwrap();
-    let key = crate::keys::cancel_kv_key(&run_id);
+    let key = ns().cancel(&run_id);
     let read = queue.view().kv_get(&key).await.unwrap().unwrap();
     let record: durable::DurableCancelRecord = durable::decode(&read).unwrap();
 
     let store = super::super::cancel::CancelStore {
         view: queue.view().clone(),
+        namespace: ns(),
     };
     let cleared = store.clear(&run_id, record.marked_at_ms).await.unwrap();
     let Cleared::Removed { keys, guard } = cleared else {
@@ -444,4 +446,65 @@ async fn the_sweep_of_a_cancel_record_requires_the_record_that_it_read() {
     };
     assert_eq!(keys, std::slice::from_ref(&key));
     assert_eq!(guard, Some(taquba::KvCompare::value(key, read.to_vec())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_runtimes_on_one_queue_keep_apart_the_state_of_one_run_id_and_group_id() {
+    let (queue, store, clock) = open_queue_at(10_000).await;
+    let runtime = |name: &str| {
+        let succeed = Ok(StepOutcome::Succeed {
+            result: name.as_bytes().to_vec(),
+        });
+        WorkflowRuntime::builder(queue.clone(), store.clone(), FixedRunner::new(succeed))
+            .queue_name(qn(name))
+            .memo_retention(Duration::from_secs(60))
+            .build()
+            .unwrap()
+    };
+    let (first, second) = (runtime("first"), runtime("second"));
+    let spec = |input: &[u8]| RunSpec {
+        run_id: rid("r"),
+        input: input.to_vec(),
+        ..Default::default()
+    };
+    let member = |key: &str| GroupMember {
+        key: key.to_string(),
+        input: Vec::new(),
+        max_attempts: None,
+    };
+    assert!(first.submit(spec(b"one")).await.unwrap().newly_submitted);
+    assert!(second.submit(spec(b"two")).await.unwrap().newly_submitted);
+    let options = RunOptions::default();
+    first
+        .group(rid("g"))
+        .submit(vec![member("a")], &options)
+        .await
+        .unwrap();
+    let pair = vec![member("a"), member("b")];
+    second.group(rid("g")).submit(pair, &options).await.unwrap();
+    assert_eq!(first.group(rid("g")).status().await.unwrap().total, 1);
+    assert_eq!(second.group(rid("g")).status().await.unwrap().total, 2);
+
+    let stops = [spawn_runtime(first.clone()), spawn_runtime(second.clone())];
+    assert_eq!(wait_for(&first, &rid("r")).await.result.unwrap(), b"first");
+    assert_eq!(
+        wait_for(&second, &rid("r")).await.result.unwrap(),
+        b"second"
+    );
+    let listed: Vec<_> = first
+        .view()
+        .runs(RunFilter::All, KvOrder::Ascending, 100)
+        .try_collect()
+        .await
+        .unwrap();
+    // The run `r` and the member `a` of the first runtime.
+    assert_eq!(listed.len(), 2);
+    for stop in stops {
+        let _ = stop.send(());
+    }
+
+    advance(&clock, Duration::from_secs(60)).await;
+    assert!(first.inner.core.sweep_once().await.unwrap() >= 1);
+    assert!(first.status(&rid("r")).await.unwrap().is_none());
+    assert!(second.status(&rid("r")).await.unwrap().is_some());
 }

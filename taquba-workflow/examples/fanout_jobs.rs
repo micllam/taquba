@@ -68,7 +68,7 @@ struct FanoutRunner {
 impl StepRunner for FanoutRunner {
     async fn run_step(&self, step: &Step) -> Result<StepOutcome, StepError> {
         let group_id = RunId::new(format!("fetch-{}", step.run_id))?;
-        let group = self.jobs.group::<FetchPage>(group_id.clone());
+        let group = self.jobs.group::<FetchPage>(group_id);
         match step.step_number {
             STEP_FETCH => {
                 let input = std::str::from_utf8(&step.payload)
@@ -85,7 +85,7 @@ impl StepRunner for FanoutRunner {
                 // Wait for the last fetch without holding a worker.
                 Ok(StepOutcome::continue_on_group(
                     Vec::new(),
-                    group_id,
+                    group.reference(),
                     FETCH_TIMEOUT,
                 ))
             }

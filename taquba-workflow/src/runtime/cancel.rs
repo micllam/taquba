@@ -3,7 +3,7 @@ use taquba::{JobStatus, KvCompare, QueueView, SettlementEffects};
 use super::{CancelRunOutcome, RunSpec, RuntimeCore, SubmitOutcome};
 use crate::durable::{self, DurableCancelRecord, DurableCancelRequest, DurableRun, Submission};
 use crate::error::{Error, Result};
-use crate::keys::{RunId, cancel_kv_key, run_kv_key};
+use crate::keys::{Namespace, RunId};
 use crate::sweep::{Clearable, Cleared};
 use crate::terminal::CancelOrigin;
 use crate::worker::{ClaimedStep, Ending};
@@ -20,7 +20,7 @@ impl RuntimeCore {
         reason: Option<String>,
         enqueued_at_ms: u64,
     ) -> Result<()> {
-        let key = cancel_kv_key(run_id);
+        let key = self.namespace.cancel(run_id);
         loop {
             let (read, earlier) = self.cancel_record(&key).await?;
             let marked_at_ms = self.clock.now_ms();
@@ -57,7 +57,7 @@ impl RuntimeCore {
         enqueued_at_ms: u64,
     ) -> Result<SubmitOutcome> {
         let run_id = self.validate_spec(&spec)?;
-        let key = cancel_kv_key(&run_id);
+        let key = self.namespace.cancel(&run_id);
         loop {
             let (read, record) = self.cancel_record(&key).await?;
             if let Some(record) = record.filter(|record| enqueued_at_ms <= record.enqueued_at_ms) {
@@ -158,7 +158,9 @@ impl RuntimeCore {
             // applies them only on `Removed`. The owned queues are read for
             // each step, because a step that settled in between can have
             // submitted owned work.
-            let owned = self.owned_queues(submission.owner(run_id)).await?;
+            let owned = self
+                .owned_queues(submission.owner(self.namespace.queue(), run_id))
+                .await?;
             let ending = Ending::cancelled(request.origin.into(), request.reason.clone());
             let effects = self.termination_effects(&claimed, ending, None, submission, &owned);
             match self.queue.cancel_with(&job.id, effects).await?.0 {
@@ -179,7 +181,7 @@ impl RuntimeCore {
         reason: Option<String>,
         origin: CancelOrigin,
     ) -> Result<Option<(Submission, DurableCancelRequest)>> {
-        let key = run_kv_key(run_id);
+        let key = self.namespace.run(run_id);
         loop {
             let Some(current) = self.queue.view().kv_get(&key).await? else {
                 return Ok(None);
@@ -224,6 +226,7 @@ fn compare_read(key: &[u8], read: Option<Vec<u8>>) -> KvCompare {
 /// The store of the cancel records, whose markers the memo sweep reads.
 pub(crate) struct CancelStore {
     pub(crate) view: QueueView,
+    pub(crate) namespace: Namespace,
 }
 
 impl Clearable for CancelStore {
@@ -232,7 +235,7 @@ impl Clearable for CancelStore {
     /// A record of a later cancel supersedes the marker, also when it commits
     /// between the read and the removal.
     async fn clear(&self, run_id: &RunId, marked_at_ms: u64) -> Result<Cleared> {
-        let key = cancel_kv_key(run_id);
+        let key = self.namespace.cancel(run_id);
         let Some(read) = self.view.kv_get(&key).await? else {
             return Ok(Cleared::Superseded);
         };

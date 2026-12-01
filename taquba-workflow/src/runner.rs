@@ -9,7 +9,7 @@ use taquba::{LeaseHandle, PermanentFailure, WorkerError};
 use tokio_util::sync::CancellationToken;
 
 use crate::effects::EffectsHandle;
-use crate::keys::{RunId, next_step_job_id};
+use crate::keys::{GroupRef, Namespace, RunId, next_step_job_id};
 use crate::kv::KvReadHandle;
 use crate::memo::{Memo, MemoStore};
 use crate::owner::{Owner, OwnerRef, SubmissionId};
@@ -162,6 +162,7 @@ impl Delivery {
             kv: KvReadHandle::detached(),
             owner: Owner {
                 run: OwnerRef {
+                    queue: Namespace::default_runtime().queue().clone(),
                     run_id,
                     submission_id: SubmissionId::detached(),
                 },
@@ -269,12 +270,11 @@ pub enum Trigger {
         /// with [`Step::signal`] `None`.
         timeout: Duration,
     },
-    /// The next step is claimable when the last active member of the group
-    /// `group_id` terminates, or after `timeout`, whichever comes first. When
-    /// every member has terminated, it is claimable immediately. The group can
-    /// belong to any runtime on the same [`taquba::Queue`]. A group without a
-    /// submitted member fails the run with
-    /// [`Error::GroupNotFound`](crate::Error::GroupNotFound). A group has one
+    /// The next step is claimable when the last active member of `group`
+    /// terminates, or after `timeout`, whichever comes first. When every member
+    /// has terminated, it is claimable immediately. The group can belong to any
+    /// runtime on the same [`taquba::Queue`]. A group without a record fails
+    /// the run with [`Error::GroupNotFound`](crate::Error::GroupNotFound). A group has one
     /// waiting step: while it is waiting, a wait for the group from another run
     /// fails that other run. The next step reads the status or the results of
     /// the group, which show whether the timeout elapsed first. The wait does
@@ -282,8 +282,8 @@ pub enum Trigger {
     ///
     /// [`RunState::WaitingForGroup`]: crate::RunState::WaitingForGroup
     OnGroup {
-        /// The id of the group.
-        group_id: RunId,
+        /// The group.
+        group: GroupRef,
         /// Upper bound on the wait.
         timeout: Duration,
     },
@@ -390,12 +390,15 @@ impl StepOutcome {
         }
     }
 
-    /// Continue the run with the next step claimable when every member of the
-    /// group `group_id` has terminated, or after `timeout` at the latest.
-    pub fn continue_on_group(payload: Vec<u8>, group_id: RunId, timeout: Duration) -> Self {
+    /// Continue the run with the next step claimable when every member of
+    /// `group` has terminated, or after `timeout` at the latest.
+    /// [`RunGroup::reference`](crate::RunGroup::reference) and
+    /// [`JobGroup::reference`](crate::jobs::JobGroup::reference) return the
+    /// reference of a group.
+    pub fn continue_on_group(payload: Vec<u8>, group: GroupRef, timeout: Duration) -> Self {
         Self::Continue {
             payload,
-            when: Trigger::OnGroup { group_id, timeout },
+            when: Trigger::OnGroup { group, timeout },
         }
     }
 }

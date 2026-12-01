@@ -11,7 +11,6 @@ use crate::durable::{
 use crate::effects::TerminalEffects;
 use crate::error::Result;
 use crate::group::terminated_member;
-use crate::keys::{owned_run_kv_key, run_kv_key, step_kv_key};
 use crate::owner::{OwnedQueues, SubmissionId};
 use crate::sweep::run_periodically;
 use crate::terminal::{RunTermination, TerminatedRun};
@@ -104,7 +103,7 @@ impl RuntimeCore {
         let termination = self.termination(terminal_step, ending, reference, submission);
         let run_id = &terminal_step.run_id;
         let terminated_at_ms = termination.terminated_at_ms;
-        let staging = TerminalEffects::for_delivery(&self.queue_name);
+        let staging = TerminalEffects::for_delivery(self.namespace.queue());
         if let Some(hook) = &self.terminal_hook {
             let outcome = TerminatedRun {
                 run_id: run_id.clone(),
@@ -115,20 +114,20 @@ impl RuntimeCore {
             hook.stage_effects(&outcome, &staging);
         }
         let mut effects = staging.seal_into_settlement();
-        effects.kv_deletes.push(step_kv_key(run_id));
+        effects.kv_deletes.push(self.namespace.step(run_id));
         effects.kv_writes.insert(
-            run_kv_key(run_id),
+            self.namespace.run(run_id),
             durable::encode(&DurableRun::Terminated(termination.clone())),
         );
         if let Some(membership) = &terminal_step.membership {
             effects.kv_writes.insert(
-                membership.kv_key(),
+                membership.kv_key(&self.namespace),
                 durable::encode(&terminated_member(run_id, termination)),
             );
-            effects = effects.count_down(membership.count_name());
+            effects = effects.count_down(membership.count_name(&self.namespace));
         }
         if let Some(owner) = &terminal_step.owner {
-            effects = effects.kv_delete(owned_run_kv_key(owner, &self.queue_name, run_id));
+            effects = effects.kv_delete(self.namespace.owned_run(owner, run_id));
         }
         effects = self.owner_termination_effects(effects, owned);
         match &self.memo_sweep {
@@ -154,7 +153,7 @@ impl RuntimeCore {
         const PAGE: usize = 256;
         let mut terminated = 0usize;
         let mut dead = std::pin::pin!(self.queue.view().jobs(
-            &self.queue_name,
+            self.namespace.queue(),
             JobStatus::Dead,
             PAGE
         ));
@@ -181,7 +180,9 @@ impl RuntimeCore {
                 .unwrap_or_else(|| "step dead-lettered outside the worker".to_string());
             let ending = Ending::failed(error, None);
             let submission = Submission::from(&record);
-            let owned = self.owned_queues(submission.owner(run_id)).await?;
+            let owned = self
+                .owned_queues(submission.owner(self.namespace.queue(), run_id))
+                .await?;
             let effects = self.termination_effects(&claimed, ending, None, submission, &owned);
             self.queue.commit_effects(effects).await?;
             warn!(run_id = %run_id, step_number = claimed.step_number, job_id = %job.id, "terminated a run whose step was dead-lettered outside the worker");
@@ -199,7 +200,7 @@ impl RuntimeCore {
             &stop,
             None,
             |reconciled_at: Option<i64>| async move {
-                match self.queue.view().stats(&self.queue_name).await {
+                match self.queue.view().stats(self.namespace.queue()).await {
                     Ok(stats) if reconciled_at != Some(stats.dead) => {
                         match self.reconcile_dead_steps().await {
                             Ok(_) => Some(stats.dead),

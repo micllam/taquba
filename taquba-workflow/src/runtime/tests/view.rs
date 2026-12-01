@@ -11,7 +11,11 @@ async fn a_view_reads_the_same_state_through_the_runtime_and_a_reader() {
     let handle = runtime.submit(RunSpec::default()).await.unwrap();
 
     let reader = QueueReader::open(store.clone(), "test").await.unwrap();
-    let view = WorkflowView::new(reader.view().clone(), MemoStore::new(store.clone(), "memo"));
+    let view = WorkflowView::new(
+        reader.view().clone(),
+        qn(DEFAULT_QUEUE_NAME),
+        MemoStore::new(store.clone(), "memo"),
+    );
     let through_reader = view.status(&handle.run_id).await.unwrap().expect("active");
     let through_runtime = runtime.status(&handle.run_id).await.unwrap().unwrap();
     assert_eq!(through_reader.run_id, handle.run_id);
@@ -26,7 +30,11 @@ async fn a_view_reads_the_same_state_through_the_runtime_and_a_reader() {
         CancelRunOutcome::Removed
     );
     let reader = QueueReader::open(store.clone(), "test").await.unwrap();
-    let view = WorkflowView::new(reader.view().clone(), MemoStore::new(store, "memo"));
+    let view = WorkflowView::new(
+        reader.view().clone(),
+        qn(DEFAULT_QUEUE_NAME),
+        MemoStore::new(store, "memo"),
+    );
     let status = view
         .status(&handle.run_id)
         .await
@@ -81,7 +89,11 @@ async fn the_listing_pages_the_runs_in_run_id_order_and_a_run_reads_as_it_lists(
     );
 
     let reader = QueueReader::open(store.clone(), "test").await.unwrap();
-    let view = WorkflowView::new(reader.view().clone(), MemoStore::new(store, "memo"));
+    let view = WorkflowView::new(
+        reader.view().clone(),
+        qn(DEFAULT_QUEUE_NAME),
+        MemoStore::new(store, "memo"),
+    );
     let columns = |run: crate::ListedRun| {
         (
             run.status.run_id.to_string(),

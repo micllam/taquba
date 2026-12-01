@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use taquba::{OpenOptions, Queue, QueueConfig, object_store::memory::InMemory};
+use taquba::{OpenOptions, Queue, QueueConfig, QueueName, object_store::memory::InMemory};
 use taquba_workflow::jobs::{Job, JobContext, JobRunner};
 use taquba_workflow::{RunId, StepErrorKind};
 
@@ -244,7 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let stages = Arc::new(Stages::default());
     let runner = JobRunner::builder(queue, store)
-        .queue_name("docs")
+        .queue_name(QueueName::new("docs")?)
         .register::<ProcessDocument>()
         .state(stages.clone())
         .build();

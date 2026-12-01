@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::group::{Membership, pending_member};
 use crate::keys::{
     DEDUP_PREFIX, HEADER_RUN_ID, HEADER_STEP, RunId, check_effects, check_headers, hash_input,
-    next_step_job_id, run_kv_key, step_kv_key,
+    next_step_job_id,
 };
 use crate::owner::{HEADER_OWNER, SubmissionId};
 use crate::terminal::CancelOrigin;
@@ -94,7 +94,7 @@ impl RuntimeCore {
     /// Check `spec`'s headers and effects, and return its run id.
     pub(super) fn validate_spec(&self, spec: &RunSpec) -> Result<RunId> {
         check_headers(&spec.options.headers)?;
-        check_effects(&spec.effects, &self.queue_name)?;
+        check_effects(&spec.effects, self.namespace.queue())?;
         Ok(spec.run_id.clone())
     }
 
@@ -125,6 +125,13 @@ impl RuntimeCore {
                 )
                 .await;
             match attempt {
+                Err(err)
+                    if membership.is_some_and(|membership| {
+                        membership.record_changed(&self.namespace, &err)
+                    }) =>
+                {
+                    return Err(err);
+                }
                 Err(Error::Queue(taquba::Error::KvCompareFailed { .. })) => continue,
                 attempt => return attempt,
             }
@@ -200,18 +207,19 @@ impl RuntimeCore {
         }));
         let mut effects = spec
             .effects
-            .kv_put(run_kv_key(run_id), record_bytes)
-            .kv_put(step_kv_key(run_id), current_step_bytes(0, &job_id));
+            .kv_put(self.namespace.run(run_id), record_bytes)
+            .kv_put(self.namespace.step(run_id), current_step_bytes(0, &job_id));
         if let Some(compare) = compare {
             effects = effects.kv_compare(compare);
         }
         if let Some(membership) = membership {
             effects = effects
                 .kv_put(
-                    membership.kv_key(),
+                    membership.kv_key(&self.namespace),
                     durable::encode(&pending_member(run_id)),
                 )
-                .count_up(membership.count_name());
+                .count_up(membership.count_name(&self.namespace));
+            effects = membership.record_effects(effects, &self.namespace);
         }
         // The seal of the owner's step waits for the guard, which the enqueue
         // keeps until its commit.
@@ -283,7 +291,7 @@ impl RuntimeCore {
         };
 
         EnqueueRequest {
-            queue: self.queue_name.clone(),
+            queue: self.namespace.queue().to_string(),
             payload,
             options: EnqueueOptions::default()
                 .headers(headers)
@@ -331,6 +339,6 @@ impl RuntimeCore {
         );
         SettlementEffects::default()
             .enqueues(vec![request])
-            .kv_writes(HashMap::from([(step_kv_key(run_id), pointer)]))
+            .kv_writes(HashMap::from([(self.namespace.step(run_id), pointer)]))
     }
 }

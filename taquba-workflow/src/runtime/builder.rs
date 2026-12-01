@@ -2,13 +2,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use taquba::object_store::ObjectStore;
-use taquba::{Clock, Queue};
+use taquba::{Clock, Queue, QueueName};
 
 use super::cancel::CancelStore;
-use super::{DEFAULT_QUEUE_NAME, RunStore, RuntimeCore, WorkflowRuntime};
+use super::{RunStore, RuntimeCore, WorkflowRuntime};
 use crate::error::{ControlQueueError, Error, Result};
 use crate::group::GroupStore;
-use crate::keys::{CANCEL_MARKER_KV_PREFIX, GROUP_TERMINAL_KV_PREFIX, TERMINAL_KV_PREFIX};
+use crate::keys::{Namespace, Section};
 use crate::memo::MemoStore;
 use crate::runner::StepRunner;
 use crate::sweep::Sweep;
@@ -21,7 +21,7 @@ use crate::view::WorkflowView;
 pub struct WorkflowRuntimeBuilder<R> {
     queue: Arc<Queue>,
     object_store: Arc<dyn ObjectStore>,
-    queue_name: String,
+    queue_name: QueueName,
     memo_prefix: Option<String>,
     runner: R,
     terminal_hook: Option<Arc<dyn TerminalHook>>,
@@ -46,12 +46,13 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
 
     /// The name of the Taquba queue that step jobs are enqueued onto. Defaults
     /// to `"workflow-steps"`. Multiple runtimes can share a `Queue` handle by
-    /// using distinct queue names. The settings of
+    /// using distinct queue names, and the name scopes the runtime's state in
+    /// the queue's KV namespace. The settings of
     /// [`taquba::OpenOptions::queue_configs`] apply to the steps under this
     /// name.
     #[must_use]
-    pub fn queue_name(mut self, name: impl Into<String>) -> Self {
-        self.queue_name = name.into();
+    pub fn queue_name(mut self, name: QueueName) -> Self {
+        self.queue_name = name;
         self
     }
 
@@ -97,9 +98,9 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// poll interval, so it removes a run within a poll interval of the end of
     /// its window.
     ///
-    /// A run id submitted again after [`RunGroup::forget`] keeps the state of
-    /// its new run, because the sweep removes the objects of the submission
-    /// that a terminal record names. Every reader tolerates absence: a step
+    /// A run id submitted again after its run terminated keeps the state of its
+    /// new run, because the sweep removes a run only while its terminal record
+    /// is the one that its marker names. Every reader tolerates absence: a step
     /// that finds an entry absent runs the work again, as a redelivery does.
     ///
     /// ```rust,ignore
@@ -177,10 +178,11 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// entries and terminal records of its members) `retention` after a
     /// [`RunGroup::results`] consumer observed the last member's termination,
     /// through a sweep when the worker starts and at every poll interval after
-    /// that. A group submitted again after that observation is retained until
-    /// `retention` after the next observation. When unset (default), no group
-    /// terminal marker is written. A group whose results are never consumed is
-    /// retained until [`RunGroup::forget`] in either case.
+    /// that. A submission after that observation that enqueues a member run
+    /// keeps the group until `retention` after the next observation. When unset
+    /// (default), no group terminal marker is written. A group whose results
+    /// are never consumed is retained until [`RunGroup::forget`] in either
+    /// case.
     ///
     /// [`RunGroup`]: crate::RunGroup
     /// [`RunGroup::results`]: crate::RunGroup::results
@@ -236,7 +238,7 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
 
     /// The requirement of [`Self::control_queue`] that `control` breaks.
     fn check_control_queue(&self, control: &str) -> std::result::Result<(), ControlQueueError> {
-        if control == self.queue_name {
+        if control == self.queue_name.as_str() {
             return Err(ControlQueueError::RuntimeQueue);
         }
         if !self.queue.inbox_accepts(control) {
@@ -268,30 +270,38 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
             .memo_prefix
             .unwrap_or_else(|| format!("{}-memo", self.queue_name));
         let memo_store = MemoStore::new(self.object_store, memo_prefix);
-        let group_store = GroupStore::new(memo_store.clone(), self.queue.clone());
-        let view = WorkflowView::new(self.queue.view().clone(), memo_store.clone());
+        let namespace = Namespace::new(self.queue_name);
+        let group_store =
+            GroupStore::new(memo_store.clone(), self.queue.clone(), namespace.clone());
+        let view = WorkflowView::new(
+            self.queue.view().clone(),
+            namespace.queue().clone(),
+            memo_store.clone(),
+        );
         let memo_sweep = self.memo_retention.map(|retention| {
             Arc::new(Sweep::new(
-                TERMINAL_KV_PREFIX,
+                namespace.prefix(Section::Terminals).to_vec(),
                 retention,
                 RunStore {
                     memo_store: memo_store.clone(),
                     queue: self.queue.clone(),
+                    namespace: namespace.clone(),
                 },
             ))
         });
         let cancel_sweep = self.memo_retention.map(|retention| {
             Arc::new(Sweep::new(
-                CANCEL_MARKER_KV_PREFIX,
+                namespace.prefix(Section::CancelMarkers).to_vec(),
                 retention,
                 CancelStore {
                     view: self.queue.view().clone(),
+                    namespace: namespace.clone(),
                 },
             ))
         });
         let group_sweep = self.group_retention.map(|retention| {
             Arc::new(Sweep::new(
-                GROUP_TERMINAL_KV_PREFIX,
+                namespace.prefix(Section::GroupTerminals).to_vec(),
                 retention,
                 group_store.clone(),
             ))
@@ -299,7 +309,7 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
         let core = RuntimeCore {
             queue: self.queue,
             view,
-            queue_name: self.queue_name,
+            namespace,
             max_concurrent_steps: self.max_concurrent_steps,
             poll_interval: self.poll_interval,
             memo_store,
@@ -338,7 +348,7 @@ impl<R: StepRunner> WorkflowRuntime<R> {
         WorkflowRuntimeBuilder {
             queue,
             object_store,
-            queue_name: DEFAULT_QUEUE_NAME.to_string(),
+            queue_name: Namespace::default_runtime().queue().clone(),
             memo_prefix: None,
             runner,
             terminal_hook: None,

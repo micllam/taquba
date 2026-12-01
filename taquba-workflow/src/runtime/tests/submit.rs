@@ -271,7 +271,27 @@ async fn submit_rejects_the_reserved_names_in_its_headers_and_effects() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::KvCompareInEffects));
+    assert!(matches!(err, Error::CompareInEffects));
+
+    let err = runtime
+        .submit(RunSpec {
+            input: Vec::new(),
+            effects: SettlementEffects::default().count_compare("app/count", 0),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::CompareInEffects));
+
+    let err = runtime
+        .submit(RunSpec {
+            input: Vec::new(),
+            effects: SettlementEffects::default().job_compare("j", taquba::JobStatus::Dead),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::CompareInEffects));
 }
 
 #[tokio::test(start_paused = true)]

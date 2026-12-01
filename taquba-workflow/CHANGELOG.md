@@ -27,8 +27,21 @@ and this project adheres to
   past the memo retention must cancel its command job with a `CancelEntry`.
 - The memo entries, the step-output replay entries and the result of a run are
   stored under its submission, so a run id submitted again starts with empty
-  memos. In 0.16.0 they were stored under the run id alone. An upgrade needs a
-  new store, as the new layout of `taquba` does.
+  memos. The manifest of a group has an id that a KV record of the group names.
+  In 0.16.0 they were stored under the run id and the group id alone. An upgrade
+  needs a new store, as the new layout of `taquba` does.
+- A runtime stores its runs and its groups in the KV namespace under its queue
+  name, so two runtimes on one `Queue` keep apart the runs and the groups of one
+  id. In 0.16.0 a run id or a group id named one run or one group for every
+  runtime on the queue. A caller must pass a `taquba::QueueName` to the
+  `queue_name` of `WorkflowRuntimeBuilder` and `JobRunnerBuilder`, and the
+  runtime's queue name to `WorkflowView::new`. `StepOutcome::continue_on_group`,
+  `Trigger::OnGroup` and `RunState::WaitingForGroup` take the `GroupRef` that
+  `RunGroup::reference` and `JobGroup::reference` return. An upgrade needs a new
+  store.
+- `Error::KvCompareInEffects` is renamed `Error::CompareInEffects`, which
+  `RunSpec::effects` also returns for a `taquba::CountCompare` or a
+  `taquba::JobCompare`. A match on the variant must now use the new name.
 
 ### Removed
 
@@ -53,9 +66,18 @@ and this project adheres to
 - `WorkflowView::command` returns the state of a command job whose payload
   object is missing. In 0.16.0 it failed with `Error::Queue` of
   `taquba::Error::PayloadMissing`.
-- The memo sweep and `RunGroup::forget` keep the state of a run whose id a
-  submission reuses while they remove the earlier run of the id. In 0.16.0 they
-  deleted its objects, and the sweep also its run record and run KV entries.
+- The memo sweep keeps the state of a run whose id a submission reuses while it
+  removes the earlier run of the id. In 0.16.0 it deleted the objects, the run
+  record and the run KV entries of the later run.
+- `RunGroup::forget` removes a group without an active member in one transaction
+  and then deletes its state. A later call or the collection pass of
+  `WorkflowRuntime::run` completes the deletion after an interruption. A member
+  that is active at the removal makes the forget fail with `Error::GroupActive`,
+  and a submission after it starts a new incarnation of the group, whose members
+  run under new run ids. Of two concurrent first submissions with other members,
+  one fails with `Error::GroupMismatch`. In 0.16.0 a forget could delete the
+  manifest of a group submitted during it, fail after a partial removal or leave
+  objects after an interruption, and both first submissions succeeded.
 
 ## [0.16.0] - 2026-11-06
 

@@ -10,7 +10,7 @@ use crate::group::{GroupMember, GroupStatus, RunGroup};
 use crate::jobs::handle::{JobError, decode_end};
 use crate::jobs::job::Job;
 use crate::jobs::runner::job_payload;
-use crate::{Result, RunId, RunOptions};
+use crate::{GroupRef, Result, RunId, RunOptions};
 
 /// A [`RunGroup`] of jobs of one type, identified by a group id. Obtained from
 /// [`JobRunner::group`](crate::jobs::JobRunner::group) or
@@ -44,6 +44,11 @@ impl<J: Job> JobGroup<J> {
     /// The group id.
     pub fn id(&self) -> &RunId {
         self.group.id()
+    }
+
+    /// The reference of the group, as [`RunGroup::reference`] returns it.
+    pub fn reference(&self) -> GroupRef {
+        self.group.reference()
     }
 
     /// Submit `jobs` as the group's members with the queue's default options.

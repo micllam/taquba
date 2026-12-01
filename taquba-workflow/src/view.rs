@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
-use taquba::{InboxOutcome, JobRecord, JobStatus, KvOrder, QueueView};
+use taquba::{InboxOutcome, JobRecord, JobStatus, KvOrder, QueueName, QueueView};
 
 use crate::command::CommandState;
 use crate::durable::{
@@ -14,10 +14,7 @@ use crate::durable::{
 };
 use crate::error::{Error, Result};
 use crate::group::{self, GroupStatus};
-use crate::keys::{
-    RUN_KV_ENTRY_PREFIX, RUN_KV_PREFIX, RunId, STEP_KV_PREFIX, group_of_count_name,
-    run_kv_entries_range, run_kv_entry_key, run_kv_key, step_kv_key, submitter_headers,
-};
+use crate::keys::{GroupRef, Namespace, RunId, Section, group_of_count_name, submitter_headers};
 use crate::memo::MemoStore;
 use crate::terminal::{RunTermination, TerminalStatus, TerminatedRun};
 
@@ -45,23 +42,29 @@ pub struct ListedRun {
     pub headers: HashMap<String, String>,
 }
 
-/// The read-only queries of a workflow store, over a [`QueueView`] and the
-/// [`MemoStore`] the runtime writes to.
+/// The read-only queries of the state of one runtime, over a [`QueueView`] and
+/// the [`MemoStore`] the runtime writes to.
 /// [`WorkflowRuntime::view`](crate::WorkflowRuntime::view) returns the
 /// runtime's own view, and a process without a runtime builds a view with
-/// [`WorkflowView::new`] from a [`taquba::QueueReader::view`] and a memo store
-/// at the runtime's prefix.
+/// [`WorkflowView::new`] from a [`taquba::QueueReader::view`], the runtime's
+/// queue name and a memo store at the runtime's prefix.
 #[derive(Clone)]
 pub struct WorkflowView {
     queue: QueueView,
+    namespace: Namespace,
     memos: MemoStore,
 }
 
 impl WorkflowView {
-    /// A view over `queue` and `memos`. Through a reader's view the queries are
-    /// of the flushed state the reader last observed.
-    pub fn new(queue: QueueView, memos: MemoStore) -> Self {
-        Self { queue, memos }
+    /// A view of the runtime with the step queue `queue_name` over `queue` and
+    /// `memos`. Through a reader's view the queries are of the flushed state
+    /// the reader last observed.
+    pub fn new(queue: QueueView, queue_name: QueueName, memos: MemoStore) -> Self {
+        Self {
+            queue,
+            namespace: Namespace::new(queue_name),
+            memos,
+        }
     }
 
     /// The status of `run_id` from its durable state. An active run is read
@@ -105,10 +108,10 @@ impl WorkflowView {
         page_size: usize,
     ) -> impl Stream<Item = Result<ListedRun>> + Send + '_ {
         // The current-step pointers are the active runs.
-        let prefix = match filter {
-            RunFilter::Active => STEP_KV_PREFIX,
-            RunFilter::All | RunFilter::Terminated => RUN_KV_PREFIX,
-        };
+        let prefix = self.namespace.prefix(match filter {
+            RunFilter::Active => Section::Steps,
+            RunFilter::All | RunFilter::Terminated => Section::Runs,
+        });
         self.queue
             .kv_entries(prefix, .., order, page_size)
             .map_err(Error::from)
@@ -229,7 +232,10 @@ impl WorkflowView {
     /// through [`EffectsHandle::put_run_kv`](crate::EffectsHandle::put_run_kv),
     /// `None` when no value exists.
     pub async fn run_kv(&self, run_id: &RunId, key: &[u8]) -> Result<Option<Bytes>> {
-        Ok(self.queue.kv_get(&run_kv_entry_key(run_id, key)).await?)
+        Ok(self
+            .queue
+            .kv_get(&self.namespace.run_kv_entry(run_id, key))
+            .await?)
     }
 
     /// The run KV entries of `run_id` in the order `order` of their keys, with
@@ -240,30 +246,44 @@ impl WorkflowView {
         order: KvOrder,
         page_size: usize,
     ) -> impl Stream<Item = Result<(Vec<u8>, Bytes)>> + Send + '_ {
-        let range = run_kv_entries_range(run_id);
+        let range = self.namespace.run_kv_entries(run_id);
         let len = range.start.len();
         self.queue
-            .kv_entries(RUN_KV_ENTRY_PREFIX, range, order, page_size)
+            .kv_entries(
+                self.namespace.prefix(Section::RunKv),
+                range,
+                order,
+                page_size,
+            )
             .map_ok(move |(mut key, value)| (key.split_off(len), value))
             .map_err(Error::from)
     }
 
-    /// The status of the run group `group_id`: the members of its manifest,
-    /// counted by the state of their member records. It is `None` when the
-    /// manifest is absent, for a group never submitted or removed.
+    /// The status of the run group `group_id`: the members of the manifest of
+    /// its incarnation, counted by the state of their member records. It is
+    /// `None` when the manifest is absent, for a group never submitted or
+    /// removed.
     pub async fn group_status(&self, group_id: &RunId) -> Result<Option<GroupStatus>> {
-        let Some(manifest) = group::read_manifest(&self.memos, group_id).await? else {
+        let Some(incarnation) =
+            group::read_incarnation(&self.queue, &self.namespace, &self.memos, group_id).await?
+        else {
             return Ok(None);
         };
         let mut status = GroupStatus {
             group_id: group_id.clone(),
-            total: manifest.members.len(),
+            total: incarnation.manifest.members.len(),
             pending: 0,
             succeeded: 0,
             failed: 0,
             cancelled: 0,
         };
-        for member in group::read_members(&self.queue, group_id).await? {
+        let members = group::read_members(
+            &self.queue,
+            &self.namespace,
+            group_id,
+            &incarnation.manifest_id,
+        );
+        for member in members.await? {
             match member.status() {
                 None => status.pending += 1,
                 Some(TerminalStatus::Succeeded) => status.succeeded += 1,
@@ -276,7 +296,7 @@ impl WorkflowView {
 
     /// The record of `run_id`, `None` for a run that is unknown or swept.
     pub(crate) async fn run_entry(&self, run_id: &RunId) -> Result<Option<DurableRun>> {
-        durable::kv_record(&self.queue, &run_kv_key(run_id)).await
+        durable::kv_record(&self.queue, &self.namespace.run(run_id)).await
     }
 
     /// The run record of `run_id`, when the run is active.
@@ -293,7 +313,7 @@ impl WorkflowView {
         &self,
         run_id: &RunId,
     ) -> Result<Option<DurableStepRef>> {
-        durable::kv_record(&self.queue, &step_kv_key(run_id)).await
+        durable::kv_record(&self.queue, &self.namespace.step(run_id)).await
     }
 
     /// The current step of `run_id` with its queue job, or `None` when the run
@@ -402,13 +422,13 @@ fn listed_terminated(run_id: RunId, termination: DurableTermination) -> ListedRu
 /// signal or for a group when the job waits for one, a delay otherwise.
 fn scheduled_state(job: &JobRecord) -> RunState {
     let run_at_ms = job.run_at.unwrap_or_default();
-    let group_id = job.count_wait.as_deref().and_then(group_of_count_name);
-    match (job.signal_wait, group_id) {
+    let group = job.count_wait.as_deref().and_then(group_of_count_name);
+    match (job.signal_wait, group) {
         (true, _) => RunState::Waiting {
             timeout_at_ms: run_at_ms,
         },
-        (false, Some(group_id)) => RunState::WaitingForGroup {
-            group_id,
+        (false, Some(group)) => RunState::WaitingForGroup {
+            group,
             timeout_at_ms: run_at_ms,
         },
         (false, None) => RunState::Scheduled { run_at_ms },
@@ -461,14 +481,14 @@ pub enum RunState {
         /// milliseconds.
         timeout_at_ms: u64,
     },
-    /// The current step is waiting for the last active member of the group
-    /// `group_id` to terminate ([`Trigger::OnGroup`]), and becomes claimable at
+    /// The current step is waiting for the last active member of `group` to
+    /// terminate ([`Trigger::OnGroup`]), and becomes claimable at
     /// `timeout_at_ms` at the latest.
     ///
     /// [`Trigger::OnGroup`]: crate::Trigger::OnGroup
     WaitingForGroup {
         /// The group the step is waiting for.
-        group_id: RunId,
+        group: GroupRef,
         /// The end of the wait, as a Unix timestamp in milliseconds.
         timeout_at_ms: u64,
     },

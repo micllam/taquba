@@ -84,11 +84,12 @@ pub enum Error {
     #[error("owner run `{0}` belongs to another queue")]
     OwnerOfAnotherQueue(RunId),
 
-    /// [`crate::RunSpec::effects`] contains a [`taquba::KvCompare`]. A failed
-    /// compare reruns a step, which the runtime does not define for the effects
-    /// of a caller.
-    #[error("the effects of a run spec contain a kv compare")]
-    KvCompareInEffects,
+    /// [`crate::RunSpec::effects`] contains a [`taquba::KvCompare`], a
+    /// [`taquba::CountCompare`] or a [`taquba::JobCompare`]. A failed compare
+    /// reruns a step, which the runtime does not define for the effects of a
+    /// caller.
+    #[error("the effects of a run spec contain a compare")]
+    CompareInEffects,
 
     /// A key was staged through an [`crate::EffectsHandle`] for both a write
     /// and a delete within one step. The combination does not have a defined
@@ -153,9 +154,9 @@ pub enum Error {
     #[error("group `{0}` exists with a different member set")]
     GroupMismatch(RunId),
 
-    /// A group operation named a group that does not have a manifest, or a
-    /// [`Trigger::OnGroup`](crate::Trigger::OnGroup) named a group without a
-    /// member record.
+    /// A group operation or a [`Trigger::OnGroup`](crate::Trigger::OnGroup)
+    /// named a group without a record, or without the manifest that its record
+    /// identifies.
     #[error("group `{0}` not found")]
     GroupNotFound(RunId),
 
@@ -217,7 +218,7 @@ impl Error {
             | Self::InconsistentRunState(_)
             | Self::ReservedKvKey(_)
             | Self::ReservedCountName(_)
-            | Self::KvCompareInEffects
+            | Self::CompareInEffects
             | Self::OwnerStepEnded(_)
             | Self::OwnerOfAnotherQueue(_)
             | Self::ReservedQueue(_)
@@ -291,7 +292,7 @@ mod tests {
             (Error::InconsistentRunState(rid("run-1")), true),
             (Error::ReservedKvKey("workflow/x".into()), true),
             (Error::ReservedCountName("workflow/x".into()), true),
-            (Error::KvCompareInEffects, true),
+            (Error::CompareInEffects, true),
             (Error::OwnerStepEnded(rid("owner")), true),
             (Error::OwnerOfAnotherQueue(rid("owner")), true),
             (Error::ReservedQueue("workflow-steps".into()), true),

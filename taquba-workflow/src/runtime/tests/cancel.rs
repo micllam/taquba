@@ -727,7 +727,7 @@ async fn a_cancel_request_does_not_reach_a_re_submission_of_the_run_id() {
 
     // The test removes the terminal record as the memo sweep does, so the run
     // id starts a new run.
-    queue.kv_delete(&run_kv_key(&rid("again"))).await.unwrap();
+    queue.kv_delete(&ns().run(&rid("again"))).await.unwrap();
     assert!(runtime.submit(spec).await.unwrap().newly_submitted);
     let record = runtime
         .view()

@@ -70,7 +70,7 @@ async fn a_run_dead_lettered_by_the_reaper_is_terminated_by_reconciliation() {
     assert!(
         queue
             .view()
-            .kv_get(&step_kv_key(&rid("hung")))
+            .kv_get(&ns().step(&rid("hung")))
             .await
             .unwrap()
             .is_none()
@@ -85,7 +85,7 @@ async fn a_run_dead_lettered_by_the_reaper_is_terminated_by_reconciliation() {
     // is then submitted again while the dead job is retained: the pass
     // identifies a dead-letter outside the worker by the current step's job, so
     // the new run is left alone.
-    queue.kv_delete(&run_kv_key(&rid("hung"))).await.unwrap();
+    queue.kv_delete(&ns().run(&rid("hung"))).await.unwrap();
     let again = runtime
         .submit(RunSpec {
             run_id: rid("hung"),

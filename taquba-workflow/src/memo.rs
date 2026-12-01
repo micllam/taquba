@@ -34,8 +34,8 @@
 //! - `<prefix>/results/<run_id>/<submission>/<job_id>/<attempt>`: the result of
 //!   a run that succeeded, written by the attempt `attempt` of its final step's
 //!   job `job_id` before the settlement that terminates the run.
-//! - `<prefix>/groups/<group_id>/manifest`: the manifest of a run group,
-//!   written by the group module.
+//! - `<prefix>/groups/<group_id>/<manifest_id>`: the manifest of a run group,
+//!   written by the group module, whose KV record names `<manifest_id>`.
 //!
 //! # Cleanup
 //!

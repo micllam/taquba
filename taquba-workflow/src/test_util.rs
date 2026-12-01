@@ -5,13 +5,23 @@ use std::time::Duration;
 
 use taquba::object_store::memory::InMemory;
 use taquba::object_store::{ObjectStore, ObjectStoreExt};
-use taquba::{JobRecord, MockClock, OpenOptions, Queue, QueueConfig};
+use taquba::{JobRecord, MockClock, OpenOptions, Queue, QueueConfig, QueueName};
 
-use crate::keys::RunId;
+use crate::keys::{Namespace, RunId};
 
 /// The run id `id`, which must be valid.
 pub(crate) fn rid(id: &str) -> RunId {
     RunId::new(id).unwrap()
+}
+
+/// The queue name `name`, which must be valid.
+pub(crate) fn qn(name: &str) -> QueueName {
+    QueueName::new(name).unwrap()
+}
+
+/// The namespace of a runtime with the default queue name.
+pub(crate) fn ns() -> Namespace {
+    Namespace::default_runtime()
 }
 
 /// The bytes of the payload of `job`, which must be inline.

@@ -1,12 +1,22 @@
-//! Run groups: a durable set of runs of one runtime, identified by a group id,
-//! whose membership is a manifest in the object store and whose per-member
-//! state is a record in the queue's KV namespace. [`RunGroup`] submits the
-//! members, yields their results, cancels them and removes the group's state.
+//! Run groups: a durable set of runs of one runtime, identified by a group id.
+//! The record of a group identifies its incarnation, the id of a manifest in
+//! the object store, and each member of the incarnation has a record in the
+//! runtime's namespace. [`RunGroup`] submits the members, yields their results,
+//! cancels them and removes the group's state.
 //! [`jobs::JobGroup`](crate::jobs::JobGroup) is the typed presentation of a run
 //! group.
+//!
+//! Each member enqueue compares the record and the member record and raises the
+//! count of the group, and each termination lowers it. A forget removes the
+//! record in one transaction that compares it and a count of zero, and writes
+//! an entry for the collection of the incarnation, which deletes its state by
+//! exact name. A first submission writes its manifest under a pending entry,
+//! which the record commit removes, so the collection pass deletes the manifest
+//! of a submission that ended before its record.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,14 +24,16 @@ use futures_util::stream::{self, FuturesUnordered, Stream, StreamExt, TryStreamE
 use serde::{Deserialize, Serialize};
 use taquba::object_store::path::Path;
 use taquba::{KvCompare, KvOrder, Queue, QueueView, SettlementEffects};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::blob::ObjectPrefix;
-use crate::durable::{self, DurableMember, DurableRun, DurableTermination};
+use crate::durable::{
+    self, DurableGroupRecord, DurableMember, DurablePendingManifest, DurableTermination,
+};
 use crate::error::{Error, Result};
 use crate::keys::{
-    HEADER_GROUP, HEADER_GROUP_KEY, RunId, group_count_name, group_member_kv_key,
-    group_members_kv_prefix, run_kv_key,
+    GroupRef, HEADER_GROUP, HEADER_GROUP_KEY, HEADER_GROUP_MANIFEST, Namespace, RunId, Section,
 };
 use crate::kv::run_swept_keys;
 use crate::memo::MemoStore;
@@ -29,7 +41,7 @@ use crate::owner::{Owner, OwnerRef};
 use crate::runtime::{
     CancelRunOutcome, RunOptions, RunSpec, RuntimeCore, StepEnqueueOpts, StepWait,
 };
-use crate::sweep::{Clearable, Cleared};
+use crate::sweep::{Clearable, Cleared, Sweep, run_periodically};
 use crate::terminal::{TerminalStatus, TerminatedRun};
 use crate::worker::ClaimedStep;
 
@@ -37,15 +49,26 @@ use crate::worker::ClaimedStep;
 /// durable commit, and concurrent commits share WAL flushes.
 const SUBMIT_CONCURRENCY: usize = 100;
 /// Member records read per page, and members removed per transaction by
-/// [`GroupStore::remove`].
+/// [`GroupStore::collect`].
 const MEMBER_PAGE_SIZE: usize = 1000;
+/// The age at which the collection pass discards a pending manifest, and the
+/// interval of the pass after the one at the start of the worker. A first
+/// submission that takes longer fails its record commit and starts again.
+pub(crate) const PENDING_MANIFEST_AGE: Duration = Duration::from_secs(3_600);
 
-/// The run id of run `rerun` of the member `key` of group `group_id`. The id of
-/// run 0 is the hex SHA-256 digest of `{group_id}/{key}`, and a later run
-/// appends `-r{rerun}` to it. A key with characters that a run id rejects still
-/// maps to a valid run id, and groups never share run state.
-pub(crate) fn member_run_id(group_id: &RunId, key: &str, rerun: u32) -> RunId {
-    let first = RunId::digest(&[group_id.as_bytes(), b"/", key.as_bytes()]);
+/// The run id of run `rerun` of the member `key` of the incarnation
+/// `manifest_id` of group `group_id`. The id of run 0 is the hex SHA-256 digest
+/// of `{group_id}/{manifest_id}/{key}`, and a later run appends `-r{rerun}` to
+/// it. A key with characters that a run id rejects still maps to a valid run
+/// id, and two groups or two incarnations never share run state.
+pub(crate) fn member_run_id(group_id: &RunId, manifest_id: &str, key: &str, rerun: u32) -> RunId {
+    let first = RunId::digest(&[
+        group_id.as_bytes(),
+        b"/",
+        manifest_id.as_bytes(),
+        b"/",
+        key.as_bytes(),
+    ]);
     if rerun == 0 {
         return first;
     }
@@ -65,9 +88,14 @@ fn rerun_of(run_id: &RunId) -> u32 {
 /// record `record`: run 0 without a record, the run of an active member and the
 /// next run after a termination that is not a success. It is `None` after a
 /// success.
-fn submission_run_id(group_id: &RunId, key: &str, record: Option<&DurableMember>) -> Option<RunId> {
+fn submission_run_id(
+    group_id: &RunId,
+    manifest_id: &str,
+    key: &str,
+    record: Option<&DurableMember>,
+) -> Option<RunId> {
     let Some(record) = record else {
-        return Some(member_run_id(group_id, key, 0));
+        return Some(member_run_id(group_id, manifest_id, key, 0));
     };
     match &record.terminated {
         None => Some(record.run_id.clone()),
@@ -76,29 +104,61 @@ fn submission_run_id(group_id: &RunId, key: &str, record: Option<&DurableMember>
         {
             None
         }
-        Some(_) => Some(member_run_id(group_id, key, rerun_of(&record.run_id) + 1)),
+        Some(_) => Some(member_run_id(
+            group_id,
+            manifest_id,
+            key,
+            rerun_of(&record.run_id) + 1,
+        )),
     }
 }
 
 /// The group membership of a run, set on every step job of the run in the
-/// [`HEADER_GROUP`] and [`HEADER_GROUP_KEY`] headers.
+/// [`HEADER_GROUP`], [`HEADER_GROUP_MANIFEST`] and [`HEADER_GROUP_KEY`]
+/// headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Membership {
     pub(crate) group_id: RunId,
+    /// The incarnation of the group.
+    pub(crate) manifest_id: String,
     pub(crate) key: String,
+    /// The record of the group as the submission of the member read it. The
+    /// enqueue of the member compares it, so a removal after the read fails the
+    /// enqueue.
+    pub(crate) record: Option<Vec<u8>>,
+    /// The record without its terminal time, which the enqueue of the first
+    /// member after a marking writes.
+    pub(crate) unmarked: Option<Vec<u8>>,
+    /// The compare of the member record as the submission read it, so a
+    /// submission of the member after the read fails the enqueue.
+    pub(crate) member: Option<KvCompare>,
+}
+
+/// A run of a member that a submission enqueues: the member, the run id and the
+/// compare of its member record.
+struct MemberRun {
+    member: GroupMember,
+    run_id: RunId,
+    compare: KvCompare,
 }
 
 impl Membership {
-    /// The membership named by `headers`, when both headers are present.
+    /// The membership named by `headers`, when the three headers are present.
     pub(crate) fn from_headers(headers: &HashMap<String, String>) -> Result<Option<Self>> {
-        let (Some(group_id), Some(key)) =
-            (headers.get(HEADER_GROUP), headers.get(HEADER_GROUP_KEY))
-        else {
+        let (Some(group_id), Some(manifest_id), Some(key)) = (
+            headers.get(HEADER_GROUP),
+            headers.get(HEADER_GROUP_MANIFEST),
+            headers.get(HEADER_GROUP_KEY),
+        ) else {
             return Ok(None);
         };
         Ok(Some(Self {
             group_id: RunId::new(group_id.as_str())?,
+            manifest_id: manifest_id.clone(),
             key: key.clone(),
+            record: None,
+            unmarked: None,
+            member: None,
         }))
     }
 
@@ -106,18 +166,48 @@ impl Membership {
     pub(crate) fn reserved_headers(&self) -> Vec<(&'static str, String)> {
         vec![
             (HEADER_GROUP, self.group_id.to_string()),
+            (HEADER_GROUP_MANIFEST, self.manifest_id.clone()),
             (HEADER_GROUP_KEY, self.key.clone()),
         ]
     }
 
-    /// The KV key of this member's record.
-    pub(crate) fn kv_key(&self) -> Vec<u8> {
-        group_member_kv_key(&self.group_id, &self.key)
+    /// `effects` with the compares of the record of the group in `namespace`
+    /// and of the member record that the submission of this member read, and
+    /// with the write of the unmarked record.
+    pub(crate) fn record_effects(
+        &self,
+        effects: SettlementEffects,
+        namespace: &Namespace,
+    ) -> SettlementEffects {
+        let key = namespace.group_record(&self.group_id);
+        let effects = match &self.record {
+            Some(record) => effects.kv_compare(KvCompare::value(key.clone(), record.clone())),
+            None => effects,
+        };
+        let effects = match &self.member {
+            Some(member) => effects.kv_compare(member.clone()),
+            None => effects,
+        };
+        match &self.unmarked {
+            Some(unmarked) => effects.kv_put(key, unmarked.clone()),
+            None => effects,
+        }
     }
 
-    /// The name of the count of the active members of the group.
-    pub(crate) fn count_name(&self) -> String {
-        group_count_name(&self.group_id)
+    /// Whether `error` reports a change of the record of the group in
+    /// `namespace` after the read of the submission.
+    pub(crate) fn record_changed(&self, namespace: &Namespace, error: &Error) -> bool {
+        self.record.is_some() && record_changed(namespace, &self.group_id, error)
+    }
+
+    /// The KV key of this member's record in `namespace`.
+    pub(crate) fn kv_key(&self, namespace: &Namespace) -> Vec<u8> {
+        namespace.group_member(&self.group_id, &self.manifest_id, &self.key)
+    }
+
+    /// The name of the count of the active members of the group in `namespace`.
+    pub(crate) fn count_name(&self, namespace: &Namespace) -> String {
+        namespace.group_count_name(&self.group_id)
     }
 }
 
@@ -202,282 +292,522 @@ impl MemberState {
     }
 }
 
-/// The path of the manifest of `group_id`.
-fn manifest_path(objects: &ObjectPrefix, group_id: &RunId) -> Path {
-    objects.path(&format!("groups/{group_id}/manifest"))
+/// Whether `error` reports a change of the record of `group_id` in `namespace`,
+/// or of one of its member records, after the read of a submission.
+fn record_changed(namespace: &Namespace, group_id: &RunId, error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Queue(taquba::Error::KvCompareFailed { key })
+            if *key == namespace.group_record(group_id)
+                || key.starts_with(&namespace.group_member_records(group_id))
+    )
 }
 
-/// The manifest of `group_id` in the object store of `memos`, when one exists.
-pub(crate) async fn read_manifest(memos: &MemoStore, group_id: &RunId) -> Result<Option<Manifest>> {
+/// The prefix of the manifest objects of `group_id`.
+fn manifests_prefix(objects: &ObjectPrefix, group_id: &RunId) -> Path {
+    objects.path(&format!("groups/{group_id}"))
+}
+
+/// The path of the manifest object `manifest_id` of `group_id`.
+fn manifest_path(objects: &ObjectPrefix, group_id: &RunId, manifest_id: &str) -> Path {
+    manifests_prefix(objects, group_id).join(manifest_id)
+}
+
+/// The record of `group_id` in `namespace`, with its stored bytes, when one
+/// exists.
+async fn group_record(
+    queue: &QueueView,
+    namespace: &Namespace,
+    group_id: &RunId,
+) -> Result<Option<(Vec<u8>, DurableGroupRecord)>> {
+    match queue.kv_get(&namespace.group_record(group_id)).await? {
+        Some(bytes) => Ok(Some((bytes.to_vec(), durable::decode(&bytes)?))),
+        None => Ok(None),
+    }
+}
+
+/// The manifest of the incarnation `manifest_id` of `group_id`, `None` when the
+/// object is absent.
+async fn manifest_object(
+    memos: &MemoStore,
+    group_id: &RunId,
+    manifest_id: &str,
+) -> Result<Option<Manifest>> {
     let objects = memos.objects();
-    match objects.get(&manifest_path(objects, group_id)).await? {
+    match objects
+        .get(&manifest_path(objects, group_id, manifest_id))
+        .await?
+    {
         Some(bytes) => durable::decode(&bytes).map(Some),
         None => Ok(None),
     }
 }
 
-/// Every member record of `group_id`, in key order. A record that fails to
-/// decode is skipped.
-pub(crate) async fn read_members(queue: &QueueView, group_id: &RunId) -> Result<Vec<MemberState>> {
-    let prefix = group_members_kv_prefix(group_id);
+/// The incarnation of a group that its record identifies: the id of its
+/// manifest and the manifest.
+pub(crate) struct Incarnation {
+    pub(crate) manifest_id: String,
+    pub(crate) manifest: Manifest,
+}
+
+/// The incarnation that the record of `group_id` in `namespace` identifies,
+/// when the record and the manifest exist.
+pub(crate) async fn read_incarnation(
+    queue: &QueueView,
+    namespace: &Namespace,
+    memos: &MemoStore,
+    group_id: &RunId,
+) -> Result<Option<Incarnation>> {
+    let Some((_, record)) = group_record(queue, namespace, group_id).await? else {
+        return Ok(None);
+    };
+    Ok(manifest_object(memos, group_id, &record.manifest_id)
+        .await?
+        .map(|manifest| Incarnation {
+            manifest_id: record.manifest_id,
+            manifest,
+        }))
+}
+
+/// Every member record of the incarnation `manifest_id` of `group_id` in
+/// `namespace` as stored, in key order.
+async fn member_entries(
+    queue: &QueueView,
+    namespace: &Namespace,
+    group_id: &RunId,
+    manifest_id: &str,
+) -> Result<Vec<MemberEntry>> {
+    let prefix = namespace.group_members(group_id, manifest_id);
     let mut members = Vec::new();
     let mut entries =
         std::pin::pin!(queue.kv_entries(&prefix, .., KvOrder::Ascending, MEMBER_PAGE_SIZE));
-    while let Some((kv_key, value)) = entries.try_next().await? {
+    while let Some((kv_key, stored)) = entries.try_next().await? {
         let key = String::from_utf8_lossy(&kv_key[prefix.len()..]).into_owned();
-        if let Some(record) = durable::decode_or_absent(
-            &value,
+        let record = durable::decode_or_absent(
+            &stored,
             "group member record",
-            &format_args!("{group_id}/{key}"),
-        ) {
-            members.push(MemberState { key, record });
-        }
+            &format_args!("{group_id}/{manifest_id}/{key}"),
+        );
+        members.push(MemberEntry {
+            kv_key,
+            key,
+            stored,
+            record,
+        });
     }
     Ok(members)
 }
 
-/// The durable state of groups: manifests under
-/// `<memo_prefix>/groups/<group_id>/manifest` in the object store of the memo
-/// store and member records under `workflow/groups/<group_id>/` in the queue's
-/// KV namespace.
+/// A member record as stored, with its KV key and the member's key, and the
+/// record, `None` for a record that fails to decode.
+struct MemberEntry {
+    kv_key: Vec<u8>,
+    key: String,
+    stored: Bytes,
+    record: Option<DurableMember>,
+}
+
+/// Every member record of the incarnation `manifest_id` of `group_id` in
+/// `namespace`, in key order. A record that fails to decode is skipped.
+pub(crate) async fn read_members(
+    queue: &QueueView,
+    namespace: &Namespace,
+    group_id: &RunId,
+    manifest_id: &str,
+) -> Result<Vec<MemberState>> {
+    Ok(member_entries(queue, namespace, group_id, manifest_id)
+        .await?
+        .into_iter()
+        .filter_map(|entry| {
+            Some(MemberState {
+                key: entry.key,
+                record: entry.record?,
+            })
+        })
+        .collect())
+}
+
+/// The durable state of the groups of a runtime. The manifests are under
+/// `<memo_prefix>/groups/<group_id>/<manifest_id>` in the object store of the
+/// memo store. In the runtime's namespace, the record of each group identifies
+/// the manifest of its incarnation, and the member records are under
+/// `workflow/<queue>/groups/<group_id>/<manifest_id>/`.
 #[derive(Clone)]
 pub(crate) struct GroupStore {
     memo_store: MemoStore,
     queue: Arc<Queue>,
+    namespace: Namespace,
 }
 
 impl GroupStore {
-    pub(crate) fn new(memo_store: MemoStore, queue: Arc<Queue>) -> Self {
-        Self { memo_store, queue }
+    pub(crate) fn new(memo_store: MemoStore, queue: Arc<Queue>, namespace: Namespace) -> Self {
+        Self {
+            memo_store,
+            queue,
+            namespace,
+        }
     }
 
-    pub(crate) async fn read_manifest(&self, group_id: &RunId) -> Result<Option<Manifest>> {
-        read_manifest(&self.memo_store, group_id).await
-    }
-
-    async fn write_manifest(&self, manifest: &Manifest) -> Result<()> {
-        let objects = self.memo_store.objects();
-        objects
-            .put(
-                &manifest_path(objects, &manifest.group_id),
-                &durable::encode(manifest),
-            )
-            .await
-    }
-
-    /// The member record of `key` in `group_id`, when one exists.
-    pub(crate) async fn member(
+    /// The record of `group_id`, with its stored bytes, when one exists.
+    pub(crate) async fn record(
         &self,
         group_id: &RunId,
-        key: &str,
-    ) -> Result<Option<DurableMember>> {
-        durable::kv_record(self.queue.view(), &group_member_kv_key(group_id, key)).await
+    ) -> Result<Option<(Vec<u8>, DurableGroupRecord)>> {
+        group_record(self.queue.view(), &self.namespace, group_id).await
     }
 
-    /// Every member record of `group_id`, in key order.
-    pub(crate) async fn members(&self, group_id: &RunId) -> Result<Vec<MemberState>> {
-        read_members(self.queue.view(), group_id).await
+    /// The incarnation that the record of `group_id` identifies.
+    pub(crate) async fn incarnation(&self, group_id: &RunId) -> Result<Option<Incarnation>> {
+        read_incarnation(
+            self.queue.view(),
+            &self.namespace,
+            &self.memo_store,
+            group_id,
+        )
+        .await
     }
 
-    /// Removes the state of `group_id`. Fails with [`Error::GroupActive`] when
-    /// a member is active, or when a member is submitted before the removal
-    /// commits.
-    pub(crate) async fn forget(&self, group_id: &RunId) -> Result<()> {
-        let removal = self.removal(group_id).await?;
-        if removal.any_member(|member| member.terminated.is_none()) || !self.remove(removal).await?
-        {
-            return Err(Error::GroupActive(group_id.clone()));
-        }
-        Ok(())
+    /// The manifest of the incarnation `manifest_id` of `group_id`.
+    pub(crate) async fn manifest(
+        &self,
+        group_id: &RunId,
+        manifest_id: &str,
+    ) -> Result<Option<Manifest>> {
+        manifest_object(&self.memo_store, group_id, manifest_id).await
     }
 
-    /// The state of `group_id` as one read of its manifest and its member
-    /// records: every member of the manifest, and every member record without a
-    /// member in the manifest.
-    async fn removal(&self, group_id: &RunId) -> Result<Removal> {
-        let mut members = BTreeMap::new();
-        if let Some(manifest) = self.read_manifest(group_id).await? {
-            for member in manifest.members {
-                members.insert(
-                    group_member_kv_key(group_id, &member.key),
-                    RemovedMember {
-                        key: Some(member.key),
-                        stored: None,
-                        record: None,
-                    },
-                );
-            }
-        }
-        let prefix = group_members_kv_prefix(group_id);
-        let mut entries = std::pin::pin!(self.queue.view().kv_entries(
-            &prefix,
-            ..,
-            KvOrder::Ascending,
-            MEMBER_PAGE_SIZE
-        ));
-        while let Some((key, value)) = entries.try_next().await? {
-            let record = durable::decode_or_absent(
-                &value,
-                "group member record",
-                &format_args!(
-                    "{group_id}/{}",
-                    String::from_utf8_lossy(&key[prefix.len()..])
-                ),
-            );
-            let member = members.entry(key).or_insert(RemovedMember {
-                key: None,
-                stored: None,
-                record: None,
-            });
-            member.stored = Some(value);
-            member.record = record;
-        }
-        Ok(Removal {
-            group_id: group_id.clone(),
-            members,
-        })
-    }
-
-    /// Clear the objects of every submission of `run_id` other than the one in
-    /// its run record. The listing precedes the read of the record, so the
-    /// record contains a submission that commits in between.
-    async fn clear_stale_submissions(&self, run_id: &RunId) -> Result<()> {
-        let listed = self.memo_store.submissions(run_id).await?;
-        let named = match durable::kv_record(self.queue.view(), &run_kv_key(run_id)).await? {
-            Some(DurableRun::Active(record)) => Some(record.submission_id),
-            Some(DurableRun::Terminated(termination)) => Some(termination.submission_id),
-            None => None,
+    /// Write `manifest` as a new incarnation of its group, at `now_ms`: a
+    /// pending entry, the manifest object, then the record with a compare of
+    /// its absence and of the pending entry, which the commit removes. Returns
+    /// the record with its stored bytes, or `None` when another record exists
+    /// or the collection pass discarded the pending entry. No record identifies
+    /// the manifest of a failed record commit, which deletes the object and
+    /// then the pending entry. The manifest of a submission that ends before
+    /// its record stays until the collection pass.
+    async fn first_submission(
+        &self,
+        manifest: &Manifest,
+        now_ms: u64,
+    ) -> Result<Option<(Vec<u8>, DurableGroupRecord)>> {
+        let group_id = &manifest.group_id;
+        let manifest_id = ulid::Ulid::new().to_string();
+        let pending = self.namespace.pending_manifest(group_id, &manifest_id);
+        let marked = durable::encode(&DurablePendingManifest::Writing {
+            marked_at_ms: now_ms,
+        });
+        let entry = SettlementEffects::default().kv_put(pending.clone(), marked.clone());
+        self.queue.commit_effects(entry).await?;
+        let objects = self.memo_store.objects();
+        let path = manifest_path(objects, group_id, &manifest_id);
+        objects.put(&path, &durable::encode(manifest)).await?;
+        let key = self.namespace.group_record(group_id);
+        let record = DurableGroupRecord {
+            manifest_id: manifest_id.clone(),
+            terminal_at_ms: None,
         };
-        for submission in listed {
-            if Some(submission) != named {
-                self.memo_store.clear_submission(run_id, submission).await?;
+        let stored = durable::encode(&record);
+        let effects = SettlementEffects::default()
+            .kv_compare(KvCompare::absent(key.clone()))
+            .kv_compare(KvCompare::value(pending.clone(), marked.clone()))
+            .kv_delete(pending.clone())
+            .kv_put(key, stored.clone());
+        match self.queue.commit_effects(effects).await {
+            Ok(_) => Ok(Some((stored, record))),
+            Err(taquba::Error::KvCompareFailed { .. }) => {
+                objects.delete(&path).await?;
+                let entry = SettlementEffects::default()
+                    .kv_compare(KvCompare::value(pending.clone(), marked))
+                    .kv_delete(pending);
+                match self.queue.commit_effects(entry).await {
+                    Ok(_) | Err(taquba::Error::KvCompareFailed { .. }) => Ok(None),
+                    Err(err) => Err(err.into()),
+                }
             }
+            Err(err) => Err(err.into()),
         }
-        Ok(())
     }
 
-    /// Remove the state that `removal` read: the member records, and the
-    /// terminal record and the run KV entries of every run of every member of
-    /// the manifest, then the objects of every submission of those run ids that
-    /// no run record contains, and the manifest. A group without a manifest has
-    /// its member records removed and nothing else. The manifest stays until
-    /// the end, so a call that ends early leaves the run ids to a later call.
-    ///
-    /// A transaction removes the KV state of [`MEMBER_PAGE_SIZE`] members and
-    /// compares the record of each with the state that `removal` read. Returns
-    /// `false` without a further removal when a compare does not match.
-    async fn remove(&self, removal: Removal) -> Result<bool> {
-        let members: Vec<_> = removal.members.iter().collect();
-        for page in members.chunks(MEMBER_PAGE_SIZE) {
-            let compares: Vec<_> = page
-                .iter()
-                .map(|(key, member)| KvCompare {
-                    key: key.to_vec(),
-                    expected: member.stored.as_ref().map(|stored| stored.to_vec()),
-                })
-                .collect();
-            let mut deletes: Vec<_> = page
-                .iter()
-                .filter(|(_, member)| member.stored.is_some())
-                .map(|(key, _)| (*key).clone())
-                .collect();
-            for run_id in page
-                .iter()
-                .flat_map(|(_, member)| member.run_ids(&removal.group_id))
-            {
-                deletes.extend(run_swept_keys(self.queue.view(), &run_id).await?);
-                deletes.push(run_kv_key(&run_id));
-            }
-            let effects = SettlementEffects {
-                kv_compares: compares,
-                kv_deletes: deletes,
-                ..SettlementEffects::default()
-            };
+    /// Discard the pending manifest `manifest_id` of `group_id` whose entry
+    /// contains `marked`: rewrite the entry as discarding, which fails the
+    /// record commit of its submission, delete the manifest object, then delete
+    /// the entry. An entry that another call changed first stays to that call.
+    async fn discard_pending(
+        &self,
+        group_id: &RunId,
+        manifest_id: &str,
+        marked: Vec<u8>,
+    ) -> Result<()> {
+        let pending = self.namespace.pending_manifest(group_id, manifest_id);
+        let discarding = durable::encode(&DurablePendingManifest::Discarding);
+        if marked != discarding {
+            let effects = SettlementEffects::default()
+                .kv_compare(KvCompare::value(pending.clone(), marked))
+                .kv_put(pending.clone(), discarding);
             match self.queue.commit_effects(effects).await {
                 Ok(_) => {}
-                Err(taquba::Error::KvCompareFailed { .. }) => return Ok(false),
+                Err(taquba::Error::KvCompareFailed { .. }) => return Ok(()),
                 Err(err) => return Err(err.into()),
             }
         }
-        for member in removal.members.values() {
-            for run_id in member.run_ids(&removal.group_id) {
-                self.clear_stale_submissions(&run_id).await?;
+        let objects = self.memo_store.objects();
+        objects
+            .delete(&manifest_path(objects, group_id, manifest_id))
+            .await?;
+        let effects = SettlementEffects::default().kv_delete(pending);
+        self.queue.commit_effects(effects).await?;
+        Ok(())
+    }
+
+    /// The member record of `key` in the incarnation `manifest_id` of
+    /// `group_id`, when one exists.
+    pub(crate) async fn member(
+        &self,
+        group_id: &RunId,
+        manifest_id: &str,
+        key: &str,
+    ) -> Result<Option<DurableMember>> {
+        durable::kv_record(
+            self.queue.view(),
+            &self.namespace.group_member(group_id, manifest_id, key),
+        )
+        .await
+    }
+
+    /// Every member record of the incarnation `manifest_id` of `group_id`, in
+    /// key order.
+    pub(crate) async fn members(
+        &self,
+        group_id: &RunId,
+        manifest_id: &str,
+    ) -> Result<Vec<MemberState>> {
+        read_members(self.queue.view(), &self.namespace, group_id, manifest_id).await
+    }
+
+    /// Removes the state of `group_id`. Fails with [`Error::GroupActive`] when
+    /// a member is active at the commit of the removal. A group without a
+    /// record has its removed incarnations collected.
+    pub(crate) async fn forget(&self, group_id: &RunId) -> Result<()> {
+        loop {
+            let Some((stored, record)) = self.record(group_id).await? else {
+                self.collect_removed(group_id).await?;
+                return Ok(());
+            };
+            let count = self.namespace.group_count_name(group_id);
+            let removal = SettlementEffects::default().count_compare(count, 0);
+            match self.remove(group_id, stored, &record, removal).await {
+                Ok(()) => return Ok(()),
+                Err(Error::Queue(taquba::Error::CountCompareFailed { .. })) => {
+                    return Err(Error::GroupActive(group_id.clone()));
+                }
+                Err(Error::Queue(taquba::Error::KvCompareFailed { .. })) => {}
+                Err(err) => return Err(err),
             }
+        }
+    }
+
+    /// Remove the record `stored` of `group_id` under its compare and the
+    /// conditions of `effects`, in one transaction with the collection entry of
+    /// its incarnation, then collect the incarnation. A member enqueue that
+    /// read `stored` fails its compare after the removal.
+    async fn remove(
+        &self,
+        group_id: &RunId,
+        stored: Vec<u8>,
+        record: &DurableGroupRecord,
+        effects: SettlementEffects,
+    ) -> Result<()> {
+        let key = self.namespace.group_record(group_id);
+        let collection = self.namespace.collection(group_id, &record.manifest_id);
+        let effects = effects
+            .kv_compare(KvCompare::value(key.clone(), stored))
+            .kv_delete(key)
+            .kv_put(collection, Vec::new());
+        self.queue.commit_effects(effects).await?;
+        self.collect(group_id, &record.manifest_id).await
+    }
+
+    /// Mark the incarnation `manifest_id` of `group_id` as terminated at
+    /// `now_ms` with the terminal marker of `sweep`, when its record is not
+    /// marked and its count is zero. After a change of the record or with an
+    /// active member, the record stays as read.
+    pub(crate) async fn mark_terminated(
+        &self,
+        group_id: &RunId,
+        manifest_id: &str,
+        sweep: &Sweep,
+        now_ms: u64,
+    ) -> Result<()> {
+        let Some((stored, record)) = self.record(group_id).await? else {
+            return Ok(());
+        };
+        if record.manifest_id != manifest_id || record.terminal_at_ms.is_some() {
+            return Ok(());
+        }
+        let key = self.namespace.group_record(group_id);
+        let marked = DurableGroupRecord {
+            terminal_at_ms: Some(now_ms),
+            ..record
+        };
+        let effects = SettlementEffects::default()
+            .kv_compare(KvCompare::value(key.clone(), stored))
+            .count_compare(self.namespace.group_count_name(group_id), 0)
+            .kv_put(key, durable::encode(&marked));
+        match self
+            .queue
+            .commit_effects(sweep.mark(effects, group_id, now_ms))
+            .await
+        {
+            Ok(_)
+            | Err(taquba::Error::KvCompareFailed { .. })
+            | Err(taquba::Error::CountCompareFailed { .. }) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// The keys and values of the entries of `section`, or of the entries of
+    /// `group_id` within it.
+    async fn incarnation_entries(
+        &self,
+        section: Section,
+        group_id: Option<&RunId>,
+    ) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        let prefix = self.namespace.prefix(section);
+        let range = match group_id {
+            Some(group_id) => self.namespace.entries_of(section, group_id),
+            None => self.namespace.section_range(section),
+        };
+        Ok(self
+            .queue
+            .view()
+            .kv_entries(prefix, range, KvOrder::Ascending, MEMBER_PAGE_SIZE)
+            .try_collect()
+            .await?)
+    }
+
+    /// Collect each removed incarnation of `group_id` whose collection entry
+    /// remains.
+    async fn collect_removed(&self, group_id: &RunId) -> Result<()> {
+        for (key, _) in self
+            .incarnation_entries(Section::Collections, Some(group_id))
+            .await?
+        {
+            if let Some((group_id, manifest_id)) =
+                self.namespace.incarnation_of(Section::Collections, &key)
+            {
+                self.collect(&group_id, &manifest_id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The collection pass at `now_ms`: collect each removed incarnation of
+    /// every group, and discard each pending manifest older than
+    /// [`PENDING_MANIFEST_AGE`].
+    pub(crate) async fn collection_pass(&self, now_ms: u64) -> Result<()> {
+        for (key, _) in self.incarnation_entries(Section::Collections, None).await? {
+            if let Some((group_id, manifest_id)) =
+                self.namespace.incarnation_of(Section::Collections, &key)
+            {
+                self.collect(&group_id, &manifest_id).await?;
+            }
+        }
+        let age = PENDING_MANIFEST_AGE.as_millis() as u64;
+        for (key, marked) in self
+            .incarnation_entries(Section::PendingManifests, None)
+            .await?
+        {
+            let Some((group_id, manifest_id)) = self
+                .namespace
+                .incarnation_of(Section::PendingManifests, &key)
+            else {
+                continue;
+            };
+            let entry: Option<DurablePendingManifest> = durable::decode_or_absent(
+                &marked,
+                "pending manifest",
+                &format_args!("{group_id}/{manifest_id}"),
+            );
+            if let Some(DurablePendingManifest::Writing { marked_at_ms }) = entry
+                && marked_at_ms.saturating_add(age) > now_ms
+            {
+                continue;
+            }
+            self.discard_pending(&group_id, &manifest_id, marked.to_vec())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Delete the state of the removed incarnation `manifest_id` of `group_id`:
+    /// the run records, run KV entries and objects of every run of its members,
+    /// its member records, its manifest object and then its collection entry. A
+    /// run id of a member contains the incarnation, so the objects of every
+    /// submission of the run id belong to it. Each step repeats without harm.
+    async fn collect(&self, group_id: &RunId, manifest_id: &str) -> Result<()> {
+        let entries =
+            member_entries(self.queue.view(), &self.namespace, group_id, manifest_id).await?;
+        let run_ids: Vec<RunId> = entries
+            .iter()
+            .filter_map(|entry| Some((&entry.key, entry.record.as_ref()?)))
+            .flat_map(|(key, record)| {
+                (0..=rerun_of(&record.run_id))
+                    .map(move |rerun| member_run_id(group_id, manifest_id, key, rerun))
+            })
+            .collect();
+        for page in run_ids.chunks(MEMBER_PAGE_SIZE) {
+            let mut deletes = Vec::new();
+            for run_id in page {
+                deletes.extend(run_swept_keys(self.queue.view(), &self.namespace, run_id).await?);
+                deletes.push(self.namespace.run(run_id));
+            }
+            let effects = SettlementEffects::default().kv_deletes(deletes);
+            self.queue.commit_effects(effects).await?;
+        }
+        for run_id in &run_ids {
+            for submission in self.memo_store.submissions(run_id).await? {
+                self.memo_store.clear_submission(run_id, submission).await?;
+            }
+        }
+        let member_keys: Vec<Vec<u8>> = entries.into_iter().map(|entry| entry.kv_key).collect();
+        for page in member_keys.chunks(MEMBER_PAGE_SIZE) {
+            let effects = SettlementEffects::default().kv_deletes(page.to_vec());
+            self.queue.commit_effects(effects).await?;
         }
         let objects = self.memo_store.objects();
         objects
-            .delete(&manifest_path(objects, &removal.group_id))
+            .delete(&manifest_path(objects, group_id, manifest_id))
             .await?;
-        Ok(true)
-    }
-}
-
-/// One member of a [`Removal`].
-struct RemovedMember {
-    /// The member's key, for a member of the manifest.
-    key: Option<String>,
-    /// The stored bytes of the member record, `None` without a record.
-    stored: Option<Bytes>,
-    /// The decoded member record, `None` without a record or for a record that
-    /// fails to decode.
-    record: Option<DurableMember>,
-}
-
-impl RemovedMember {
-    /// The run ids of a member of the manifest of `group_id`, from run 0 to the
-    /// run that its record names.
-    fn run_ids(&self, group_id: &RunId) -> Vec<RunId> {
-        let Some(key) = &self.key else {
-            return Vec::new();
-        };
-        let last = self
-            .record
-            .as_ref()
-            .map_or(0, |record| rerun_of(&record.run_id));
-        (0..=last)
-            .map(|rerun| member_run_id(group_id, key, rerun))
-            .collect()
-    }
-}
-
-/// The state of a group that [`GroupStore::remove`] removes, with the KV key of
-/// each member record.
-struct Removal {
-    group_id: RunId,
-    members: BTreeMap<Vec<u8>, RemovedMember>,
-}
-
-impl Removal {
-    /// Whether `test` is true for the record of a member.
-    fn any_member(&self, test: impl Fn(&DurableMember) -> bool) -> bool {
-        self.members
-            .values()
-            .filter_map(|member| member.record.as_ref())
-            .any(test)
+        let effects = SettlementEffects::default()
+            .kv_delete(self.namespace.collection(group_id, manifest_id));
+        self.queue.commit_effects(effects).await?;
+        Ok(())
     }
 }
 
 impl Clearable for GroupStore {
     type Error = Error;
 
-    /// A member that is active, or that terminated after the marker, belongs to
-    /// a later submission of the group, whose marker [`RunGroup::results`]
-    /// writes.
+    /// A record without the terminal time of the marker belongs to a member
+    /// enqueue after the marking, or to a later marking with its own marker. A
+    /// group without a record has its removed incarnations collected.
     async fn clear(&self, group_id: &RunId, marked_at_ms: u64) -> Result<Cleared> {
-        let removal = self.removal(group_id).await?;
-        let superseded = removal.any_member(|member| {
-            member
-                .terminated
-                .as_ref()
-                .is_none_or(|termination| termination.terminated_at_ms > marked_at_ms)
-        });
-        if superseded || !self.remove(removal).await? {
-            return Ok(Cleared::Superseded);
-        }
-        Ok(Cleared::Removed {
+        let removed = Cleared::Removed {
             keys: Vec::new(),
             guard: None,
-        })
+        };
+        let Some((stored, record)) = self.record(group_id).await? else {
+            self.collect_removed(group_id).await?;
+            return Ok(removed);
+        };
+        if record.terminal_at_ms != Some(marked_at_ms) {
+            return Ok(Cleared::Superseded);
+        }
+        let effects = SettlementEffects::default();
+        match self.remove(group_id, stored, &record, effects).await {
+            Ok(()) => Ok(removed),
+            Err(Error::Queue(taquba::Error::KvCompareFailed { .. })) => Ok(Cleared::Superseded),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -487,13 +817,15 @@ impl Clearable for GroupStore {
 /// copies an `Arc` and the group id.
 ///
 /// The group's members are identified by key. A member's run id is derived from
-/// the group id, its key and its count of earlier runs, so the same input
-/// submitted to two groups runs twice. A second [`submit`](Self::submit) of the
-/// group runs every member that did not succeed again under a new run id, which
-/// does not share the state of the earlier run. The group's membership is a
-/// durable manifest, so [`results`](Self::results), [`status`](Self::status),
-/// [`cancel`](Self::cancel) and [`forget`](Self::forget) work after a restart
-/// and from any runtime over the same queue.
+/// the group's incarnation, its key and its count of earlier runs, so the same
+/// input submitted to two groups, or to a group again after a
+/// [`forget`](Self::forget), runs twice. A second [`submit`](Self::submit) of
+/// the group runs every member that did not succeed again under a new run id,
+/// which does not share the state of the earlier run. The group's membership is
+/// a durable manifest, so [`results`](Self::results), [`status`](Self::status),
+/// [`cancel`](Self::cancel) and [`forget`](Self::forget) work after a restart.
+/// The state of the group belongs to its runtime, and a runtime with another
+/// queue name does not read it.
 #[derive(Clone)]
 pub struct RunGroup {
     runtime: Arc<RuntimeCore>,
@@ -510,6 +842,13 @@ impl RunGroup {
         &self.id
     }
 
+    /// The reference of the group, which a run of any runtime on the same
+    /// [`Queue`] waits for with
+    /// [`StepOutcome::continue_on_group`](crate::StepOutcome::continue_on_group).
+    pub fn reference(&self) -> GroupRef {
+        GroupRef::new(self.core().namespace.queue().clone(), self.id.clone())
+    }
+
     fn core(&self) -> &RuntimeCore {
         &self.runtime
     }
@@ -518,18 +857,28 @@ impl RunGroup {
         &self.core().group_store
     }
 
-    /// The group's manifest, or [`Error::GroupNotFound`] when the manifest is
-    /// absent.
-    pub(crate) async fn manifest(&self) -> Result<Manifest> {
+    /// The group's incarnation, or [`Error::GroupNotFound`] without a record or
+    /// a manifest.
+    pub(crate) async fn incarnation(&self) -> Result<Incarnation> {
         self.store()
-            .read_manifest(&self.id)
+            .incarnation(&self.id)
             .await?
             .ok_or_else(|| Error::GroupNotFound(self.id.clone()))
     }
 
-    /// Every member record of the group, in key order.
+    /// The group's manifest, or [`Error::GroupNotFound`] when the manifest is
+    /// absent.
+    pub(crate) async fn manifest(&self) -> Result<Manifest> {
+        Ok(self.incarnation().await?.manifest)
+    }
+
+    /// Every member record of the group's incarnation in key order, empty for a
+    /// group without a record.
     pub(crate) async fn members(&self) -> Result<Vec<MemberState>> {
-        self.store().members(&self.id).await
+        match self.store().record(&self.id).await? {
+            Some((_, record)) => self.store().members(&self.id, &record.manifest_id).await,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Submit `members` as the group's members. The first submission writes the
@@ -542,7 +891,7 @@ impl RunGroup {
     /// with one key are rejected with [`Error::DuplicateMemberKey`]. `options`
     /// applies to every member, and the manifest stores the owner of the first
     /// submission. A submission that fails returns after the members submitted
-    /// so far.
+    /// so far, and a repeat of the call submits the rest.
     pub async fn submit(&self, members: Vec<GroupMember>, options: &RunOptions) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
         for member in &members {
@@ -555,14 +904,36 @@ impl RunGroup {
             members,
             owner: options.owner.as_ref().map(|owner| owner.run.clone()),
         };
-        match self.store().read_manifest(&self.id).await? {
-            Some(existing) if member_set(&existing.members) != member_set(&manifest.members) => {
-                return Err(Error::GroupMismatch(self.id.clone()));
+        loop {
+            let (stored, record) = match self.store().record(&self.id).await? {
+                None => {
+                    let now_ms = self.core().clock.now_ms();
+                    match self.store().first_submission(&manifest, now_ms).await? {
+                        Some(written) => written,
+                        None => continue,
+                    }
+                }
+                Some((stored, record)) => {
+                    let existing = self
+                        .store()
+                        .manifest(&self.id, &record.manifest_id)
+                        .await?
+                        .ok_or_else(|| Error::GroupNotFound(self.id.clone()))?;
+                    if member_set(&existing.members) != member_set(&manifest.members) {
+                        return Err(Error::GroupMismatch(self.id.clone()));
+                    }
+                    (stored, record)
+                }
+            };
+            let members = manifest.members.clone();
+            match self
+                .submit_members(&record, members, options, &stored)
+                .await
+            {
+                Err(err) if record_changed(&self.core().namespace, &self.id, &err) => {}
+                submitted => return submitted,
             }
-            Some(_) => {}
-            None => self.store().write_manifest(&manifest).await?,
         }
-        self.submit_members(manifest.members, options).await
     }
 
     /// Submit the members of the group's manifest whose last recorded
@@ -573,85 +944,166 @@ impl RunGroup {
     /// owner of a running step of the owner run in `options`, and a resume
     /// without it fails with [`Error::OwnerStepEnded`].
     pub async fn resume(&self, options: &RunOptions) -> Result<()> {
-        let manifest = self.manifest().await?;
-        // The stored owner does not have a step, so its submission fails.
-        let owner = options.owner.clone().or_else(|| {
-            manifest.owner.map(|run| Owner {
-                run,
-                queue: Some(self.core().queue.clone()),
-                step: None,
-            })
-        });
-        let options = RunOptions {
-            owner,
-            ..options.clone()
-        };
-        self.submit_members(manifest.members, &options).await
+        loop {
+            let Some((stored, record)) = self.store().record(&self.id).await? else {
+                return Err(Error::GroupNotFound(self.id.clone()));
+            };
+            let manifest = self
+                .store()
+                .manifest(&self.id, &record.manifest_id)
+                .await?
+                .ok_or_else(|| Error::GroupNotFound(self.id.clone()))?;
+            // The stored owner does not have a step, so its submission fails.
+            let owner = options.owner.clone().or_else(|| {
+                manifest.owner.map(|run| Owner {
+                    run,
+                    queue: Some(self.core().queue.clone()),
+                    step: None,
+                })
+            });
+            let options = RunOptions {
+                owner,
+                ..options.clone()
+            };
+            match self
+                .submit_members(&record, manifest.members, &options, &stored)
+                .await
+            {
+                Err(err) if record_changed(&self.core().namespace, &self.id, &err) => {}
+                resumed => return resumed,
+            }
+        }
     }
 
-    async fn submit_members(&self, members: Vec<GroupMember>, options: &RunOptions) -> Result<()> {
-        let records: HashMap<String, DurableMember> = self
-            .members()
-            .await?
-            .into_iter()
-            .map(|member| (member.key, member.record))
-            .collect();
-        let mut submissions = stream::iter(members.into_iter().filter_map(|member| {
-            let run_id = submission_run_id(&self.id, &member.key, records.get(&member.key))?;
-            Some((member, run_id))
-        }))
-        .map(|(member, run_id)| async move {
-            let membership = Membership {
-                group_id: self.id.clone(),
-                key: member.key,
+    /// Submit each of `members` without an active or a succeeded run in the
+    /// incarnation of `record`, under the record of the group as `stored`
+    /// contains it. After a marking, the first enqueue alone clears the
+    /// terminal time, and the other enqueues compare the cleared record.
+    async fn submit_members(
+        &self,
+        record: &DurableGroupRecord,
+        members: Vec<GroupMember>,
+        options: &RunOptions,
+        stored: &[u8],
+    ) -> Result<()> {
+        let manifest_id = &record.manifest_id;
+        let namespace = &self.core().namespace;
+        let mut entries: HashMap<String, MemberEntry> =
+            member_entries(self.core().queue.view(), namespace, &self.id, manifest_id)
+                .await?
+                .into_iter()
+                .map(|entry| (entry.key.clone(), entry))
+                .collect();
+        let mut runs = members.into_iter().filter_map(|member| {
+            let entry = entries.remove(&member.key);
+            let current = entry.as_ref().and_then(|entry| entry.record.as_ref());
+            let run_id = submission_run_id(&self.id, manifest_id, &member.key, current)?;
+            let key = namespace.group_member(&self.id, manifest_id, &member.key);
+            let compare = match entry {
+                Some(entry) => KvCompare::value(key, entry.stored.to_vec()),
+                None => KvCompare::absent(key),
             };
-            self.runtime
-                .submit_member(
-                    &membership,
-                    RunSpec {
-                        run_id,
-                        input: member.input,
-                        options: RunOptions {
-                            max_attempts_per_step: options
-                                .max_attempts_per_step
-                                .or(member.max_attempts),
-                            ..options.clone()
-                        },
-                        effects: SettlementEffects::default(),
-                    },
-                )
-                .await
-                .map(|_| ())
-        })
-        .buffer_unordered(SUBMIT_CONCURRENCY);
+            Some(MemberRun {
+                member,
+                run_id,
+                compare,
+            })
+        });
+        let mut stored = stored.to_vec();
+        if record.terminal_at_ms.is_some() {
+            let Some(run) = runs.next() else {
+                return Ok(());
+            };
+            let unmarked = durable::encode(&DurableGroupRecord {
+                terminal_at_ms: None,
+                ..record.clone()
+            });
+            self.submit_run(manifest_id, run, options, &stored, Some(&unmarked))
+                .await?;
+            stored = unmarked;
+        }
+        let stored = &stored;
+        let mut submissions = stream::iter(runs)
+            .map(|run| self.submit_run(manifest_id, run, options, stored, None))
+            .buffer_unordered(SUBMIT_CONCURRENCY);
         while submissions.try_next().await?.is_some() {}
+        Ok(())
+    }
+
+    /// Submit `run` in the incarnation `manifest_id`, with a compare of the
+    /// group record `stored`, a compare of the member record and the write of
+    /// `unmarked`.
+    async fn submit_run(
+        &self,
+        manifest_id: &str,
+        run: MemberRun,
+        options: &RunOptions,
+        stored: &[u8],
+        unmarked: Option<&[u8]>,
+    ) -> Result<()> {
+        let MemberRun {
+            member,
+            run_id,
+            compare,
+        } = run;
+        let membership = Membership {
+            group_id: self.id.clone(),
+            manifest_id: manifest_id.to_string(),
+            key: member.key,
+            record: Some(stored.to_vec()),
+            unmarked: unmarked.map(<[u8]>::to_vec),
+            member: Some(compare),
+        };
+        let spec = RunSpec {
+            run_id,
+            input: member.input,
+            options: RunOptions {
+                max_attempts_per_step: options.max_attempts_per_step.or(member.max_attempts),
+                ..options.clone()
+            },
+            effects: SettlementEffects::default(),
+        };
+        self.runtime.submit_member(&membership, spec).await?;
         Ok(())
     }
 
     /// The members of the manifest as each one terminates, in completion order.
     /// A member already terminated is yielded at once. Every member must be
-    /// submitted before the call. After the last member is yielded, the group's
-    /// terminal marker is written, and the group retention sweep counts the
-    /// window from it. A failed marker write is logged.
+    /// submitted before the call. After the last member is yielded without an
+    /// error, the record of the incarnation is marked as terminated while no
+    /// member is active and the record is not marked, and the group retention
+    /// sweep counts the window from the mark. A failed marking is logged.
     async fn terminations(&self) -> Result<impl Stream<Item = Result<MemberState>> + use<>> {
-        let manifest = self.manifest().await?;
+        let Incarnation {
+            manifest_id,
+            manifest,
+        } = self.incarnation().await?;
+        let failed = Arc::new(AtomicBool::new(false));
         let waits: FuturesUnordered<_> = manifest
             .members
             .into_iter()
             .map(|member| {
                 let group = self.clone();
+                let manifest_id = manifest_id.clone();
+                let failed = failed.clone();
                 async move {
-                    let record = group.wait_member(&member.key).await?;
+                    let record = group.wait_member(&manifest_id, &member.key).await;
+                    if record.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
                     Ok(MemberState {
                         key: member.key,
-                        record,
+                        record: record?,
                     })
                 }
             })
             .collect();
         let group = self.clone();
         let marker = stream::once(async move {
-            if let Err(err) = group.mark_terminated().await {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Err(err) = group.mark_terminated(&manifest_id).await {
                 warn!(group_id = %group.id, "group terminal marker write failed: {err}");
             }
         })
@@ -676,8 +1128,14 @@ impl RunGroup {
     /// group never submitted and [`Error::MemberNotFound`] for a key outside
     /// the group's manifest.
     pub async fn result(&self, key: &str) -> Result<MemberResult> {
-        let record = match self.wait_member(key).await {
-            Err(Error::MemberNotSubmitted { .. }) => return Err(self.missing_member(key).await),
+        let Incarnation {
+            manifest_id,
+            manifest,
+        } = self.incarnation().await?;
+        let record = match self.wait_member(&manifest_id, key).await {
+            Err(Error::MemberNotSubmitted { .. }) => {
+                return Err(self.missing_member(&manifest, key));
+            }
             record => record?,
         };
         self.member_result(MemberState {
@@ -687,15 +1145,10 @@ impl RunGroup {
         .await
     }
 
-    /// The error for the member `key` without a member record:
-    /// [`Error::GroupNotFound`] without a manifest, [`Error::MemberNotFound`]
-    /// for a key outside the manifest and [`Error::MemberNotSubmitted`]
-    /// otherwise.
-    async fn missing_member(&self, key: &str) -> Error {
-        let manifest = match self.manifest().await {
-            Ok(manifest) => manifest,
-            Err(err) => return err,
-        };
+    /// The error for the member `key` of `manifest` without a member record:
+    /// [`Error::MemberNotFound`] for a key outside the manifest and
+    /// [`Error::MemberNotSubmitted`] otherwise.
+    fn missing_member(&self, manifest: &Manifest, key: &str) -> Error {
         let id = self.id.clone();
         let key = key.to_string();
         if manifest.members.iter().any(|member| member.key == key) {
@@ -759,17 +1212,17 @@ impl RunGroup {
         Ok(cancelled)
     }
 
-    /// Wait until the member `key` terminates and return its record. Returns
-    /// [`Error::MemberNotSubmitted`] for a member of the manifest without a
-    /// record.
-    async fn wait_member(&self, key: &str) -> Result<DurableMember> {
+    /// Wait until the member `key` of the incarnation `manifest_id` terminates
+    /// and return its record. Returns [`Error::MemberNotSubmitted`] for a
+    /// member without a record.
+    async fn wait_member(&self, manifest_id: &str, key: &str) -> Result<DurableMember> {
         let member = |member: Option<DurableMember>| {
             member.ok_or_else(|| Error::MemberNotSubmitted {
                 group_id: self.id.clone(),
                 key: key.to_string(),
             })
         };
-        let record = member(self.store().member(&self.id, key).await?)?;
+        let record = member(self.store().member(&self.id, manifest_id, key).await?)?;
         if record.terminated.is_some() {
             return Ok(record);
         }
@@ -777,61 +1230,76 @@ impl RunGroup {
         self.core().wait_run(&run_id).await?;
         // The pointer and the member record change in one transaction, so the
         // record of a run without a pointer is terminated.
-        let record = member(self.store().member(&self.id, key).await?)?;
+        let record = member(self.store().member(&self.id, manifest_id, key).await?)?;
         if record.terminated.is_none() {
             return Err(Error::InconsistentRunState(run_id));
         }
         Ok(record)
     }
 
-    /// Write the group's terminal marker. No marker is written without
+    /// Mark the incarnation `manifest_id` of the group as terminated, with its
+    /// terminal marker, while no member is active. No marker is written without
     /// [`group_retention`](crate::WorkflowRuntimeBuilder::group_retention) on
     /// the builder.
-    async fn mark_terminated(&self) -> Result<()> {
+    async fn mark_terminated(&self, manifest_id: &str) -> Result<()> {
         let core = self.core();
-        if let Some(sweep) = &core.group_sweep {
-            let effects = sweep.mark(SettlementEffects::default(), &self.id, core.clock.now_ms());
-            core.queue.commit_effects(effects).await?;
+        match &core.group_sweep {
+            Some(sweep) => {
+                let now_ms = core.clock.now_ms();
+                self.store()
+                    .mark_terminated(&self.id, manifest_id, sweep, now_ms)
+                    .await
+            }
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Remove the group's state: its manifest, member records and the memo
     /// entries, result objects and terminal records of its members. A later
-    /// [`submit`](Self::submit) with the same id starts from nothing. Returns
-    /// [`Error::GroupActive`] and keeps the group's state for a group with an
-    /// active member. It returns the same error for a group whose member is
-    /// submitted before the removal commits. A transaction removes the records
-    /// of 1,000 members.
+    /// [`submit`](Self::submit) with the same id starts a new incarnation of
+    /// the group. Returns [`Error::GroupActive`] and keeps the group's state
+    /// for a group with an active member, also for a member submitted during
+    /// the call. The removal is one transaction, and a call that ends after it
+    /// leaves the deletion of the state to a repeat of the call or to the
+    /// collection pass of the runtime. A transaction deletes the records of
+    /// 1,000 members.
     pub async fn forget(&self) -> Result<()> {
         self.store().forget(&self.id).await
     }
 }
 
 impl RuntimeCore {
+    /// The collection loop of the groups: a pass when the worker starts, then
+    /// one every [`PENDING_MANIFEST_AGE`], until `stop` is cancelled. A failed
+    /// pass is logged, and the next pass retries.
+    pub(crate) async fn run_group_collection(&self, stop: CancellationToken) {
+        run_periodically(PENDING_MANIFEST_AGE, &stop, (), |()| async {
+            if let Err(err) = self.group_store.collection_pass(self.clock.now_ms()).await {
+                warn!("group collection pass failed: {err}");
+            }
+        })
+        .await;
+    }
+
     /// Build the effects that advance the run of `claimed` to a step that waits
-    /// for the count of the group `group_id` until `timeout` from now. The
-    /// group can belong to any runtime on the queue, and a group without a
-    /// member record is [`Error::GroupNotFound`].
+    /// for the count of `group` until `timeout` from now. The group can belong
+    /// to any runtime on the queue, and a group without a record is
+    /// [`Error::GroupNotFound`].
     pub(crate) async fn advance_on_group(
         &self,
         claimed: &ClaimedStep<'_>,
         payload: Vec<u8>,
-        group_id: &RunId,
+        group: &GroupRef,
         timeout: Duration,
     ) -> Result<SettlementEffects> {
-        let prefix = group_members_kv_prefix(group_id);
-        let members = self
-            .queue
-            .view()
-            .kv_scan(&prefix, .., KvOrder::Ascending, 1)
-            .await?;
-        if members.entries.is_empty() {
-            return Err(Error::GroupNotFound(group_id.clone()));
+        let namespace = group.namespace();
+        let record = namespace.group_record(group.id());
+        if self.queue.view().kv_get(&record).await?.is_none() {
+            return Err(Error::GroupNotFound(group.id().clone()));
         }
         let opts = StepEnqueueOpts {
             run_at: Some(self.run_at_after(timeout)),
-            wait: Some(StepWait::Count(group_count_name(group_id))),
+            wait: Some(StepWait::Count(namespace.group_count_name(group.id()))),
             ..claimed.next_step_opts()
         };
         Ok(self.advance(claimed, payload, opts))
@@ -860,15 +1328,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::keys::run_kv_entry_key;
     use crate::runner::{Step, StepError, StepOutcome, StepRunner};
     use crate::runtime::{RunSpec, WorkflowRuntime};
     use crate::terminal::{CancelOrigin, RunTermination};
+    use taquba::Clock;
     use taquba::object_store::ObjectStore;
     use taquba::object_store::memory::InMemory;
     use taquba::object_store::throttle::{ThrottleConfig, ThrottledStore};
 
-    use crate::test_util::{open_queue, open_queue_at, rid};
+    use crate::test_util::{ns, open_queue, open_queue_at, qn, rid};
     use crate::view::{RunState, StepRef};
 
     /// Continues once, then succeeds with the step number.
@@ -894,6 +1362,13 @@ mod tests {
         }
     }
 
+    /// The run id of run `rerun` of the member `key` of the incarnation of
+    /// `group`.
+    async fn member_run(group: &RunGroup, key: &str, rerun: u32) -> RunId {
+        let manifest_id = group.incarnation().await.unwrap().manifest_id;
+        member_run_id(group.id(), &manifest_id, key, rerun)
+    }
+
     /// Fails each run, and counts the runs.
     struct Failing(Arc<AtomicU32>);
 
@@ -909,7 +1384,10 @@ mod tests {
     #[test]
     fn rerun_of_reads_the_rerun_number_of_a_member_run_id() {
         for rerun in [0, 1, 12] {
-            assert_eq!(rerun_of(&member_run_id(&rid("g"), "a/b", rerun)), rerun);
+            assert_eq!(
+                rerun_of(&member_run_id(&rid("g"), "m", "a/b", rerun)),
+                rerun
+            );
         }
     }
 
@@ -941,8 +1419,8 @@ mod tests {
         worker.shutdown().await.unwrap();
 
         assert_eq!(runs.load(Ordering::SeqCst), 2);
-        assert_eq!(results[0].outcome.run_id, member_run_id(&rid("g"), "a", 0));
-        assert_eq!(results[1].outcome.run_id, member_run_id(&rid("g"), "a", 1));
+        assert_eq!(results[0].outcome.run_id, member_run(&group, "a", 0).await);
+        assert_eq!(results[1].outcome.run_id, member_run(&group, "a", 1).await);
         let termination = &results[1].outcome.termination;
         assert_eq!(termination.error.as_deref(), Some("run 1"));
     }
@@ -962,7 +1440,7 @@ mod tests {
         let pending = group.members().await.unwrap();
         assert_eq!(pending.len(), 2);
         assert!(pending.iter().all(|m| m.status().is_none()));
-        assert_eq!(pending[0].record.run_id, member_run_id(&rid("g"), "a", 0));
+        assert_eq!(pending[0].record.run_id, member_run(&group, "a", 0).await);
 
         assert!(matches!(
             group.submit(vec![member("a"), member("a")], &RunOptions::default()).await,
@@ -1014,7 +1492,7 @@ mod tests {
             .expect("result finished in time")
             .unwrap();
         assert_eq!(result.key, "b");
-        assert_eq!(result.outcome.run_id, member_run_id(&rid("g"), "b", 0));
+        assert_eq!(result.outcome.run_id, member_run(&group, "b", 0).await);
         assert_eq!(result.outcome.result.as_deref(), Some(b"1".as_slice()));
         worker.shutdown().await.unwrap();
 
@@ -1028,14 +1506,16 @@ mod tests {
         ));
         // A manifest written without its members, as a crash leaves it.
         let unsubmitted = runtime.group(rid("h"));
+        let manifest = Manifest {
+            group_id: rid("h"),
+            members: vec![member("a")],
+            owner: None,
+        };
         unsubmitted
             .store()
-            .write_manifest(&Manifest {
-                group_id: rid("h"),
-                members: vec![member("a")],
-                owner: None,
-            })
+            .first_submission(&manifest, 0)
             .await
+            .unwrap()
             .unwrap();
         assert!(matches!(
             unsubmitted.result("a").await,
@@ -1090,8 +1570,9 @@ mod tests {
         };
         let limit_of_run = |run| {
             let runtime = runtime.clone();
+            let group = group.clone();
             async move {
-                let run_id = member_run_id(&rid("g"), "a", run);
+                let run_id = member_run(&group, "a", run).await;
                 let (_, job) = runtime
                     .inner
                     .core
@@ -1129,7 +1610,7 @@ mod tests {
             .submit(vec![member("a")], &RunOptions::default())
             .await
             .unwrap();
-        let run_id = member_run_id(&rid("g"), "a", 0);
+        let run_id = member_run(&group, "a", 0).await;
         let job_id = runtime.status(&run_id).await.unwrap().unwrap().step.job_id;
         assert_eq!(group.cancel(None).await.unwrap(), 1);
         assert_eq!(group.cancel(None).await.unwrap(), 0, "no member is active");
@@ -1158,7 +1639,7 @@ mod tests {
             .unwrap();
         let members = group.members().await.unwrap();
         assert!(members[0].status().is_none());
-        let rerun_id = member_run_id(&rid("g"), "a", 1);
+        let rerun_id = member_run(&group, "a", 1).await;
         assert_eq!(members[0].record.run_id, rerun_id);
         let plain = runtime
             .submit(RunSpec {
@@ -1215,7 +1696,11 @@ mod tests {
         let reader = taquba::QueueReader::open(store.clone(), "test")
             .await
             .unwrap();
-        let view = crate::WorkflowView::new(reader.view().clone(), MemoStore::new(store, "memo"));
+        let view = crate::WorkflowView::new(
+            reader.view().clone(),
+            ns().queue().clone(),
+            MemoStore::new(store, "memo"),
+        );
         let status = view
             .group_status(&rid("g"))
             .await
@@ -1228,24 +1713,6 @@ mod tests {
             runtime.group(rid("unknown")).status().await,
             Err(Error::GroupNotFound(_))
         ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_removal_does_not_apply_after_a_later_submission() {
-        let (queue, store) = open_queue().await;
-        let runtime = WorkflowRuntime::builder(queue, store, TwoSteps)
-            .build()
-            .unwrap();
-        let group = runtime.group(rid("g"));
-        let options = RunOptions::default();
-        group.submit(vec![member("a")], &options).await.unwrap();
-        assert_eq!(group.cancel(None).await.unwrap(), 1);
-
-        // The submission commits between the read and the removal.
-        let removal = group.store().removal(&rid("g")).await.unwrap();
-        group.submit(vec![member("a")], &options).await.unwrap();
-        assert!(!group.store().remove(removal).await.unwrap());
-        assert_eq!(group.status().await.unwrap().pending, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1293,6 +1760,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn concurrent_submissions_of_a_marked_group_clear_its_mark_once() {
+        let (queue, store, clock) = open_queue_at(10_000).await;
+        let runtime = WorkflowRuntime::builder(queue, store, TwoSteps)
+            .group_retention(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let group = runtime.group(rid("g"));
+        let options = RunOptions::default();
+        let members = || vec![member("a"), member("b"), member("c")];
+        group.submit(members(), &options).await.unwrap();
+        assert_eq!(group.cancel(None).await.unwrap(), 3);
+        let results: Vec<MemberResult> =
+            group.results().await.unwrap().try_collect().await.unwrap();
+        assert_eq!(results.len(), 3);
+        let (_, record) = group.store().record(&rid("g")).await.unwrap().unwrap();
+        assert_eq!(record.terminal_at_ms, Some(10_000));
+
+        let (first, resumed, second) = tokio::join!(
+            group.submit(members(), &options),
+            group.resume(&options),
+            group.submit(members(), &options),
+        );
+
+        first.unwrap();
+        resumed.unwrap();
+        second.unwrap();
+        let (_, record) = group.store().record(&rid("g")).await.unwrap().unwrap();
+        assert_eq!(record.terminal_at_ms, None);
+        assert_eq!(group.status().await.unwrap().pending, 3);
+        assert!(matches!(group.forget().await, Err(Error::GroupActive(_))));
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(runtime.inner.core.sweep_once().await.unwrap(), 1);
+        assert_eq!(group.status().await.unwrap().pending, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_group_sweep_removes_the_records_of_every_run_of_a_member() {
         let (queue, store, clock) = open_queue_at(10_000).await;
         let runtime = WorkflowRuntime::builder(queue.clone(), store.clone(), TwoSteps)
@@ -1303,17 +1806,16 @@ mod tests {
         let memos = crate::memo::MemoStore::new(store, "workflow-steps-memo");
         // The second submission runs the cancelled member again under the next
         // run id.
-        let run_ids = [
-            member_run_id(&rid("g"), "a", 0),
-            member_run_id(&rid("g"), "a", 1),
-        ];
+        let mut run_ids = Vec::new();
         let mut submissions = Vec::new();
-        for run_id in &run_ids {
+        for rerun in 0..2 {
             group
                 .submit(vec![member("a")], &RunOptions::default())
                 .await
                 .unwrap();
             assert_eq!(group.cancel(None).await.unwrap(), 1);
+            run_ids.push(member_run(&group, "a", rerun).await);
+            let run_id = &run_ids[rerun as usize];
             let termination = runtime.inner.core.view.terminal_record(run_id).await;
             let submission = termination.unwrap().unwrap().submission_id;
             submissions.push(submission);
@@ -1321,7 +1823,7 @@ mod tests {
             memo.put("k", b"v").await.unwrap();
             queue
                 .commit_effects(
-                    SettlementEffects::default().kv_put(run_kv_entry_key(run_id, b"k"), "v"),
+                    SettlementEffects::default().kv_put(ns().run_kv_entry(run_id, b"k"), "v"),
                 )
                 .await
                 .unwrap();
@@ -1331,7 +1833,7 @@ mod tests {
             assert!(
                 queue
                     .view()
-                    .kv_get(&run_kv_key(run_id))
+                    .kv_get(&ns().run(run_id))
                     .await
                     .unwrap()
                     .is_some()
@@ -1362,7 +1864,7 @@ mod tests {
             assert!(
                 queue
                     .view()
-                    .kv_get(&run_kv_key(run_id))
+                    .kv_get(&ns().run(run_id))
                     .await
                     .unwrap()
                     .is_none(),
@@ -1373,7 +1875,7 @@ mod tests {
             assert!(
                 queue
                     .view()
-                    .kv_get(&run_kv_entry_key(run_id, b"k"))
+                    .kv_get(&ns().run_kv_entry(run_id, b"k"))
                     .await
                     .unwrap()
                     .is_none()
@@ -1386,35 +1888,325 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_memo_sweep_keeps_a_member_run_submitted_again_after_forget() {
+    async fn a_submission_after_forget_runs_its_members_under_new_run_ids() {
         let (queue, store, clock) = open_queue_at(10_000).await;
         let runtime = WorkflowRuntime::builder(queue, store, TwoSteps)
             .memo_retention(Duration::from_secs(60))
             .build()
             .unwrap();
         let group = runtime.group(rid("g"));
-        let run_id = member_run_id(&rid("g"), "a", 0);
         group
             .submit(vec![member("a")], &RunOptions::default())
             .await
             .unwrap();
+        let earlier = member_run(&group, "a", 0).await;
         assert_eq!(group.cancel(None).await.unwrap(), 1);
-        // The removal leaves the marker of the cancelled run, and the second
-        // submission reuses its run id.
+        // The removal leaves the marker of the cancelled run.
         group.forget().await.unwrap();
         clock.advance(Duration::from_secs(1));
         group
             .submit(vec![member("a")], &RunOptions::default())
             .await
             .unwrap();
+        let later = member_run(&group, "a", 0).await;
+        assert_ne!(later, earlier);
 
         clock.advance(Duration::from_secs(60));
         assert_eq!(runtime.inner.core.sweep_once().await.unwrap(), 1);
-        assert!(runtime.view().run_record(&run_id).await.unwrap().is_some());
+        assert!(runtime.view().run_record(&later).await.unwrap().is_some());
+    }
+
+    /// A runtime over a memo store whose delays a test sets, with the group `g`
+    /// of one member `a` submitted and cancelled `runs` times, and a run memo
+    /// of each run.
+    async fn forgettable_group(
+        runs: u32,
+    ) -> (
+        WorkflowRuntime<TwoSteps>,
+        RunGroup,
+        Arc<ThrottledStore<InMemory>>,
+        Vec<crate::memo::Memo>,
+    ) {
+        let memos = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let (queue, _store, _clock) = open_queue_at(10_000).await;
+        let objects: Arc<dyn ObjectStore> = memos.clone();
+        let runtime = WorkflowRuntime::builder(queue, objects, TwoSteps)
+            .build()
+            .unwrap();
+        let group = runtime.group(rid("g"));
+        let mut run_memos = Vec::new();
+        for rerun in 0..runs {
+            group
+                .submit(vec![member("a")], &RunOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(group.cancel(None).await.unwrap(), 1);
+            let run_id = member_run(&group, "a", rerun).await;
+            let core = &runtime.inner.core;
+            let termination = core.view.terminal_record(&run_id).await.unwrap().unwrap();
+            let memo = core
+                .memo_store
+                .new_run_memo(&run_id, termination.submission_id);
+            memo.put("k", b"v").await.unwrap();
+            run_memos.push(memo);
+        }
+        (runtime, group, memos, run_memos)
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_memo_sweep_keeps_a_member_run_submitted_again_during_its_pass() {
+    async fn a_member_enqueue_fails_once_its_member_record_changed_after_the_read() {
+        let (_runtime, group, _memos, _run_memos) = forgettable_group(1).await;
+        let manifest_id = group.incarnation().await.unwrap().manifest_id;
+        let (stored, _) = group.store().record(&rid("g")).await.unwrap().unwrap();
+        let key = ns().group_member(&rid("g"), &manifest_id, "a");
+        let read = group.core().queue.view().kv_get(&key).await.unwrap();
+        // Another submission runs the cancelled member again after the read.
+        group
+            .submit(vec![member("a")], &RunOptions::default())
+            .await
+            .unwrap();
+
+        let run = MemberRun {
+            member: member("a"),
+            run_id: member_run_id(&rid("g"), &manifest_id, "a", 5),
+            compare: KvCompare::value(key, read.unwrap().to_vec()),
+        };
+        let options = RunOptions::default();
+        let enqueued = group.submit_run(&manifest_id, run, &options, &stored, None);
+
+        let err = enqueued.await.unwrap_err();
+        assert!(record_changed(&ns(), &rid("g"), &err), "{err:?}");
+        let current = group.store().member(&rid("g"), &manifest_id, "a").await;
+        let rerun = member_run(&group, "a", 1).await;
+        assert_eq!(current.unwrap().unwrap().run_id, rerun);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_results_stream_with_a_member_not_submitted_does_not_mark_the_group() {
+        let (queue, store) = open_queue().await;
+        let runtime = WorkflowRuntime::builder(queue, store, TwoSteps)
+            .group_retention(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let group = runtime.group(rid("g"));
+        // A manifest written without its members, as a crash leaves it.
+        let manifest = Manifest {
+            group_id: rid("g"),
+            members: vec![member("a")],
+            owner: None,
+        };
+        group
+            .store()
+            .first_submission(&manifest, 0)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let results: Vec<Result<MemberResult>> = group.results().await.unwrap().collect().await;
+
+        assert!(matches!(
+            results[..],
+            [Err(Error::MemberNotSubmitted { .. })]
+        ));
+        let (_, record) = group.store().record(&rid("g")).await.unwrap().unwrap();
+        assert_eq!(record.terminal_at_ms, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_member_enqueue_after_the_removal_of_its_incarnation_fails() {
+        let (_runtime, group, _memos, _run_memos) = forgettable_group(1).await;
+        let incarnation = group.incarnation().await.unwrap();
+        let (stored, record) = group.store().record(&rid("g")).await.unwrap().unwrap();
+        group.forget().await.unwrap();
+
+        let options = RunOptions::default();
+        let members = incarnation.manifest.members;
+        let enqueued = group.submit_members(&record, members, &options, &stored);
+
+        let err = enqueued.await.unwrap_err();
+        assert!(record_changed(&ns(), &rid("g"), &err), "{err:?}");
+        assert!(group.members().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_results_stream_marks_a_group_only_without_an_active_member() {
+        let (queue, store, clock) = open_queue_at(10_000).await;
+        let runtime = WorkflowRuntime::builder(queue.clone(), store, TwoSteps)
+            .group_retention(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let group = runtime.group(rid("g"));
+        let core = &runtime.inner.core;
+        let options = RunOptions::default();
+        group
+            .submit(vec![member("a"), member("b")], &options)
+            .await
+            .unwrap();
+        let first_a = member_run(&group, "a", 0).await;
+        core.cancel_run(&first_a, None).await.unwrap();
+        let mut results = Box::pin(group.results().await.unwrap());
+        assert_eq!(results.next().await.unwrap().unwrap().key, "a");
+
+        // The rerun of `a` is active when the stream ends.
+        group.resume(&options).await.unwrap();
+        let first_b = member_run(&group, "b", 0).await;
+        core.cancel_run(&first_b, None).await.unwrap();
+        assert_eq!(results.next().await.unwrap().unwrap().key, "b");
+        assert!(results.next().await.is_none());
+        let (_, record) = group.store().record(&rid("g")).await.unwrap().unwrap();
+        assert_eq!(record.terminal_at_ms, None);
+
+        let rerun = member_run(&group, "a", 1).await;
+        core.cancel_run(&rerun, None).await.unwrap();
+        let again: Vec<MemberResult> = group.results().await.unwrap().try_collect().await.unwrap();
+        assert_eq!(again.len(), 2);
+        let (_, record) = group.store().record(&rid("g")).await.unwrap().unwrap();
+        assert_eq!(record.terminal_at_ms, Some(clock.now_ms()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_concurrent_forgets_of_a_group_both_remove_it() {
+        let (_runtime, group, _memos, run_memos) = forgettable_group(1).await;
+
+        let (first, second) = tokio::join!(group.forget(), group.forget());
+
+        first.unwrap();
+        second.unwrap();
+        assert!(run_memos[0].get("k").await.unwrap().is_none());
+        assert!(matches!(
+            group.manifest().await,
+            Err(Error::GroupNotFound(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forget_dropped_after_its_removal_completes_at_a_repeat_or_the_collection_pass() {
+        for repeat in [true, false] {
+            let (runtime, group, memos, run_memos) = forgettable_group(2).await;
+
+            // The first forget ends during the list of the objects of the runs,
+            // after the commit of its removal.
+            memos.config_mut(|config| config.wait_list_per_call = Duration::from_secs(10));
+            let first = tokio::time::timeout(Duration::from_secs(1), group.forget()).await;
+            assert!(first.is_err());
+            memos.config_mut(|config| config.wait_list_per_call = Duration::ZERO);
+            let core = &runtime.inner.core;
+            if repeat {
+                group.forget().await.unwrap();
+            } else {
+                let now_ms = core.clock.now_ms();
+                core.group_store.collection_pass(now_ms).await.unwrap();
+            }
+
+            for memo in &run_memos {
+                assert!(memo.get("k").await.unwrap().is_none());
+            }
+            let objects = core.memo_store.objects();
+            let mut listing = objects.list(&manifests_prefix(objects, &rid("g")));
+            assert!(listing.next().await.is_none(), "a manifest object remains");
+            let collections = core
+                .group_store
+                .incarnation_entries(Section::Collections, None);
+            assert!(collections.await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_first_submissions_with_other_members_leave_one_manifest() {
+        let (queue, store) = open_queue().await;
+        let runtime = WorkflowRuntime::builder(queue, store, TwoSteps)
+            .build()
+            .unwrap();
+        let group = runtime.group(rid("g"));
+        let options = RunOptions::default();
+
+        let (first, second) = tokio::join!(
+            group.submit(vec![member("a")], &options),
+            group.submit(vec![member("b")], &options),
+        );
+
+        let (won, lost) = match (&first, &second) {
+            (Ok(()), Err(lost)) => ("a", lost),
+            (Err(lost), Ok(())) => ("b", lost),
+            outcomes => panic!("one submission must win: {outcomes:?}"),
+        };
+        assert!(matches!(lost, Error::GroupMismatch(_)), "{lost:?}");
+        assert_eq!(group.manifest().await.unwrap().members, [member(won)]);
+        let objects = runtime.inner.core.memo_store.objects();
+        let listing = objects.list(&manifests_prefix(objects, &rid("g")));
+        assert_eq!(listing.count().await, 1, "one manifest object");
+        let store = &runtime.inner.core.group_store;
+        let pending = store.incarnation_entries(Section::PendingManifests, None);
+        assert!(pending.await.unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_collection_pass_discards_the_manifest_of_a_submission_ended_before_its_record() {
+        let (queue, store, clock) = open_queue_at(10_000).await;
+        let runtime = WorkflowRuntime::builder(queue.clone(), store, TwoSteps)
+            .build()
+            .unwrap();
+        let core = &runtime.inner.core;
+        let objects = core.memo_store.objects();
+        // The submission wrote its pending entry and its manifest object, and
+        // ended before the record commit.
+        let path = manifest_path(objects, &rid("g"), "01ENDED0000000000000000000");
+        objects.put(&path, b"manifest").await.unwrap();
+        let marked = DurablePendingManifest::Writing {
+            marked_at_ms: 10_000,
+        };
+        let entry = ns().pending_manifest(&rid("g"), "01ENDED0000000000000000000");
+        queue
+            .kv_put(&entry, &durable::encode(&marked))
+            .await
+            .unwrap();
+        // A discard that ended before the delete of its entry, and an entry
+        // that fails to decode, both go at the next pass.
+        let mut immediate = Vec::new();
+        for (group_id, value) in [
+            ("h", durable::encode(&DurablePendingManifest::Discarding)),
+            ("i", b"not a pending entry".to_vec()),
+        ] {
+            let path = manifest_path(objects, &rid(group_id), "01ENDED0000000000000000000");
+            objects.put(&path, b"manifest").await.unwrap();
+            let entry = ns().pending_manifest(&rid(group_id), "01ENDED0000000000000000000");
+            queue.kv_put(&entry, &value).await.unwrap();
+            immediate.push((path, entry));
+        }
+
+        let age = PENDING_MANIFEST_AGE - Duration::from_millis(1);
+        clock.advance(age);
+        core.group_store
+            .collection_pass(clock.now_ms())
+            .await
+            .unwrap();
+        assert!(objects.get(&path).await.unwrap().is_some());
+        for (path, entry) in &immediate {
+            assert!(objects.get(path).await.unwrap().is_none());
+            assert!(queue.view().kv_get(entry).await.unwrap().is_none());
+        }
+        clock.advance(Duration::from_millis(1));
+        core.group_store
+            .collection_pass(clock.now_ms())
+            .await
+            .unwrap();
+
+        assert!(objects.get(&path).await.unwrap().is_none());
+        assert!(queue.view().kv_get(&entry).await.unwrap().is_none());
+        // A later submission of the group starts it.
+        let group = runtime.group(rid("g"));
+        group
+            .submit(vec![member("a")], &RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(group.manifest().await.unwrap().members, [member("a")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_submission_whose_pending_entry_was_discarded_deletes_its_manifest() {
         let memos = Arc::new(ThrottledStore::new(
             InMemory::new(),
             ThrottleConfig::default(),
@@ -1422,132 +2214,43 @@ mod tests {
         let (queue, _store, clock) = open_queue_at(10_000).await;
         let objects: Arc<dyn ObjectStore> = memos.clone();
         let runtime = WorkflowRuntime::builder(queue, objects, TwoSteps)
-            .memo_retention(Duration::from_secs(60))
             .build()
             .unwrap();
         let group = runtime.group(rid("g"));
-        let run_id = member_run_id(&rid("g"), "a", 0);
-        group
-            .submit(vec![member("a")], &RunOptions::default())
-            .await
-            .unwrap();
-        assert_eq!(group.cancel(None).await.unwrap(), 1);
-        let core = &runtime.inner.core;
-        clock.advance(Duration::from_secs(60));
-
-        // The first list of the sweep takes ten seconds, and the second
-        // submission commits during it, with lists that return at once.
-        memos.config_mut(|config| config.wait_list_per_call = Duration::from_secs(10));
-        let resubmission = async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            memos.config_mut(|config| config.wait_list_per_call = Duration::ZERO);
-            group.forget().await.unwrap();
-            group
-                .submit(vec![member("a")], &RunOptions::default())
-                .await
-                .unwrap();
-            // The result of the new run, as its termination writes it.
-            let new = core.view.run_record(&run_id).await.unwrap().unwrap();
-            let job_id = core.current_step(&run_id).await.unwrap().job_id;
-            core.memo_store
-                .put_result(&run_id, new.submission_id, &job_id, 1, b"new")
-                .await
-                .unwrap();
-            (new.submission_id, job_id)
+        let core = runtime.inner.core.clone();
+        // The put of the manifest outlasts the collection pass, which reads the
+        // queue's clock.
+        let slow_put = Duration::from_secs(1);
+        memos.config_mut(|config| config.wait_put_per_call = slow_put);
+        let submitting = {
+            let group = group.clone();
+            tokio::spawn(async move {
+                group
+                    .submit(vec![member("a")], &RunOptions::default())
+                    .await
+            })
         };
-        let (swept, (submission, job_id)) = tokio::join!(core.sweep_once(), resubmission);
-        swept.unwrap();
-        assert!(runtime.view().run_record(&run_id).await.unwrap().is_some());
-        let memos = &core.memo_store;
-        let result = memos.get_result(&run_id, submission, &job_id, 1).await;
-        assert_eq!(result.unwrap().as_deref(), Some(&b"new"[..]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_forget_of_a_group_keeps_a_member_run_submitted_again_during_it() {
-        let memos = Arc::new(ThrottledStore::new(
-            InMemory::new(),
-            ThrottleConfig::default(),
-        ));
-        let (queue, _store, _clock) = open_queue_at(10_000).await;
-        let objects: Arc<dyn ObjectStore> = memos.clone();
-        let runtime = WorkflowRuntime::builder(queue, objects, TwoSteps)
-            .build()
-            .unwrap();
-        let group = runtime.group(rid("g"));
-        let run_id = member_run_id(&rid("g"), "a", 0);
-        group
-            .submit(vec![member("a")], &RunOptions::default())
-            .await
-            .unwrap();
-        assert_eq!(group.cancel(None).await.unwrap(), 1);
-
-        // The first list of the forget takes ten seconds, after its removal of
-        // the records, and the second submission commits during it.
-        memos.config_mut(|config| config.wait_list_per_call = Duration::from_secs(10));
-        let core = &runtime.inner.core;
-        let resubmission = async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            memos.config_mut(|config| config.wait_list_per_call = Duration::ZERO);
-            group
-                .submit(vec![member("a")], &RunOptions::default())
-                .await
-                .unwrap();
-            // The result of the new run, as its termination writes it.
-            let new = core.view.run_record(&run_id).await.unwrap().unwrap();
-            let job_id = core.current_step(&run_id).await.unwrap().job_id;
-            core.memo_store
-                .put_result(&run_id, new.submission_id, &job_id, 1, b"new")
-                .await
-                .unwrap();
-            (new.submission_id, job_id)
+        let pending = || {
+            core.group_store
+                .incarnation_entries(Section::PendingManifests, None)
         };
-        let (forgotten, (submission, job_id)) = tokio::join!(group.forget(), resubmission);
-        forgotten.unwrap();
-
-        let result = core.memo_store.get_result(&run_id, submission, &job_id, 1);
-        assert_eq!(result.await.unwrap().as_deref(), Some(&b"new"[..]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_forget_after_an_interrupted_forget_removes_the_objects_of_its_runs() {
-        let memos = Arc::new(ThrottledStore::new(
-            InMemory::new(),
-            ThrottleConfig::default(),
-        ));
-        let (queue, _store, _clock) = open_queue_at(10_000).await;
-        let objects: Arc<dyn ObjectStore> = memos.clone();
-        let runtime = WorkflowRuntime::builder(queue, objects, TwoSteps)
-            .build()
-            .unwrap();
-        let group = runtime.group(rid("g"));
-        let run_id = member_run_id(&rid("g"), "a", 0);
-        group
-            .submit(vec![member("a")], &RunOptions::default())
+        while pending().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        clock.advance(PENDING_MANIFEST_AGE);
+        core.group_store
+            .collection_pass(clock.now_ms())
             .await
             .unwrap();
-        assert_eq!(group.cancel(None).await.unwrap(), 1);
-        let core = &runtime.inner.core;
-        let termination = core.view.terminal_record(&run_id).await.unwrap().unwrap();
-        let memo = core
-            .memo_store
-            .new_run_memo(&run_id, termination.submission_id);
-        memo.put("k", b"v").await.unwrap();
+        assert!(pending().await.unwrap().is_empty());
+        tokio::time::sleep(slow_put).await;
+        memos.config_mut(|config| config.wait_put_per_call = Duration::ZERO);
 
-        // The first forget ends during the list that follows its removal of the
-        // records.
-        memos.config_mut(|config| config.wait_list_per_call = Duration::from_secs(10));
-        let first = tokio::time::timeout(Duration::from_secs(1), group.forget()).await;
-        assert!(first.is_err());
-        assert!(core.view.terminal_record(&run_id).await.unwrap().is_none());
-        memos.config_mut(|config| config.wait_list_per_call = Duration::ZERO);
-        group.forget().await.unwrap();
+        submitting.await.unwrap().unwrap();
 
-        assert!(memo.get("k").await.unwrap().is_none());
-        assert!(matches!(
-            group.manifest().await,
-            Err(Error::GroupNotFound(_))
-        ));
+        let objects = core.memo_store.objects();
+        let listing = objects.list(&manifests_prefix(objects, &rid("g")));
+        assert_eq!(listing.count().await, 1, "one manifest object");
     }
 
     /// Submits any `members` as the group `g` of `members_runtime` and
@@ -1575,7 +2278,9 @@ mod tests {
             }
             Ok(StepOutcome::continue_on_group(
                 Vec::new(),
-                self.group_id.clone(),
+                self.members_runtime
+                    .group(self.group_id.clone())
+                    .reference(),
                 Duration::from_secs(3_600),
             ))
         }
@@ -1592,7 +2297,7 @@ mod tests {
         group_id: &str,
     ) -> (WorkflowRuntime<R>, WorkflowRuntime<WaitsForGroup<R>>) {
         let members_runtime = WorkflowRuntime::builder(queue.clone(), store.clone(), runner)
-            .queue_name("members")
+            .queue_name(qn("members"))
             .build()
             .unwrap();
         let runner = WaitsForGroup {
@@ -1601,7 +2306,7 @@ mod tests {
             group_id: rid(group_id),
         };
         let waiting = WorkflowRuntime::builder(queue, store, runner)
-            .queue_name("waiting")
+            .queue_name(qn("waiting"))
             .build()
             .unwrap();
         waiting
@@ -1634,7 +2339,11 @@ mod tests {
     }
 
     fn waits_for_g(state: &RunState) -> bool {
-        matches!(state, RunState::WaitingForGroup { group_id, .. } if group_id == "g")
+        matches!(
+            state,
+            RunState::WaitingForGroup { group, .. }
+                if *group.id() == "g" && group.queue().as_str() == "members"
+        )
     }
 
     #[tokio::test(start_paused = true)]
@@ -1745,7 +2454,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_step_that_continues_on_a_group_without_a_member_fails_the_run() {
+    async fn a_step_that_continues_on_a_group_without_a_record_fails_the_run() {
         let (queue, store) = open_queue().await;
         let (_, waiting) = waiting_runtimes(queue, store, TwoSteps, Vec::new(), "unknown").await;
         let worker = waiting.spawn(std::future::pending::<()>());

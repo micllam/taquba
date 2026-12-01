@@ -306,7 +306,7 @@ async fn a_succeeded_terminal_record_without_a_result_reference_is_inconsistent(
     };
     let record = durable::encode(&DurableRun::Terminated(termination));
     queue
-        .commit_effects(SettlementEffects::default().kv_put(run_kv_key(&rid("old")), record))
+        .commit_effects(SettlementEffects::default().kv_put(ns().run(&rid("old")), record))
         .await
         .unwrap();
     assert!(matches!(
@@ -323,9 +323,11 @@ async fn a_member_record_is_rewritten_only_by_the_terminating_settlement() {
 
     impl StepRunner for RecordReadingRunner {
         async fn run_step(&self, step: &Step) -> std::result::Result<StepOutcome, StepError> {
+            let group = step.kv.get(&ns().group_record(&rid("g"))).await?;
+            let group: crate::durable::DurableGroupRecord = durable::decode(&group.unwrap())?;
             let record = step
                 .kv
-                .get(&group_member_kv_key(&rid("g"), "m"))
+                .get(&ns().group_member(&rid("g"), &group.manifest_id, "m"))
                 .await?
                 .expect("the member record is written with the submission");
             let member: DurableMember = durable::decode(&record).unwrap();
@@ -365,7 +367,13 @@ async fn a_member_record_is_rewritten_only_by_the_terminating_settlement() {
         )
         .await
         .unwrap();
-    let member = crate::group::member_run_id(&rid("g"), "m", 0);
+    let manifest_id = runtime
+        .group(rid("g"))
+        .incarnation()
+        .await
+        .unwrap()
+        .manifest_id;
+    let member = crate::group::member_run_id(&rid("g"), &manifest_id, "m", 0);
     let outcome = wait_for(&runtime, &member).await;
     assert_eq!(outcome.termination.status, TerminalStatus::Failed);
     for _ in 0..200 {

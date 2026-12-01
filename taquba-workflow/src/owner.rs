@@ -20,7 +20,7 @@ use std::sync::Arc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use taquba::{
-    ClaimFence, EnqueueOptions, EnqueueRequest, JobRecord, KvCompare, KvOrder, Queue,
+    ClaimFence, EnqueueOptions, EnqueueRequest, JobRecord, KvCompare, KvOrder, Queue, QueueName,
     SettlementEffects, WorkerError,
 };
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
@@ -28,9 +28,7 @@ use tracing::warn;
 
 use crate::durable::{self, Submission};
 use crate::error::{Error, Result, worker_error};
-use crate::keys::{
-    OWNED_KV_PREFIX, RunId, owned_run_kv_key, owned_runs_range, owner_queues_kv_key,
-};
+use crate::keys::{Namespace, RunId, Section};
 use crate::runtime::RuntimeCore;
 use crate::terminal::CancelOrigin;
 
@@ -82,19 +80,20 @@ impl fmt::Display for SubmissionId {
     }
 }
 
-/// An owner run as the index, the headers and a group's manifest store it: its
-/// run id and submission id.
+/// An owner run as the index, the headers and a group's manifest store it: the
+/// step queue of its runtime, its run id and its submission id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OwnerRef {
+    pub(crate) queue: QueueName,
     pub(crate) run_id: RunId,
     pub(crate) submission_id: SubmissionId,
 }
 
 impl OwnerRef {
-    /// The value of [`HEADER_OWNER`] and [`HEADER_OWNED`]: `{run_id}:{ulid}`. A
-    /// run id does not contain `:`.
+    /// The value of [`HEADER_OWNER`] and [`HEADER_OWNED`]:
+    /// `{queue}:{run_id}:{ulid}`. A queue name and a run id do not contain `:`.
     pub(crate) fn header_value(&self) -> String {
-        format!("{}:{}", self.run_id, self.submission_id)
+        format!("{}:{}:{}", self.queue, self.run_id, self.submission_id)
     }
 
     /// The owner of a header value from [`Self::header_value`].
@@ -103,11 +102,22 @@ impl OwnerRef {
             header: HEADER_OWNER,
             value: value.to_string(),
         };
-        let (run_id, submission_id) = value.split_once(':').ok_or_else(invalid)?;
+        let mut parts = value.split(':');
+        let (Some(queue), Some(run_id), Some(submission_id), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid());
+        };
         Ok(Self {
+            queue: QueueName::new(queue).map_err(|_| invalid())?,
             run_id: RunId::new(run_id)?,
             submission_id: SubmissionId::parse(submission_id).ok_or_else(invalid)?,
         })
+    }
+
+    /// The namespace of the owner's runtime.
+    pub(crate) fn namespace(&self) -> Namespace {
+        Namespace::new(self.queue.clone())
     }
 
     /// The dedup key of the cancel job of this owner on a queue.
@@ -172,9 +182,11 @@ impl OwnerStep {
 }
 
 impl Submission {
-    /// The run `run_id` of this submission as an owner.
-    pub(crate) fn owner(&self, run_id: &RunId) -> OwnerRef {
+    /// The run `run_id` of this submission as an owner, on the runtime with the
+    /// step queue `queue`.
+    pub(crate) fn owner(&self, queue: &QueueName, run_id: &RunId) -> OwnerRef {
         OwnerRef {
+            queue: queue.clone(),
             run_id: run_id.clone(),
             submission_id: self.submission_id,
         }
@@ -191,7 +203,7 @@ impl RuntimeCore {
     /// The queues with owned runs of `owner`, and the stored value of their
     /// key.
     async fn read_owned_queues(&self, owner: &OwnerRef) -> Result<(Vec<String>, KvCompare)> {
-        let key = owner_queues_kv_key(owner);
+        let key = owner.namespace().owner_queues(owner);
         Ok(match self.queue.view().kv_get(&key).await? {
             Some(stored) => (durable::decode(&stored)?, KvCompare::value(key, stored)),
             None => (Vec::new(), KvCompare::absent(key)),
@@ -262,14 +274,14 @@ impl RuntimeCore {
             .step
             .as_ref()
             .ok_or_else(|| Error::OwnerStepEnded(owner.run.run_id.clone()))?;
-        let mut effects = effects.claim_fence(step.fence.clone()).kv_put(
-            owned_run_kv_key(&owner.run, &self.queue_name, run_id),
-            Vec::new(),
-        );
+        let mut effects = effects
+            .claim_fence(step.fence.clone())
+            .kv_put(self.namespace.owned_run(&owner.run, run_id), Vec::new());
         let (mut queues, compare) = self.read_owned_queues(&owner.run).await?;
-        if !queues.contains(&self.queue_name) {
+        let queue = self.namespace.queue().as_str();
+        if !queues.iter().any(|owned| owned == queue) {
             let key = compare.key.clone();
-            queues.push(self.queue_name.clone());
+            queues.push(queue.to_string());
             effects = effects
                 .kv_compare(compare)
                 .kv_put(key, durable::encode(&queues));
@@ -291,8 +303,8 @@ impl RuntimeCore {
             .queue
             .view()
             .kv_entries(
-                OWNED_KV_PREFIX,
-                owned_runs_range(&owner, &self.queue_name),
+                self.namespace.prefix(Section::Owned),
+                self.namespace.owned_runs(&owner),
                 KvOrder::Ascending,
                 OWNED_PAGE_SIZE,
             )
@@ -344,8 +356,24 @@ mod tests {
     use crate::runner::{Delivery, Step, StepError, StepOutcome, StepRunner};
     use crate::runtime::{RunOptions, RunSpec, WorkflowRuntime};
     use crate::terminal::TerminalStatus;
-    use crate::test_util::{open_queue_at, rid};
+    use crate::test_util::{open_queue_at, qn, rid};
     use crate::view::RunState;
+
+    /// The index entries of the runs of the `members` runtime owned by `owner`.
+    async fn owned_entries(queue: &Queue, owner: &Owner) -> Vec<(Vec<u8>, bytes::Bytes)> {
+        let members = Namespace::new(qn("members"));
+        queue
+            .view()
+            .kv_entries(
+                members.prefix(Section::Owned),
+                members.owned_runs(&owner.run),
+                KvOrder::Ascending,
+                OWNED_PAGE_SIZE,
+            )
+            .try_collect()
+            .await
+            .unwrap()
+    }
 
     /// Continues each step to a step that waits an hour for a signal.
     struct Waits;
@@ -422,7 +450,11 @@ mod tests {
             let hour = Duration::from_secs(3_600);
             Ok(match self.end {
                 End::Succeed => StepOutcome::Succeed { result: Vec::new() },
-                End::WaitForGroup => StepOutcome::continue_on_group(Vec::new(), rid("g"), hour),
+                End::WaitForGroup => StepOutcome::continue_on_group(
+                    Vec::new(),
+                    self.members.group(rid("g")).reference(),
+                    hour,
+                ),
                 End::Wait => StepOutcome::continue_after(Vec::new(), hour),
             })
         }
@@ -430,7 +462,7 @@ mod tests {
 
     fn members_runtime(queue: &Arc<Queue>, store: &Arc<dyn ObjectStore>) -> WorkflowRuntime<Waits> {
         WorkflowRuntime::builder(queue.clone(), store.clone(), Waits)
-            .queue_name("members")
+            .queue_name(qn("members"))
             .poll_interval(Duration::from_millis(10))
             .build()
             .unwrap()
@@ -453,7 +485,7 @@ mod tests {
             kept: kept.clone(),
         };
         let owners = WorkflowRuntime::builder(queue.clone(), store.clone(), runner)
-            .queue_name("owners")
+            .queue_name(qn("owners"))
             .poll_interval(Duration::from_millis(10))
             .memo_retention(Duration::from_secs(60))
             .build()
@@ -520,18 +552,10 @@ mod tests {
             assert_eq!(termination.cancelled_by, Some(CancelOrigin::Owner));
         }
         let owner = kept.lock().unwrap().clone().unwrap();
-        let entries: Vec<_> = queue
-            .view()
-            .kv_entries(
-                OWNED_KV_PREFIX,
-                owned_runs_range(&owner.run, "members"),
-                KvOrder::Ascending,
-                OWNED_PAGE_SIZE,
-            )
-            .try_collect()
-            .await
-            .unwrap();
-        assert!(entries.is_empty(), "each member deleted its index entry");
+        assert!(
+            owned_entries(&queue, &owner).await.is_empty(),
+            "each member deleted its index entry"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -567,18 +591,7 @@ mod tests {
         );
         // Step 1 deletes the index entry only with the owner of its header.
         let owner = kept.lock().unwrap().clone().unwrap();
-        let entries: Vec<_> = queue
-            .view()
-            .kv_entries(
-                OWNED_KV_PREFIX,
-                owned_runs_range(&owner.run, "members"),
-                KvOrder::Ascending,
-                OWNED_PAGE_SIZE,
-            )
-            .try_collect()
-            .await
-            .unwrap();
-        assert!(entries.is_empty());
+        assert!(owned_entries(&queue, &owner).await.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -610,7 +623,7 @@ mod tests {
         clock.advance(Duration::from_secs(60));
         assert_eq!(owners.inner.core.sweep_once().await.unwrap(), 1);
         let owner = kept.lock().unwrap().clone().unwrap();
-        let queues_key = owner_queues_kv_key(&owner.run);
+        let queues_key = owner.run.namespace().owner_queues(&owner.run);
         assert!(queue.view().kv_get(&queues_key).await.unwrap().is_none());
     }
 
@@ -668,6 +681,7 @@ mod tests {
             .unwrap();
         let owner = Owner {
             run: OwnerRef {
+                queue: qn("owners"),
                 run_id: rid("owner"),
                 submission_id: SubmissionId::detached(),
             },
@@ -700,6 +714,7 @@ mod tests {
         // The cancel job of an earlier submission of the owner's run id.
         let earlier = OwnedQueues {
             owner: OwnerRef {
+                queue: qn("owners"),
                 run_id: owner_id,
                 submission_id: SubmissionId::of_job(&queue.next_job_id()),
             },

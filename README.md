@@ -140,8 +140,8 @@ The crates share a `taquba` queue that the application opens.
 ## Stability
 
 The crates are pre-1.0. A minor release can break the Rust API and the on-disk
-format, whereas a patch release preserves both. An upgrade to a new minor
-version requires a drained queue or an empty store.
+format, whereas a patch release preserves both. The CHANGELOG of each crate
+states what an upgrade to a new minor version requires, such as a new store.
 
 <!-- vale off -->
 

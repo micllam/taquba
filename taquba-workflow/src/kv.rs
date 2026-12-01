@@ -5,10 +5,7 @@ use futures_util::TryStreamExt;
 use taquba::{KvOrder, Queue, QueueView};
 
 use crate::error::Result;
-use crate::keys::{
-    OWNER_QUEUES_KV_PREFIX, RUN_KV_ENTRY_PREFIX, RunId, owner_queues_range, run_kv_entries_range,
-    run_kv_entry_key,
-};
+use crate::keys::{Namespace, RunId, Section};
 
 /// Read access to Taquba's caller KV namespace and to the run KV space of the
 /// delivery's run during a step.
@@ -32,7 +29,7 @@ use crate::keys::{
 /// constructing a [`Step`](crate::Step) in tests.
 #[derive(Clone)]
 pub struct KvReadHandle {
-    queue: Option<(Arc<Queue>, RunId)>,
+    queue: Option<(Arc<Queue>, Namespace, RunId)>,
 }
 
 impl std::fmt::Debug for KvReadHandle {
@@ -53,10 +50,11 @@ impl KvReadHandle {
         Self { queue: None }
     }
 
-    /// A handle for a delivery of the run `run_id` over `queue`.
-    pub(crate) fn for_delivery(queue: Arc<Queue>, run_id: RunId) -> Self {
+    /// A handle for a delivery of the run `run_id` of the runtime with the
+    /// namespace `namespace` over `queue`.
+    pub(crate) fn for_delivery(queue: Arc<Queue>, namespace: Namespace, run_id: RunId) -> Self {
         Self {
-            queue: Some((queue, run_id)),
+            queue: Some((queue, namespace, run_id)),
         }
     }
 
@@ -68,7 +66,7 @@ impl KvReadHandle {
     /// [`Error::Queue`](crate::Error::Queue) when the underlying read fails.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         match &self.queue {
-            Some((queue, _)) => Ok(queue.view().kv_get(key).await?),
+            Some((queue, ..)) => Ok(queue.view().kv_get(key).await?),
             None => Ok(None),
         }
     }
@@ -81,24 +79,38 @@ impl KvReadHandle {
     /// [`Error::Queue`](crate::Error::Queue) when the underlying read fails.
     pub async fn get_run_kv(&self, key: &[u8]) -> Result<Option<Bytes>> {
         match &self.queue {
-            Some((queue, run_id)) => {
-                Ok(queue.view().kv_get(&run_kv_entry_key(run_id, key)).await?)
-            }
+            Some((queue, namespace, run_id)) => Ok(queue
+                .view()
+                .kv_get(&namespace.run_kv_entry(run_id, key))
+                .await?),
             None => Ok(None),
         }
     }
 }
 
-/// The keys that a sweep removes with the run `run_id` besides its record, read
-/// through `view`: its run KV entries and the queues of its owned work.
-pub(crate) async fn run_swept_keys(view: &QueueView, run_id: &RunId) -> Result<Vec<Vec<u8>>> {
+/// The keys that a sweep removes with the run `run_id` of the runtime with the
+/// namespace `namespace` besides its record, read through `view`: its run KV
+/// entries and the queues of its owned work. Until the removal commits, a
+/// caller must exclude a later submission of the run id, which writes to the
+/// same ranges. The memo sweep compares the run record, and a forget of a group
+/// commits its decision first.
+pub(crate) async fn run_swept_keys(
+    view: &QueueView,
+    namespace: &Namespace,
+    run_id: &RunId,
+) -> Result<Vec<Vec<u8>>> {
     let mut keys = Vec::new();
-    for (prefix, range) in [
-        (RUN_KV_ENTRY_PREFIX, run_kv_entries_range(run_id)),
-        (OWNER_QUEUES_KV_PREFIX, owner_queues_range(run_id)),
+    for (section, range) in [
+        (Section::RunKv, namespace.run_kv_entries(run_id)),
+        (Section::OwnerQueues, namespace.owner_queues_of(run_id)),
     ] {
         let page: Vec<Vec<u8>> = view
-            .kv_entries(prefix, range, KvOrder::Ascending, RUN_KV_PAGE_SIZE)
+            .kv_entries(
+                namespace.prefix(section),
+                range,
+                KvOrder::Ascending,
+                RUN_KV_PAGE_SIZE,
+            )
             .map_ok(|(key, _)| key)
             .try_collect()
             .await?;

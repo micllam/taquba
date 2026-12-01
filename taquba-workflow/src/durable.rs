@@ -73,15 +73,15 @@ pub(crate) async fn kv_record<T: DeserializeOwned>(
 }
 
 use crate::effects::StagedEffects;
-use crate::keys::RunId;
+use crate::keys::{GroupRef, RunId};
 use crate::owner::SubmissionId;
 use crate::runner::{StepErrorKind, StepOutcome, Trigger};
 use crate::terminal::{CancelOrigin, RunTermination, TerminalStatus};
 use crate::view::StepRef;
 
-/// The record of a run at `workflow/runs/{run_id}`. The submission writes the
-/// run record atomically with the step-0 enqueue, and the settlement that
-/// terminates the run replaces it with the terminal record, staged in
+/// The record of a run at `workflow/{queue}/runs/{run_id}`. The submission
+/// writes the run record atomically with the step-0 enqueue, and the settlement
+/// that terminates the run replaces it with the terminal record, staged in
 /// `termination_effects`. The memo sweep deletes the terminal record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum DurableRun {
@@ -127,6 +127,29 @@ impl From<&DurableRunRecord> for Submission {
             submitted_at_ms: record.submitted_at_ms,
         }
     }
+}
+
+/// The record of a run group: the id of the manifest of its incarnation, a ULID
+/// that each first submission of the group creates, and the time of the
+/// terminal marker of the group retention. A record with a terminal time has a
+/// count of zero and no member enqueue after the commit of the time, because
+/// the marking compares the count and every member enqueue compares or clears
+/// the time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DurableGroupRecord {
+    pub(crate) manifest_id: String,
+    pub(crate) terminal_at_ms: Option<u64>,
+}
+
+/// The pending entry of a manifest that a first submission of a group writes
+/// before the record of the group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum DurablePendingManifest {
+    /// The submission wrote the entry at `marked_at_ms`, and its record commit
+    /// compares the entry.
+    Writing { marked_at_ms: u64 },
+    /// A discard deletes the manifest object, then the entry.
+    Discarding,
 }
 
 /// The cancel record of a run. A submission command of the run whose job was
@@ -236,7 +259,7 @@ pub(crate) enum DurableTrigger {
         timeout: DurableDuration,
     },
     OnGroup {
-        group_id: RunId,
+        group: GroupRef,
         timeout: DurableDuration,
     },
 }
@@ -249,8 +272,8 @@ impl From<&Trigger> for DurableTrigger {
             Trigger::OnSignal { timeout } => Self::OnSignal {
                 timeout: (*timeout).into(),
             },
-            Trigger::OnGroup { group_id, timeout } => Self::OnGroup {
-                group_id: group_id.clone(),
+            Trigger::OnGroup { group, timeout } => Self::OnGroup {
+                group: group.clone(),
                 timeout: (*timeout).into(),
             },
         }
@@ -265,8 +288,8 @@ impl From<DurableTrigger> for Trigger {
             DurableTrigger::OnSignal { timeout } => Self::OnSignal {
                 timeout: timeout.into(),
             },
-            DurableTrigger::OnGroup { group_id, timeout } => Self::OnGroup {
-                group_id,
+            DurableTrigger::OnGroup { group, timeout } => Self::OnGroup {
+                group,
                 timeout: timeout.into(),
             },
         }
@@ -412,8 +435,8 @@ pub(crate) enum DurableResult {
 }
 
 /// The durable member record of a grouped run, written at
-/// `workflow/groups/{group_id}/{key}` with the member's submission and
-/// rewritten in the settlement that terminates it.
+/// `workflow/{queue}/groups/{group_id}/{manifest_id}/{key}` with the member's
+/// submission and rewritten in the settlement that terminates it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct DurableMember {
     pub(crate) run_id: RunId,

@@ -12,7 +12,7 @@ use crate::{
     RunOptions, RunSpec, RunnerHandle, Step, StepError, StepOutcome, StepRunner, WorkflowRuntime,
 };
 use taquba::object_store::ObjectStore;
-use taquba::{Clock, Queue, SettlementEffects};
+use taquba::{Clock, Queue, QueueName, SettlementEffects};
 
 use crate::Result;
 use crate::jobs::context::{JobContext, State};
@@ -263,7 +263,7 @@ impl JobRunner {
 pub struct JobRunnerBuilder {
     queue: Arc<Queue>,
     object_store: Arc<dyn ObjectStore>,
-    queue_name: String,
+    queue_name: QueueName,
     memo_prefix: Option<String>,
     handlers: HashMap<&'static str, Box<dyn ErasedHandler>>,
     state: State,
@@ -279,7 +279,8 @@ impl JobRunnerBuilder {
         Self {
             queue,
             object_store,
-            queue_name: DEFAULT_QUEUE_NAME.to_string(),
+            queue_name: QueueName::new(DEFAULT_QUEUE_NAME)
+                .expect("the default queue name is valid"),
             memo_prefix: None,
             handlers: HashMap::new(),
             state: State::default(),
@@ -315,8 +316,8 @@ impl JobRunnerBuilder {
 
     /// The logical queue name jobs are enqueued under. Defaults to `"jobs"`.
     #[must_use]
-    pub fn queue_name(mut self, name: impl Into<String>) -> Self {
-        self.queue_name = name.into();
+    pub fn queue_name(mut self, name: QueueName) -> Self {
+        self.queue_name = name;
         self
     }
 
@@ -446,7 +447,7 @@ mod tests {
 
     use crate::jobs::handle::JoinError;
     use crate::jobs::job::payload_idempotency_key;
-    use crate::test_util::{fast_options, open_queue, open_queue_at_with, open_queue_with};
+    use crate::test_util::{fast_options, open_queue, open_queue_at_with, open_queue_with, qn};
     use crate::{RunState, StepErrorKind, TerminalStatus};
 
     #[derive(Debug, thiserror::Error)]
@@ -1097,7 +1098,7 @@ mod tests {
     async fn a_job_runner_runs_its_jobs_on_its_named_queue() {
         let (queue, store) = open_queue().await;
         let runner = JobRunner::builder(queue.clone(), store)
-            .queue_name("custom-jobs")
+            .queue_name(qn("custom-jobs"))
             .state("ok")
             .register::<Adder>()
             .build();

@@ -11,7 +11,7 @@ use crate::command::CommandWorker;
 use crate::durable::{self, DurableRun, DurableStepRef};
 use crate::error::{Error, Result};
 use crate::group::{GroupStore, RunGroup};
-use crate::keys::{RunId, run_kv_key};
+use crate::keys::{Namespace, RunId};
 use crate::kv::run_swept_keys;
 use crate::memo::MemoStore;
 use crate::owner::Owner;
@@ -175,18 +175,18 @@ impl<R> WorkflowRuntime<R> {
 struct RunStore {
     memo_store: MemoStore,
     queue: Arc<Queue>,
+    namespace: Namespace,
 }
 
 impl Clearable for RunStore {
     type Error = Error;
 
-    /// A run id without the terminal record of the marker belongs to a later
-    /// submission, after [`RunGroup::forget`] removed the record of the run
-    /// that the marker names, also when that submission commits between the
-    /// read and the removal. The objects of that submission stay, because the
-    /// sweep removes the objects of the submission of the record read.
+    /// A run id without the terminal record of the marker was removed by the
+    /// collection of its group, and the marker goes alone. The removal compares
+    /// the record read, and it removes the objects of the submission of that
+    /// record.
     async fn clear(&self, run_id: &RunId, marked_at_ms: u64) -> Result<Cleared> {
-        let key = run_kv_key(run_id);
+        let key = self.namespace.run(run_id);
         let Some(read) = self.queue.view().kv_get(&key).await? else {
             return Ok(Cleared::Superseded);
         };
@@ -196,7 +196,7 @@ impl Clearable for RunStore {
             }
             _ => return Ok(Cleared::Superseded),
         };
-        let mut keys = run_swept_keys(self.queue.view(), run_id).await?;
+        let mut keys = run_swept_keys(self.queue.view(), &self.namespace, run_id).await?;
         self.memo_store
             .clear_submission(run_id, termination.submission_id)
             .await?;
@@ -239,7 +239,7 @@ pub(crate) struct RuntimeInner<R> {
 pub(crate) struct RuntimeCore {
     pub(crate) queue: Arc<Queue>,
     pub(crate) view: WorkflowView,
-    pub(crate) queue_name: String,
+    pub(crate) namespace: Namespace,
     max_concurrent_steps: usize,
     poll_interval: Duration,
     pub(crate) memo_store: MemoStore,
@@ -401,13 +401,15 @@ impl<R: StepRunner> WorkflowRuntime<R> {
     /// Run the step worker loop until `shutdown` resolves. Spawns up to
     /// `max_concurrent_steps` step processors, the dead-step reconciliation
     /// that terminates runs whose step the queue dead-lettered outside the
-    /// worker, a memo sweep when [`WorkflowRuntimeBuilder::memo_retention`] is
-    /// set, a group sweep when [`WorkflowRuntimeBuilder::group_retention`] is
-    /// set and a command worker when [`WorkflowRuntimeBuilder::control_queue`]
-    /// is set, all running in parallel. Every loop stops when `shutdown`
-    /// resolves or the step worker or the command worker returns. The step
-    /// processors finish their in-flight steps first, and the call returns once
-    /// every loop has returned.
+    /// worker, the collection of removed group incarnations, a memo sweep and a
+    /// sweep of the cancel records when
+    /// [`WorkflowRuntimeBuilder::memo_retention`] is set, a group sweep when
+    /// [`WorkflowRuntimeBuilder::group_retention`] is set and a command worker
+    /// when [`WorkflowRuntimeBuilder::control_queue`] is set, all running in
+    /// parallel. Every loop stops when `shutdown` resolves or the step worker
+    /// or the command worker returns. The step processors finish their
+    /// in-flight steps first, and the call returns once every loop has
+    /// returned.
     pub async fn run<F>(&self, shutdown: F) -> Result<()>
     where
         F: Future<Output = ()>,
@@ -451,6 +453,11 @@ impl<R: StepRunner> WorkflowRuntime<R> {
             let token = stop.clone();
             tokio::spawn(async move { core.run_dead_step_reconciliation(token).await })
         });
+        background.push({
+            let core = self.inner.core.clone();
+            let token = stop.clone();
+            tokio::spawn(async move { core.run_group_collection(token).await })
+        });
         let commands = self.inner.core.control_queue.clone().map(|control| {
             let core = self.inner.core.clone();
             let token = stop.clone();
@@ -475,7 +482,7 @@ impl<R: StepRunner> WorkflowRuntime<R> {
         });
         let result = taquba::run_worker_concurrent(
             &self.inner.core.queue,
-            &self.inner.core.queue_name,
+            self.inner.core.namespace.queue(),
             worker,
             self.inner.core.max_concurrent_steps,
             self.inner.core.poll_interval,

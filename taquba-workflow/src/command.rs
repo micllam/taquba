@@ -691,7 +691,7 @@ mod tests {
         let (queue, _sender, runtime, clock) = open().await;
         let core = &runtime.inner.core;
         let run_id = rid("run-12");
-        let key = crate::keys::cancel_kv_key(&run_id);
+        let key = core.namespace.cancel(&run_id);
         let record = async || {
             let bytes = queue.view().kv_get(&key).await.unwrap()?;
             Some(durable::decode::<durable::DurableCancelRecord>(&bytes).unwrap())
