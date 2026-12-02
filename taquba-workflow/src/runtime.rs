@@ -256,9 +256,6 @@ pub(crate) struct RuntimeCore {
     /// [`WorkflowRuntimeBuilder::memo_retention`] is set. Without it no
     /// terminal marker is written.
     pub(crate) memo_sweep: Option<Arc<Sweep>>,
-    /// The sweep that removes the cancel record of a run after the memo
-    /// retention. Without it no cancel marker is written.
-    pub(crate) cancel_sweep: Option<Arc<Sweep>>,
     /// Whether runner-returned step outcomes are persisted and replayed by
     /// `(run_id, submission, step_number, SHA-256(step payload))`.
     pub(crate) step_output_replay: bool,
@@ -404,8 +401,7 @@ impl<R: StepRunner> WorkflowRuntime<R> {
     /// Run the step worker loop until `shutdown` resolves. Spawns up to
     /// `max_concurrent_steps` step processors, the dead-step reconciliation
     /// that terminates runs whose step the queue dead-lettered outside the
-    /// worker, the collection of removed group incarnations, a memo sweep and a
-    /// sweep of the cancel records when
+    /// worker, the collection of removed group incarnations, a memo sweep when
     /// [`WorkflowRuntimeBuilder::memo_retention`] is set and a command worker
     /// when [`WorkflowRuntimeBuilder::control_queue`] is set, all running in
     /// parallel. Every loop stops when `shutdown` resolves or the step worker
@@ -537,7 +533,7 @@ impl RuntimeCore {
 
     /// The retention sweeps [`WorkflowRuntime::run`] runs.
     fn sweeps(&self) -> impl Iterator<Item = &Arc<Sweep>> {
-        self.memo_sweep.iter().chain(self.cancel_sweep.iter())
+        self.memo_sweep.iter()
     }
 
     /// One pass of every retention sweep. Returns the number of markers

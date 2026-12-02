@@ -4,7 +4,6 @@ use std::time::Duration;
 use taquba::object_store::ObjectStore;
 use taquba::{Clock, Queue, QueueName};
 
-use super::cancel::CancelStore;
 use super::{RunStore, RuntimeCore, WorkflowRuntime};
 use crate::error::{ControlQueueError, Error, Result};
 use crate::group::GroupStore;
@@ -94,11 +93,9 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// With retention set, a sweep removes the state of a run `retention` after
     /// its termination. The state comprises the memo entries, the step-output
     /// replay records, the result object, the terminal record and the run KV
-    /// entries. The sweep also removes the record of a [`CancelCommand`]
-    /// `retention` after its last write, and a submission command applies
-    /// normally after that. The sweep runs when the worker starts and at every
-    /// poll interval, so it removes a run within a poll interval of the end of
-    /// its window.
+    /// entries. The sweep runs when the worker starts and at every poll
+    /// interval, so it removes a run within a poll interval of the end of its
+    /// window.
     ///
     /// A run id submitted again after its run terminated keeps the state of its
     /// new run, because the sweep removes a run only while its terminal record
@@ -275,16 +272,6 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
                 },
             ))
         });
-        let cancel_sweep = self.memo_retention.map(|retention| {
-            Arc::new(Sweep::new(
-                namespace.prefix(Section::CancelMarkers).to_vec(),
-                retention,
-                CancelStore {
-                    view: self.queue.view().clone(),
-                    namespace: namespace.clone(),
-                },
-            ))
-        });
         let core = RuntimeCore {
             queue: self.queue,
             view,
@@ -294,7 +281,6 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
             memo_store,
             group_store,
             memo_sweep,
-            cancel_sweep,
             step_output_replay: self.step_output_replay,
             clock: self.clock,
             terminal_hook: self.terminal_hook,

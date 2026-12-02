@@ -1,17 +1,17 @@
 //! Retention sweeps. A [`Sweep`] is the [`ExpiryIndex`] of the markers of one
-//! kind of entity (a terminated run or the cancel record of a run), the window
-//! after an entity's marker during which its state is retained and the store
-//! that removes one entity's state ([`Clearable`]). A marker is an entry of the
-//! index with the id of the entity as its suffix and an empty value. For each
-//! expired entity, a pass has its store remove the state, and then removes the
-//! keys that the store returns and the marker in one transaction. A store can
-//! delete part of the state in transactions of its own before that, such as the
-//! run KV entries of a run. A marker that its entity superseded is removed
-//! alone. A store removes an entity's state while its records are those of the
-//! marker, read before the transaction. A guard of the transaction can test a
-//! record again. The removal of the object-store state is unguarded: every
-//! consumer of a swept memo or step-output entry tolerates its absence and
-//! re-executes the step.
+//! kind of entity, such as a terminated run, the window after an entity's
+//! marker during which its state is retained and the store that removes one
+//! entity's state ([`Clearable`]). A marker is an entry of the index with the
+//! id of the entity as its suffix and an empty value. For each expired entity,
+//! a pass has its store remove the state, and then removes the keys that the
+//! store returns and the marker in one transaction. A store can delete part of
+//! the state in transactions of its own before that, such as the run KV entries
+//! of a run. A marker that its entity superseded is removed alone. A store
+//! removes an entity's state while its records are those of the marker, read
+//! before the transaction. A guard of the transaction can test a record again.
+//! The removal of the object-store state is unguarded: every consumer of a
+//! swept memo or step-output entry tolerates its absence and re-executes the
+//! step.
 
 use std::future::Future;
 use std::pin::Pin;

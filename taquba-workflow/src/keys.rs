@@ -141,12 +141,6 @@ pub(crate) enum Section {
     /// The terminal markers of runs, read by the memo retention sweep: entries
     /// of a [`taquba::ExpiryIndex`] with the run id as the suffix.
     Terminals,
-    /// The cancel records of runs, read by each submission command of the run:
-    /// `cancels/{run_id}`.
-    Cancels,
-    /// The markers of the cancel records, read by the memo retention sweep:
-    /// entries of a [`taquba::ExpiryIndex`] with the run id as the suffix.
-    CancelMarkers,
     /// The run KV entries: `run-kv/{run_id}/{key}`, staged through
     /// [`EffectsHandle::put_run_kv`](crate::EffectsHandle::put_run_kv) and
     /// removed with the run by the memo sweep and the collection of its group.
@@ -169,12 +163,10 @@ pub(crate) enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 8] = [
         Self::Runs,
         Self::Steps,
         Self::Terminals,
-        Self::Cancels,
-        Self::CancelMarkers,
         Self::RunKv,
         Self::GroupRecords,
         Self::Groups,
@@ -187,8 +179,6 @@ impl Section {
             Self::Runs => "runs",
             Self::Steps => "steps",
             Self::Terminals => "terminals",
-            Self::Cancels => "cancels",
-            Self::CancelMarkers => "cancel-markers",
             Self::RunKv => "run-kv",
             Self::GroupRecords => "group-records",
             Self::Groups => "groups",
@@ -258,10 +248,6 @@ impl Namespace {
 
     pub(crate) fn step(&self, run_id: &RunId) -> Vec<u8> {
         self.key(Section::Steps, run_id)
-    }
-
-    pub(crate) fn cancel(&self, run_id: &RunId) -> Vec<u8> {
-        self.key(Section::Cancels, run_id)
     }
 
     pub(crate) fn group_record(&self, group_id: &RunId) -> Vec<u8> {

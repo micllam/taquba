@@ -20,11 +20,11 @@ and this project adheres to
   run. After the upgrade, a caller must pass a run id, which
   `taquba::Queue::next_job_id` can generate, and must end a struct literal with
   `..RunSpec::new(run_id, input)`.
-- A `SubmitCommand` enqueued at or before a `CancelCommand` of its run applies
-  as cancelled at its own application, until the memo retention ends. In 0.16.0
-  the cancel claimed each waiting submission at once, after a scan of the
-  control queue and of every scheduled job. A sender that delays a submission
-  past the memo retention must cancel its command job with a `CancelEntry`.
+- A `CancelCommand` cancels the run that is active when the command applies, so
+  a `SubmitCommand` enqueued before it and applied after it starts its run. In
+  0.16.0 the cancel claimed each waiting submission of the run, after a scan of
+  the control queue and of every scheduled job. A sender must cancel the command
+  job of a waiting submission with a `CancelEntry`.
 - The memo entries, the step-output replay entries and the result of a run are
   stored under its submission, so a run id submitted again starts with empty
   memos. The manifest of a group has an id that a KV record of the group names.

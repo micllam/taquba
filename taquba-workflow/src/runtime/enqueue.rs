@@ -5,7 +5,7 @@ use taquba::{EnqueueOptions, EnqueueRequest, EnqueueResult, KvCompare, Settlemen
 use tracing::{debug, instrument};
 
 use super::{RunSpec, RuntimeCore, SubmitOutcome};
-use crate::durable::{self, DurableCancelRequest, DurableRun, DurableRunRecord, DurableStepRef};
+use crate::durable::{self, DurableRun, DurableRunRecord, DurableStepRef};
 use crate::error::{Error, Result};
 use crate::group::{Membership, pending_member};
 use crate::keys::{
@@ -58,7 +58,7 @@ impl RuntimeCore {
     pub(crate) async fn submit(&self, spec: RunSpec) -> Result<SubmitOutcome> {
         let run_id = self.validate_spec(&spec)?;
         tracing::Span::current().record("run_id", run_id.as_str());
-        self.enqueue_run(&run_id, spec, None, None).await
+        self.enqueue_run(&run_id, spec, None).await
     }
 
     /// [`Self::submit`] of a member of a group: the run's step jobs hold the
@@ -69,24 +69,7 @@ impl RuntimeCore {
         spec: RunSpec,
     ) -> Result<SubmitOutcome> {
         let run_id = self.validate_spec(&spec)?;
-        self.enqueue_run(&run_id, spec, Some(membership), None)
-            .await
-    }
-
-    /// [`Self::submit`] of a run whose run record contains a cancellation
-    /// request for `reason`. A claim of its first step terminates the run
-    /// without running the step.
-    pub(crate) async fn submit_cancelled(
-        &self,
-        spec: RunSpec,
-        reason: Option<String>,
-    ) -> Result<SubmitOutcome> {
-        let run_id = self.validate_spec(&spec)?;
-        let request = DurableCancelRequest {
-            reason,
-            requested_at_ms: self.clock.now_ms(),
-        };
-        self.enqueue_run(&run_id, spec, None, Some(request)).await
+        self.enqueue_run(&run_id, spec, Some(membership)).await
     }
 
     /// Check `spec`'s headers and effects, and return its run id.
@@ -102,24 +85,16 @@ impl RuntimeCore {
     /// The enqueue compares the absence of the record, so of two submissions
     /// that both find it absent, one commits and the other reads the run again.
     /// A `membership` is set on the step job, and its pending member record and
-    /// the increment of the count of its group commit with the enqueue. A
-    /// `cancel_request` is written on the run record.
+    /// the increment of the count of its group commit with the enqueue.
     async fn enqueue_run(
         &self,
         run_id: &RunId,
         spec: RunSpec,
         membership: Option<&Membership>,
-        cancel_request: Option<DurableCancelRequest>,
     ) -> Result<SubmitOutcome> {
         loop {
             let attempt = self
-                .enqueue_run_once(
-                    run_id,
-                    spec.clone(),
-                    membership,
-                    cancel_request.clone(),
-                    None,
-                )
+                .enqueue_run_once(run_id, spec.clone(), membership)
                 .await;
             match attempt {
                 Err(err)
@@ -175,15 +150,12 @@ impl RuntimeCore {
         }
     }
 
-    /// One attempt of [`Self::enqueue_run`]. The enqueue of a new run also
-    /// tests `compare`.
-    pub(super) async fn enqueue_run_once(
+    /// One attempt of [`Self::enqueue_run`].
+    async fn enqueue_run_once(
         &self,
         run_id: &RunId,
         spec: RunSpec,
         membership: Option<&Membership>,
-        cancel_request: Option<DurableCancelRequest>,
-        compare: Option<KvCompare>,
     ) -> Result<SubmitOutcome> {
         let input_hash = hash_input(&spec.input);
         let entry = self.view.run_entry(run_id).await?;
@@ -223,16 +195,13 @@ impl RuntimeCore {
             submission_id: SubmissionId::of_job(&job_id),
             submitted_at_ms: self.clock.now_ms(),
             input_hash,
-            cancel_request,
+            cancel_request: None,
         }));
         let mut effects = spec
             .effects
             .kv_compare(KvCompare::absent(self.namespace.run(run_id)))
             .kv_put(self.namespace.run(run_id), record_bytes)
             .kv_put(self.namespace.step(run_id), current_step_bytes(0, &job_id));
-        if let Some(compare) = compare {
-            effects = effects.kv_compare(compare);
-        }
         if let Some(membership) = membership {
             effects = effects
                 .kv_put(
