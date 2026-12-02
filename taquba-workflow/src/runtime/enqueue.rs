@@ -225,7 +225,7 @@ impl RuntimeCore {
         }
         // The seal of the owner's step waits for the guard, which the enqueue
         // keeps until its commit.
-        let _owned = match &spec.options.owner {
+        let guard = match &spec.options.owner {
             Some(owner) => {
                 let guard = self.open_owned_submission(owner).await?;
                 effects = self
@@ -241,10 +241,13 @@ impl RuntimeCore {
             job_id,
         };
 
-        let enqueued = self
-            .queue
-            .enqueue_with_effects(&request.queue, request.payload, request.options, effects)
-            .await;
+        let queue = self.queue.clone();
+        let enqueue = async move {
+            queue
+                .enqueue_with_effects(&request.queue, request.payload, request.options, effects)
+                .await
+        };
+        let enqueued = RuntimeCore::commit_owned(guard, enqueue).await;
         let enqueued = match (enqueued, &spec.options.owner) {
             (Err(taquba::Error::ClaimLost), Some(owner)) => {
                 return Err(Error::OwnerStepEnded(owner.run.run_id.clone()));

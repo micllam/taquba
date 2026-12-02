@@ -193,10 +193,12 @@ impl Submission {
     }
 }
 
-/// The queues with owned runs of an owner's submission.
+/// The queues with owned runs of an owner's submission, and the compare of
+/// their key as read.
 pub(crate) struct OwnedQueues {
     pub(crate) owner: OwnerRef,
     queues: Vec<String>,
+    compare: KvCompare,
 }
 
 impl RuntimeCore {
@@ -212,18 +214,24 @@ impl RuntimeCore {
 
     /// The queues with owned runs of `owner`.
     pub(crate) async fn owned_queues(&self, owner: OwnerRef) -> Result<OwnedQueues> {
-        let (queues, _) = self.read_owned_queues(&owner).await?;
-        Ok(OwnedQueues { owner, queues })
+        let (queues, compare) = self.read_owned_queues(&owner).await?;
+        Ok(OwnedQueues {
+            owner,
+            queues,
+            compare,
+        })
     }
 
     /// Add the effects of the termination of an owner to `effects`: a cancel
-    /// job on each queue of `owned`.
+    /// job on each queue of `owned`, under a compare of the key of the queues,
+    /// so a termination fails its commit after a submission to a new queue.
     pub(crate) fn owner_termination_effects(
         &self,
         effects: SettlementEffects,
         owned: &OwnedQueues,
     ) -> SettlementEffects {
         let header = owned.owner.header_value();
+        let effects = effects.kv_compare(owned.compare.clone());
         owned.queues.iter().fold(effects, |effects, queue| {
             effects.enqueue(EnqueueRequest {
                 queue: queue.clone(),
@@ -233,6 +241,27 @@ impl RuntimeCore {
                     .dedup_key(Some(owned.owner.cancel_dedup_key())),
             })
         })
+    }
+
+    /// Run `commit` while `guard` of [`Self::open_owned_submission`] is held,
+    /// until the commit resolves. The committer of the queue commits a request
+    /// that it has taken also after its caller is dropped, so a guarded commit
+    /// runs in a task of its own, which keeps the guard after a drop of the
+    /// caller. The seal of the owner's step then waits for the commit.
+    pub(crate) async fn commit_owned<T: Send + 'static>(
+        guard: Option<OwnedRwLockReadGuard<bool>>,
+        commit: impl Future<Output = T> + Send + 'static,
+    ) -> T {
+        match guard {
+            Some(guard) => tokio::spawn(async move {
+                let committed = commit.await;
+                drop(guard);
+                committed
+            })
+            .await
+            .expect("the commit of an owned submission does not panic"),
+            None => commit.await,
+        }
     }
 
     /// Open a submission with `owner`: a guard that the seal of the owner's
@@ -705,6 +734,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_seal_waits_for_a_guarded_commit_whose_caller_is_dropped() {
+        let (queue, store, _clock) = open_queue_at(10_000).await;
+        let members = members_runtime(&queue, &store);
+        queue.enqueue("owners", Vec::new()).await.unwrap();
+        let claim = queue
+            .claim("owners", Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        let owner = Owner {
+            run: OwnerRef {
+                queue: qn("owners"),
+                run_id: rid("owner"),
+                submission_id: SubmissionId::detached(),
+            },
+            queue: Some(queue.clone()),
+            step: claim.lease().fence().map(OwnerStep::new),
+        };
+        let guard = members.inner.core.open_owned_submission(&owner).await;
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let commit = RuntimeCore::commit_owned(Some(guard.unwrap()), async move {
+            let _ = released.await;
+        });
+
+        // The caller is dropped while the commit is in flight.
+        let dropped = tokio::time::timeout(Duration::from_millis(1), commit).await;
+        assert!(dropped.is_err());
+        let step = owner.step.clone().unwrap();
+        let sealing = tokio::spawn(async move { step.seal().await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!sealing.is_finished(), "the seal waits for the commit");
+        release.send(()).unwrap();
+        sealing.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_cancel_job_of_an_earlier_submission_leaves_the_runs_of_a_later_one() {
         let (queue, store, _clock) = open_queue_at(10_000).await;
         let members = members_runtime(&queue, &store);
@@ -712,12 +777,14 @@ mod tests {
         let owner_id = run_owner_step(&owners).await;
 
         // The cancel job of an earlier submission of the owner's run id.
+        let owner = OwnerRef {
+            queue: qn("owners"),
+            run_id: owner_id,
+            submission_id: SubmissionId::of_job(&queue.next_job_id()),
+        };
         let earlier = OwnedQueues {
-            owner: OwnerRef {
-                queue: qn("owners"),
-                run_id: owner_id,
-                submission_id: SubmissionId::of_job(&queue.next_job_id()),
-            },
+            compare: KvCompare::absent(owner.namespace().owner_queues(&owner)),
+            owner,
             queues: vec!["members".to_string()],
         };
         let effects = owners
@@ -737,5 +804,26 @@ mod tests {
         worker.shutdown().await.unwrap();
         let status = members.status(&rid("owned")).await.unwrap().unwrap();
         assert!(matches!(status.state, RunState::Scheduled { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_termination_fails_after_a_submission_to_a_new_queue() {
+        let (queue, store, _clock) = open_queue_at(10_000).await;
+        let members = members_runtime(&queue, &store);
+        let (owners, kept) = owners_runtime(&queue, &store, &members, Work::Run, End::Wait);
+        run_owner_step(&owners).await;
+        let owner = kept.lock().unwrap().clone().unwrap().run;
+        let core = &owners.inner.core;
+        let owned = core.owned_queues(owner.clone()).await.unwrap();
+
+        // A submission of an attempt that is still running registers a queue.
+        let key = owner.namespace().owner_queues(&owner);
+        let queues = vec!["members".to_string(), "others".to_string()];
+        let registered = SettlementEffects::default().kv_put(key, durable::encode(&queues));
+        queue.commit_effects(registered).await.unwrap();
+
+        let effects = core.owner_termination_effects(SettlementEffects::default(), &owned);
+        let err = queue.commit_effects(effects).await.unwrap_err();
+        assert!(matches!(err, taquba::Error::KvCompareFailed { .. }));
     }
 }

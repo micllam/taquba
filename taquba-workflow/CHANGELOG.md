@@ -95,6 +95,9 @@ and this project adheres to
 - The memo sweep deletes the run KV entries of a run in transactions of at most
   256 keys. In 0.16.0 it deleted them in one transaction, whose size grew with
   the entries that the run wrote.
+- `WorkflowRuntime::cancel` of an owner cancels the owned work on each queue,
+  also when a running attempt of the owner's step submits owned work to a new
+  queue during the cancel. In 0.16.0 the owned runs on that queue kept running.
 
 ## [0.16.0] - 2026-11-06
 
