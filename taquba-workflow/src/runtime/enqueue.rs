@@ -13,7 +13,6 @@ use crate::keys::{
     next_step_job_id,
 };
 use crate::owner::{HEADER_OWNER, SubmissionId};
-use crate::terminal::CancelOrigin;
 use crate::worker::ClaimedStep;
 
 /// The encoded current-step pointer for `job_id` at `step_number`.
@@ -85,7 +84,6 @@ impl RuntimeCore {
         let run_id = self.validate_spec(&spec)?;
         let request = DurableCancelRequest {
             reason,
-            origin: CancelOrigin::Request.into(),
             requested_at_ms: self.clock.now_ms(),
         };
         self.enqueue_run(&run_id, spec, None, Some(request)).await
@@ -105,9 +103,7 @@ impl RuntimeCore {
     /// that both find it absent, one commits and the other reads the run again.
     /// A `membership` is set on the step job, and its pending member record and
     /// the increment of the count of its group commit with the enqueue. A
-    /// `cancel_request` is written on the run record. The submission of an
-    /// owned run compares the owner's set of queues, and a change of the set
-    /// before the commit starts the submission again.
+    /// `cancel_request` is written on the run record.
     async fn enqueue_run(
         &self,
         run_id: &RunId,
@@ -246,37 +242,19 @@ impl RuntimeCore {
                 .count_up(membership.count_name(&self.namespace));
             effects = membership.record_effects(effects, &self.namespace);
         }
-        // The seal of the owner's step waits for the guard, which the enqueue
-        // keeps until its commit.
-        let guard = match &spec.options.owner {
-            Some(owner) => {
-                let guard = self.open_owned_submission(owner).await?;
-                effects = self
-                    .owned_submission_effects(effects, owner, run_id)
-                    .await?;
-                Some(guard)
-            }
-            None => None,
-        };
+        if let Some(owner) = &spec.options.owner {
+            self.check_owner_queue(owner)?;
+        }
         let submitted = SubmitOutcome {
             run_id: run_id.clone(),
             newly_submitted: true,
             job_id,
         };
 
-        let queue = self.queue.clone();
-        let enqueue = async move {
-            queue
-                .enqueue_with_effects(&request.queue, request.payload, request.options, effects)
-                .await
-        };
-        let enqueued = RuntimeCore::commit_owned(guard, enqueue).await;
-        let enqueued = match (enqueued, &spec.options.owner) {
-            (Err(taquba::Error::ClaimLost), Some(owner)) => {
-                return Err(Error::OwnerStepEnded(owner.run.run_id.clone()));
-            }
-            (enqueued, _) => enqueued?,
-        };
+        let enqueued = self
+            .queue
+            .enqueue_with_effects(&request.queue, request.payload, request.options, effects)
+            .await?;
         match enqueued.0 {
             EnqueueResult::New(_) => {}
             // A concurrent submission committed first, and its record contains

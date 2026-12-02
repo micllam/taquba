@@ -88,23 +88,20 @@ impl KvReadHandle {
     }
 }
 
-/// Delete the run KV entries and the queues of the owned work of the run
-/// `run_id` of the runtime with the namespace `namespace`, besides its record,
-/// in transactions of at most [`RUN_KV_PAGE_SIZE`] keys. Each transaction
-/// compares `guard`, so the deletion stops once a later submission of the run
-/// id can exist, which writes to the same ranges. Returns `false` when the
-/// guard failed. A caller without a guard must exclude a later submission
-/// otherwise, as the run ids of an ended group incarnation do.
+/// Delete the run KV entries of the run `run_id` of the runtime with the
+/// namespace `namespace`, besides its record, in transactions of at most
+/// [`RUN_KV_PAGE_SIZE`] keys. Each transaction compares `guard`, so the
+/// deletion stops once a later submission of the run id can exist, which writes
+/// to the same ranges. Returns `false` when the guard failed. A caller without
+/// a guard must exclude a later submission otherwise, as the run ids of an
+/// ended group incarnation do.
 pub(crate) async fn delete_run_state(
     queue: &Queue,
     namespace: &Namespace,
     run_id: &RunId,
     guard: Option<&KvCompare>,
 ) -> Result<bool> {
-    for (section, range) in [
-        (Section::RunKv, namespace.run_kv_entries(run_id)),
-        (Section::OwnerQueues, namespace.owner_queues_of(run_id)),
-    ] {
+    for (section, range) in [(Section::RunKv, namespace.run_kv_entries(run_id))] {
         loop {
             let page: Vec<Vec<u8>> = queue
                 .view()

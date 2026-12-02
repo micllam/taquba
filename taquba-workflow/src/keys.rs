@@ -13,7 +13,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use taquba::{EnqueueRequest, Queue, QueueName, SettlementEffects};
 
 use crate::error::{Error, Result};
-use crate::owner::OwnerRef;
 
 /// Header key carrying the run identifier on every step job.
 pub const HEADER_RUN_ID: &str = "workflow.run_id";
@@ -167,19 +166,10 @@ pub(crate) enum Section {
     /// The incarnations of groups that a forget removed and whose state is
     /// waiting for its collection: `collections/{group_id}/{manifest_id}`.
     Collections,
-    /// The index of the runs of this runtime owned by a run of any runtime:
-    /// `owned/{owner}/{run_id}`, written with the submission of each owned run
-    /// and deleted with its termination.
-    Owned,
-    /// The queues with owned runs of each owner of this runtime:
-    /// `owner-queues/{run_id}/{submission_id}`, written by the runtime of each
-    /// owned run and removed with the owner by the memo sweep and the
-    /// collection of its group.
-    OwnerQueues,
 }
 
 impl Section {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 10] = [
         Self::Runs,
         Self::Steps,
         Self::Terminals,
@@ -190,8 +180,6 @@ impl Section {
         Self::Groups,
         Self::PendingManifests,
         Self::Collections,
-        Self::Owned,
-        Self::OwnerQueues,
     ];
 
     fn name(self) -> &'static str {
@@ -206,8 +194,6 @@ impl Section {
             Self::Groups => "groups",
             Self::PendingManifests => "pending-manifests",
             Self::Collections => "collections",
-            Self::Owned => "owned",
-            Self::OwnerQueues => "owner-queues",
         }
     }
 }
@@ -215,9 +201,9 @@ impl Section {
 /// The KV namespace of a runtime: the keys with the prefix `workflow/{queue}/`,
 /// where `queue` is the name of the runtime's step queue, and the counts whose
 /// names have that prefix. Each runtime on a [`Queue`] reads and removes the
-/// state of its own namespace. The runtime of an owned run writes the owner's
-/// queues in the owner's namespace, and a run waits for the count of a group in
-/// the group's namespace.
+/// state of its own namespace, and a run waits for the count of a group in the
+/// group's namespace and reads the record of its owner in the owner's
+/// namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Namespace {
     queue: QueueName,
@@ -354,34 +340,6 @@ impl Namespace {
     pub(crate) fn group_count_name(&self, group_id: &RunId) -> String {
         let key = self.key(Section::Groups, group_id);
         String::from_utf8(key).expect("a key of names and ids is UTF-8")
-    }
-
-    /// The index entry of the run `run_id` of this runtime, owned by `owner`.
-    pub(crate) fn owned_run(&self, owner: &OwnerRef, run_id: &RunId) -> Vec<u8> {
-        self.key(
-            Section::Owned,
-            &format!("{}/{run_id}", owner.header_value()),
-        )
-    }
-
-    /// The range of the index entries of the runs of this runtime owned by
-    /// `owner`.
-    pub(crate) fn owned_runs(&self, owner: &OwnerRef) -> Range<Vec<u8>> {
-        self.entity_range(Section::Owned, &owner.header_value())
-    }
-
-    /// The range of the keys of the queues of every submission of `run_id` as
-    /// an owner.
-    pub(crate) fn owner_queues_of(&self, run_id: &RunId) -> Range<Vec<u8>> {
-        self.entity_range(Section::OwnerQueues, run_id)
-    }
-
-    /// The key of the queues with owned runs of `owner`, a run of this runtime.
-    pub(crate) fn owner_queues(&self, owner: &OwnerRef) -> Vec<u8> {
-        self.key(
-            Section::OwnerQueues,
-            &format!("{}/{}", owner.run_id, owner.submission_id),
-        )
     }
 }
 

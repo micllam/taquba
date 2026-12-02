@@ -164,7 +164,6 @@ pub(crate) struct DurableCancelRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DurableCancelRequest {
     pub(crate) reason: Option<String>,
-    pub(crate) origin: DurableCancelOrigin,
     pub(crate) requested_at_ms: u64,
 }
 

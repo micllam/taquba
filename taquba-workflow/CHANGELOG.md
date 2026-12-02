@@ -42,6 +42,14 @@ and this project adheres to
 - `Error::KvCompareInEffects` is renamed `Error::CompareInEffects`, which
   `RunSpec::effects` also returns for a `taquba::CountCompare` or a
   `taquba::JobCompare`. A match on the variant must now use the new name.
+- An owned run ends as cancelled at the claim of its next step after the
+  termination of its owner, without a call of the runner, so a running step
+  finishes its attempt. An `Owner` stays valid for the life of its run, so a
+  submission with it succeeds after its step. In 0.16.0 the termination
+  cancelled every owned run at once, which fired the token of a running step,
+  and a submission after the step failed with `Error::OwnerStepEnded`. Owned
+  work that must stop sooner must be cancelled with `WorkflowRuntime::cancel` or
+  `RunGroup::cancel`.
 
 ### Removed
 
@@ -55,6 +63,8 @@ and this project adheres to
 - `RunGroup::resume`, `JobGroup::resume` and `JobGroup::resume_with`, which ran
   the members of the stored manifest that did not succeed. A caller must submit
   the group again with its members.
+- `Error::OwnerStepEnded`, which a submission with the `Owner` of an ended step
+  returned. A match on `Error` must drop the variant.
 
 ### Fixed
 
@@ -102,9 +112,6 @@ and this project adheres to
 - The memo sweep deletes the run KV entries of a run in transactions of at most
   256 keys. In 0.16.0 it deleted them in one transaction, whose size grew with
   the entries that the run wrote.
-- `WorkflowRuntime::cancel` of an owner cancels the owned work on each queue,
-  also when a running attempt of the owner's step submits owned work to a new
-  queue during the cancel. In 0.16.0 the owned runs on that queue kept running.
 - The memo sweep leaves the members of a group, which the removal of the group
   removes, so `RunGroup::results` and `JobGroup::join` read every member until
   then. In 0.16.0 the sweep deleted the result of a member after the memo

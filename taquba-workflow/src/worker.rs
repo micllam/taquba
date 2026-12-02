@@ -16,9 +16,7 @@ use crate::error::{self, Error, worker_error};
 use crate::group::Membership;
 use crate::keys::{HEADER_RUN_ID, HEADER_STEP, RunId, next_step_job_id, submitter_headers};
 use crate::kv::KvReadHandle;
-use crate::owner::{
-    HEADER_OWNED, HEADER_OWNER, OwnedQueues, Owner, OwnerRef, OwnerStep, SubmissionId,
-};
+use crate::owner::{HEADER_OWNER, Owner, OwnerRef, SubmissionId};
 use crate::runner::{Delivery, Step, StepError, StepErrorKind, StepOutcome, StepRunner, Trigger};
 use crate::runtime::{RuntimeCore, RuntimeInner, StepEnqueueOpts};
 use crate::terminal::{CancelOrigin, TerminalStatus};
@@ -167,11 +165,7 @@ impl RuntimeCore {
         submission: Submission,
     ) -> WorkerError {
         if err.kind == StepErrorKind::Permanent || claimed.job.is_last_attempt() {
-            let owner = submission.owner(self.namespace.queue(), &claimed.run_id);
-            match self.owned_queues(owner).await {
-                Ok(owned) => self.terminating_failure(claimed, err, submission, &owned),
-                Err(read) => worker_error(read),
-            }
+            self.terminating_failure(claimed, err, submission)
         } else {
             err.into_worker_error()
         }
@@ -185,10 +179,9 @@ impl RuntimeCore {
         claimed: &ClaimedStep<'_>,
         error: StepError,
         submission: Submission,
-        owned: &OwnedQueues,
     ) -> WorkerError {
         let ending = Ending::failed(error.message.clone(), Some(error.kind));
-        let effects = self.termination_effects(claimed, ending, None, submission, owned);
+        let effects = self.termination_effects(claimed, ending, None, submission);
         FailWith::new(error.into_worker_error(), effects).into()
     }
 
@@ -213,11 +206,7 @@ impl RuntimeCore {
             }
             None => None,
         };
-        let owned = self
-            .owned_queues(submission.owner(self.namespace.queue(), &claimed.run_id))
-            .await
-            .map_err(worker_error)?;
-        Ok(self.termination_effects(claimed, ending, result, submission, &owned))
+        Ok(self.termination_effects(claimed, ending, result, submission))
     }
 
     /// The settlement of `outcome` for `claimed`: the effects of the run's
@@ -235,8 +224,8 @@ impl RuntimeCore {
         submission: Submission,
     ) -> Result<SettlementEffects, WorkerError> {
         match (outcome, external_cancel) {
-            (_, Some(ExternalCancel { reason, origin })) => {
-                let ending = Ending::cancelled(origin, reason);
+            (_, Some(ExternalCancel { reason })) => {
+                let ending = Ending::cancelled(CancelOrigin::Request, reason);
                 self.terminate_recorded(claimed, ending, None, submission)
                     .await
             }
@@ -287,7 +276,6 @@ impl RuntimeCore {
 /// request on the run record.
 pub(crate) struct ExternalCancel {
     pub(crate) reason: Option<String>,
-    pub(crate) origin: CancelOrigin,
 }
 
 impl<R: StepRunner> RuntimeInner<R> {
@@ -300,9 +288,6 @@ impl<R: StepRunner> RuntimeInner<R> {
         payload: &[u8],
         lease: &LeaseHandle,
     ) -> Result<SettlementEffects, WorkerError> {
-        if let Some(owner) = job.headers.get(HEADER_OWNED) {
-            return self.core.cancel_owned(job, owner).await;
-        }
         let claimed = match ClaimedStep::parse(job) {
             Ok(claimed) => claimed,
             Err(err) => {
@@ -339,7 +324,21 @@ impl<R: StepRunner> RuntimeInner<R> {
             .map_err(worker_error)?
             .ok_or_else(|| worker_error(Error::InconsistentRunState(run_id.clone())))?;
         if let Some(request) = &record.cancel_request {
-            let ending = Ending::cancelled(request.origin.into(), request.reason.clone());
+            let ending = Ending::cancelled(CancelOrigin::Request, request.reason.clone());
+            return self
+                .core
+                .terminate_recorded(&claimed, ending, None, Submission::from(&record))
+                .await;
+        }
+        // An owned run whose owner has ended is settled as cancelled without
+        // running. A failed read of the owner's record retries the step.
+        if let Some(owner) = &claimed.owner
+            && self.core.owner_ended(owner).await.map_err(worker_error)?
+        {
+            let ending = Ending::cancelled(
+                CancelOrigin::Owner,
+                Some(crate::owner::OWNER_TERMINATED.to_string()),
+            );
             return self
                 .core
                 .terminate_recorded(&claimed, ending, None, Submission::from(&record))
@@ -353,7 +352,6 @@ impl<R: StepRunner> RuntimeInner<R> {
         let claim_cancel = lease.cancel_token().clone();
 
         let effects_handle = EffectsHandle::for_delivery(&self.core.namespace, run_id);
-        let owner_step = lease.fence().map(OwnerStep::new);
         let step = Step {
             delivery: Delivery {
                 run_id: run_id.clone(),
@@ -381,7 +379,6 @@ impl<R: StepRunner> RuntimeInner<R> {
                 owner: Owner {
                     run: Submission::from(&record).owner(self.core.namespace.queue(), run_id),
                     queue: Some(self.core.queue.clone()),
-                    step: owner_step.clone(),
                 },
             },
             step_number,
@@ -409,17 +406,12 @@ impl<R: StepRunner> RuntimeInner<R> {
         // retained handle clone after this point cannot join the settlement, so
         // staging it errors.
         let staged = effects_handle.seal_and_take();
-        // Every owned submission of the step has committed or fails from here,
-        // so a termination below reads all of the owner's queues.
-        if let Some(owner_step) = &owner_step {
-            owner_step.seal().await;
-        }
         let replayed_step_output = replayed.is_some();
         let caller_effects = replayed.unwrap_or(staged);
 
         // A request that lands after this read is recorded on the run record
         // and settles the next step before it runs. A token fired by a request
-        // reads the request's reason and origin from the run record.
+        // reads the request's reason from the run record.
         let external_cancel = if claim_cancel.is_cancelled() {
             let request = self
                 .core
@@ -428,15 +420,8 @@ impl<R: StepRunner> RuntimeInner<R> {
                 .await
                 .map_err(worker_error)?
                 .and_then(|record| record.cancel_request);
-            Some(match request {
-                Some(request) => ExternalCancel {
-                    reason: request.reason,
-                    origin: request.origin.into(),
-                },
-                None => ExternalCancel {
-                    reason: None,
-                    origin: CancelOrigin::Request,
-                },
+            Some(ExternalCancel {
+                reason: request.and_then(|request| request.reason),
             })
         } else {
             None

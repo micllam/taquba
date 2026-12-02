@@ -72,12 +72,6 @@ pub enum Error {
     #[error("count `{0}` uses the reserved `workflow/` prefix")]
     ReservedCountName(String),
 
-    /// A submission named an [`crate::Owner`] whose step has returned or lost
-    /// its claim. A submission with an owner must happen during the owner's
-    /// step.
-    #[error("the step of owner run `{0}` has ended")]
-    OwnerStepEnded(RunId),
-
     /// A submission named an [`crate::Owner`] of a runtime over another
     /// [`taquba::Queue`], or of [`crate::Delivery::detached`]. The owned
     /// runtime must share the owner's queue to read the owner's record.
@@ -219,7 +213,6 @@ impl Error {
             | Self::ReservedKvKey(_)
             | Self::ReservedCountName(_)
             | Self::CompareInEffects
-            | Self::OwnerStepEnded(_)
             | Self::OwnerOfAnotherQueue(_)
             | Self::ReservedQueue(_)
             | Self::ConflictingKvEffect(_)
@@ -293,7 +286,6 @@ mod tests {
             (Error::ReservedKvKey("workflow/x".into()), true),
             (Error::ReservedCountName("workflow/x".into()), true),
             (Error::CompareInEffects, true),
-            (Error::OwnerStepEnded(rid("owner")), true),
             (Error::OwnerOfAnotherQueue(rid("owner")), true),
             (Error::ReservedQueue("workflow-steps".into()), true),
             (Error::ConflictingKvEffect("k".into()), true),

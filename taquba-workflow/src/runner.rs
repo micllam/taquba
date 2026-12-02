@@ -128,8 +128,8 @@ pub struct Delivery {
     /// See [`KvReadHandle`] for the read semantics.
     pub kv: KvReadHandle,
     /// This run as the owner of the runs that the step submits with
-    /// [`RunOptions::owner`](crate::RunOptions::owner). The run's termination
-    /// cancels them.
+    /// [`RunOptions::owner`](crate::RunOptions::owner). Once the run has
+    /// terminated, each of them ends at the claim of its next step.
     pub owner: Owner,
 }
 
@@ -167,7 +167,6 @@ impl Delivery {
                     submission_id: SubmissionId::detached(),
                 },
                 queue: None,
-                step: None,
             },
         }
     }

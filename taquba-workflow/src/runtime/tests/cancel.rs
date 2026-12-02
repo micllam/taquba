@@ -469,7 +469,7 @@ async fn cancel_reports_not_active_for_a_run_that_terminates_after_the_request_i
         .expect("step 0 is claimable");
     let core = &runtime.inner.core;
     let (submission, request) = core
-        .request_cancel(&handle.run_id, None, CancelOrigin::Request)
+        .request_cancel(&handle.run_id, None)
         .await
         .unwrap()
         .expect("the run is active");
@@ -742,7 +742,6 @@ async fn a_cancel_request_does_not_reach_a_re_submission_of_the_run_id() {
     // the new run alone.
     let request = crate::durable::DurableCancelRequest {
         reason: None,
-        origin: CancelOrigin::Request.into(),
         requested_at_ms: 10_000,
     };
     let submission = crate::durable::Submission::from(&earlier);

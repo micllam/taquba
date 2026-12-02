@@ -55,9 +55,14 @@ pub struct RunOptions {
     /// `None`, the step-0 job is claimable at once.
     pub run_at: Option<SystemTime>,
     /// The run that owns this run, from [`Delivery::owner`](crate::Delivery) of
-    /// one of its steps. The owner's termination cancels this run. A duplicate
-    /// submission keeps the owner of the first, and a group submission makes
-    /// each member an owned run.
+    /// one of its steps. Once the owner has terminated, this run ends as
+    /// cancelled at the claim of its next step: a running step finishes its
+    /// attempt, and a waiting or scheduled step ends at its wake. A step whose
+    /// work must stop sooner must be cancelled with [`WorkflowRuntime::cancel`]
+    /// or [`RunGroup::cancel`]. A duplicate submission keeps the owner of the
+    /// first, and a group submission makes each member an owned run.
+    ///
+    /// [`RunGroup::cancel`]: crate::RunGroup::cancel
     pub owner: Option<Owner>,
 }
 

@@ -11,7 +11,7 @@ use crate::durable::{
 use crate::effects::TerminalEffects;
 use crate::error::Result;
 use crate::group::terminated_member;
-use crate::owner::{OwnedQueues, SubmissionId};
+use crate::owner::SubmissionId;
 use crate::sweep::run_periodically;
 use crate::terminal::{RunTermination, TerminatedRun};
 use crate::worker::{ClaimedStep, Ending};
@@ -81,10 +81,7 @@ impl RuntimeCore {
     /// outcome, or the pending step a cancellation removes, and the run ends
     /// with `ending`. `result` contains the stored reference and the bytes of
     /// the result of a succeeded run, and `submission` comes from the run
-    /// record. `owned` contains the queues of the run's owned work as the
-    /// caller read them after the run's step ended, and the effects cancel the
-    /// work on each queue. The termination of an owned run deletes its index
-    /// entry.
+    /// record.
     ///
     /// The effects are pure: this function does not write or mutate state, so a
     /// caller that builds them and then commits a non-terminal outcome does not
@@ -98,7 +95,6 @@ impl RuntimeCore {
         ending: Ending,
         result: Option<(DurableResult, Vec<u8>)>,
         submission: Submission,
-        owned: &OwnedQueues,
     ) -> SettlementEffects {
         let (reference, result) = result.unzip();
         let termination = self.termination(terminal_step, ending, reference, submission);
@@ -129,10 +125,6 @@ impl RuntimeCore {
             );
             effects = effects.count_down(membership.count_name(&self.namespace));
         }
-        if let Some(owner) = &terminal_step.owner {
-            effects = effects.kv_delete(self.namespace.owned_run(owner, run_id));
-        }
-        effects = self.owner_termination_effects(effects, owned);
         // The removal of its group removes a member.
         match (&self.memo_sweep, &terminal_step.membership) {
             (Some(sweep), None) => sweep.mark(effects, run_id, terminated_at_ms),
@@ -187,11 +179,8 @@ impl RuntimeCore {
                 .unwrap_or_else(|| "step dead-lettered outside the worker".to_string());
             let ending = Ending::failed(error, None);
             let submission = Submission::from(&record);
-            let owned = self
-                .owned_queues(submission.owner(self.namespace.queue(), run_id))
-                .await?;
             let effects = self
-                .termination_effects(&claimed, ending, None, submission, &owned)
+                .termination_effects(&claimed, ending, None, submission)
                 .job_compare(job.id.clone(), JobStatus::Dead);
             match self.queue.commit_effects(effects).await {
                 Ok(_) => {}

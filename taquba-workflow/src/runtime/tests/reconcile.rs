@@ -195,11 +195,12 @@ async fn a_dead_letter_beside_a_requeue_in_one_interval_is_reconciled() {
         .await
         .unwrap()
         .unwrap();
-    // A second dead job, which a worker acknowledges after its requeue: the
-    // cancel job of an owner without owned runs.
-    let owner = format!("workflow-steps:o:{}", queue.next_job_id());
-    let headers =
-        std::collections::HashMap::from([(crate::owner::HEADER_OWNED.to_string(), owner)]);
+    // A second dead job, which a worker acknowledges after its requeue: a step
+    // job of a run without a record.
+    let headers = std::collections::HashMap::from([
+        (crate::keys::HEADER_RUN_ID.to_string(), "stray".to_string()),
+        (crate::keys::HEADER_STEP.to_string(), "0".to_string()),
+    ]);
     let other = queue
         .enqueue_with(
             "workflow-steps",
