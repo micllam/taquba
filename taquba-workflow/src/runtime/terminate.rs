@@ -140,9 +140,9 @@ impl RuntimeCore {
     /// current-step pointer refers to identifies the case, because every
     /// worker-path dead-letter deletes the pointer in its own transaction and a
     /// re-submission of the run id refers to a new job. The termination
-    /// compares the pointer and that the job is still dead, so a requeue of the
-    /// job or another pass after the read leaves the run to the first
-    /// transition. The run terminates as
+    /// compares the pointer, so another pass after the read leaves the run to
+    /// the first transition, and a requeue of the job after the read loses to
+    /// the termination. The run terminates as
     /// [`TerminalStatus::Failed`](crate::TerminalStatus::Failed) with the queue
     /// record's last error, through the same effects as a worker-path
     /// termination committed as one transaction without a transition of their
@@ -179,16 +179,10 @@ impl RuntimeCore {
                 .unwrap_or_else(|| "step dead-lettered outside the worker".to_string());
             let ending = Ending::failed(error, None);
             let submission = Submission::from(&record);
-            let effects = self
-                .termination_effects(&claimed, ending, None, submission)
-                .job_compare(job.id.clone(), JobStatus::Dead);
+            let effects = self.termination_effects(&claimed, ending, None, submission);
             match self.queue.commit_effects(effects).await {
                 Ok(_) => {}
-                Err(
-                    taquba::Error::KvCompareFailed { .. } | taquba::Error::JobCompareFailed { .. },
-                ) => {
-                    continue;
-                }
+                Err(taquba::Error::KvCompareFailed { .. }) => continue,
                 Err(err) => return Err(err.into()),
             }
             warn!(run_id = %run_id, step_number = claimed.step_number, job_id = %job.id, "terminated a run whose step was dead-lettered outside the worker");

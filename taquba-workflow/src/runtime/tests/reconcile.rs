@@ -309,7 +309,7 @@ async fn two_concurrent_reconciliations_terminate_a_dead_step_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reconciliation_after_a_requeue_of_its_step_leaves_the_run_to_the_worker() {
+async fn a_reconciliation_after_a_requeue_of_its_step_terminates_the_run_once() {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
 
@@ -369,7 +369,7 @@ async fn a_reconciliation_after_a_requeue_of_its_step_leaves_the_run_to_the_work
     let run_id = crate::worker::ClaimedStep::parse(&job).unwrap().run_id;
 
     // A pass reads the dead step and pauses in its termination. An operator
-    // requeues the step, and a worker claims it before the pass commits.
+    // requeues the step, and a worker runs it before the pass commits.
     let pass = tokio::spawn({
         let runtime = runtime.clone();
         async move { runtime.inner.core.reconcile_dead_steps().await }
@@ -381,7 +381,7 @@ async fn a_reconciliation_after_a_requeue_of_its_step_leaves_the_run_to_the_work
     let shutdown = spawn_runtime(runtime.clone());
     gate.claimed().await;
     go.send(()).unwrap();
-    assert_eq!(pass.await.unwrap().unwrap(), 0);
+    assert_eq!(pass.await.unwrap().unwrap(), 1);
     gate.release();
     for _ in 0..200 {
         let job = queue.view().get_job(&job.id).await.unwrap();
@@ -392,9 +392,10 @@ async fn a_reconciliation_after_a_requeue_of_its_step_leaves_the_run_to_the_work
     }
     let _ = shutdown.send(());
 
-    // The worker terminated the run with the outcome of its runner.
+    // The pass terminated the run, and the settlement of the worker found the
+    // step ended.
     let outcome = runtime.wait(&run_id).await.unwrap();
-    assert_eq!(outcome.termination.error.as_deref(), Some("no"));
+    assert_eq!(outcome.termination.error.as_deref(), Some("hung"));
     let count = ns().group_count_name(&rid("g"));
     let at_zero = SettlementEffects::default().count_compare(count, 0);
     queue.commit_effects(at_zero).await.unwrap();
