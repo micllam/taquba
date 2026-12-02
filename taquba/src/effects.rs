@@ -13,11 +13,10 @@ use crate::expiry::ExpiryIndex;
 use crate::job::{JobRecord, JobStatus};
 use crate::keys::{QueueName, dedup_index_key, job_index_key, user_scoped_key};
 use crate::kv::{kv_state_matches, validate_kv_value_size};
-use crate::lease::ClaimFence;
 use crate::options::EnqueueOptions;
 use crate::queue::{EnqueueResult, validate_id_override};
 use crate::queue_core::QueueCore;
-use crate::txn::{Txn, job_status_matches, read_claim};
+use crate::txn::{Txn, job_status_matches};
 
 /// One enqueue contained in [`SettlementEffects`]. The serde form stores the
 /// payload as bytes.
@@ -114,10 +113,6 @@ pub struct JobCompare {
 pub struct SettlementEffects {
     /// The conditions on user KV keys under which the effects apply.
     pub kv_compares: Vec<KvCompare>,
-    /// The claim that must be live for the effects to apply. A claim that has
-    /// ended fails the settlement with [`Error::ClaimLost`], and a commit that
-    /// ends the claim before this one commits retries the settlement.
-    pub claim_fence: Option<ClaimFence>,
     /// Jobs enqueued atomically with the settlement.
     pub enqueues: Vec<EnqueueRequest>,
     /// Writes applied to the caller KV namespace. Values are size-capped at
@@ -163,13 +158,6 @@ impl SettlementEffects {
     #[must_use]
     pub fn kv_compare(mut self, compare: KvCompare) -> Self {
         self.kv_compares.push(compare);
-        self
-    }
-
-    /// Set [`Self::claim_fence`].
-    #[must_use]
-    pub fn claim_fence(mut self, fence: ClaimFence) -> Self {
-        self.claim_fence = Some(fence);
         self
     }
 
@@ -257,7 +245,6 @@ pub(crate) struct PreparedJob {
 #[derive(Default)]
 pub(crate) struct PreparedEffects {
     pub(crate) kv_compares: Vec<KvCompare>,
-    pub(crate) claim_fence: Option<ClaimFence>,
     pub(crate) prepared_jobs: Vec<PreparedJob>,
     pub(crate) kv_writes: HashMap<Vec<u8>, Vec<u8>>,
     pub(crate) kv_deletes: Vec<Vec<u8>>,
@@ -367,7 +354,6 @@ impl QueueCore {
             .collect::<Result<Vec<_>>>()?;
         Ok(PreparedEffects {
             kv_compares: effects.kv_compares,
-            claim_fence: effects.claim_fence,
             prepared_jobs,
             kv_writes: effects.kv_writes,
             kv_deletes: effects.kv_deletes,
@@ -440,18 +426,14 @@ impl QueueCore {
         Ok(())
     }
 
-    /// Check the claim fence of `prepared` and stage its writes other than the
-    /// count changes. A fence of a claim that has ended returns
-    /// [`Error::ClaimLost`]. A dedup hit downgrades that enqueue to
-    /// [`EnqueueResult::AlreadyEnqueued`] without affecting the rest.
+    /// Stage the writes of `prepared` other than the count changes. A dedup hit
+    /// downgrades that enqueue to [`EnqueueResult::AlreadyEnqueued`] without
+    /// affecting the rest.
     pub(crate) async fn stage_effect_writes(
         &self,
         txn: &mut Txn,
         prepared: &PreparedEffects,
     ) -> Result<Vec<EnqueueResult>> {
-        if let Some(fence) = &prepared.claim_fence {
-            read_claim(txn, &fence.0).await?;
-        }
         let mut results = Vec::with_capacity(prepared.prepared_jobs.len());
         for prepared_job in &prepared.prepared_jobs {
             results.push(match self.stage_job_writes(txn, prepared_job).await? {

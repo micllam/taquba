@@ -367,29 +367,17 @@ pub(crate) async fn job_status_matches(
     Ok(JobRecord::decode(&current_key, &bytes)?.status == status)
 }
 
-/// Verify that the claim `claim` is still live, without ending it: the claimed
-/// record joins the read set of `txn`, so a commit that ends the claim before
-/// `txn` commits fails `txn` with a conflict. Returns the record's key and the
-/// stored record, or [`Error::ClaimLost`] when the claim has ended.
-///
-/// This is the fence every settlement and every claim fence passes through. The
-/// claimed key contains the claim id, so the record exists only while the claim
-/// is live, and a settlement after a requeue, a reap or a re-claim does not
-/// find it. Call it inside the retry loop so a retry reads the record again. A
-/// renewal changes neither the claim id nor the record, so a claim held across
-/// a renewal still settles.
+/// The key and the record of the claim `claim` while the claim is live, or
+/// `None` once it has ended. The claimed record joins the read set of `txn`, so
+/// a commit that ends the claim before `txn` commits fails `txn` with a
+/// conflict. The claimed key contains the claim id, so the record exists only
+/// while the claim is live, and a settlement after a requeue, a reap or a
+/// re-claim does not find it. A renewal changes neither the claim id nor the
+/// record, so a claim held across a renewal still settles.
 ///
 /// A settlement that writes a record must base it on the returned record, which
 /// includes changes committed during the claim (a cancel's `cancel_requested`
 /// flag). The claim's own copy predates them.
-pub(crate) async fn read_claim(
-    txn: &DbTransaction,
-    claim: &ClaimKey,
-) -> Result<(Vec<u8>, JobRecord)> {
-    find_claim(txn, claim).await?.ok_or(Error::ClaimLost)
-}
-
-/// [`read_claim`] with `None` for a claim that has ended.
 async fn find_claim(txn: &DbTransaction, claim: &ClaimKey) -> Result<Option<(Vec<u8>, JobRecord)>> {
     let key = claim.record_key();
     txn.mark_read([&key])?;

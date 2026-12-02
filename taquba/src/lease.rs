@@ -15,13 +15,6 @@ use crate::lease_registry::LeaseRegistry;
 /// runs to its declared bound still has lease left to settle in.
 pub(crate) const SETTLEMENT_MARGIN: Duration = Duration::from_secs(5);
 
-/// A condition of [`crate::SettlementEffects`] that a claim is still the live
-/// claim of its job, from [`LeaseHandle::fence`]. The claim's own settlement
-/// ends the claim, so a fence belongs on other effects that commit during the
-/// claim, such as an enqueue or [`crate::Queue::commit_effects`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimFence(pub(crate) ClaimKey);
-
 /// A handle on one claim's lease and cancellation token, which
 /// [`crate::Claim::lease`] returns and the worker loop passes to
 /// [`crate::Worker::process`].
@@ -73,15 +66,6 @@ impl LeaseHandle {
             inner: None,
             cancel: CancellationToken::new(),
         }
-    }
-
-    /// The fence of this claim, which effects add with
-    /// [`crate::SettlementEffects::claim_fence`] to commit only while the claim
-    /// is live. A detached handle does not have a fence.
-    pub fn fence(&self) -> Option<ClaimFence> {
-        self.inner
-            .as_ref()
-            .map(|inner| ClaimFence(inner.key.clone()))
     }
 
     /// The delivery's cooperative cancellation token, fired by

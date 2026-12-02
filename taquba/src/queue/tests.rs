@@ -1529,42 +1529,6 @@ async fn commit_effects_applies_the_effects_only_when_every_compare_matches() {
 }
 
 #[tokio::test]
-async fn a_claim_fence_applies_the_effects_only_while_the_claim_is_live() {
-    let q = Queue::open(make_store(), "test").await.unwrap();
-    q.enqueue("work", b"job".to_vec()).await.unwrap();
-    let claim = q
-        .claim("work", Duration::from_secs(30))
-        .await
-        .unwrap()
-        .unwrap();
-    let fence = claim.lease().fence().expect("a claimed handle");
-    let effects = |value: &[u8]| {
-        SettlementEffects::default()
-            .claim_fence(fence.clone())
-            .kv_put(b"k".to_vec(), value.to_vec())
-    };
-
-    q.commit_effects(effects(b"live")).await.unwrap();
-    assert_eq!(
-        q.view().kv_get(b"k").await.unwrap().as_deref(),
-        Some(b"live".as_slice())
-    );
-
-    q.ack(&claim).await.unwrap();
-    assert!(matches!(
-        q.commit_effects(effects(b"ended")).await,
-        Err(Error::ClaimLost)
-    ));
-    assert_eq!(
-        q.view().kv_get(b"k").await.unwrap().as_deref(),
-        Some(b"live".as_slice())
-    );
-    assert!(LeaseHandle::detached().fence().is_none());
-
-    q.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn enqueue_with_effects_applies_no_effects_on_a_dedup_hit() {
     let q = Queue::open(make_store(), "test").await.unwrap();
     let index = ExpiryIndex::new(b"expiry/".to_vec());

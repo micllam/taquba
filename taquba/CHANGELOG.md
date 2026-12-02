@@ -87,6 +87,9 @@ and this project adheres to
 - `Queue::lease_handle` is removed, and `Claim::lease` returns the `LeaseHandle`
   of a claim, so a handle refers to the lease of its own queue. A caller must
   now call `claim.lease()` in place of `queue.lease_handle(&claim)`.
+- `ClaimFence`, `LeaseHandle::fence` and `SettlementEffects::claim_fence` are
+  removed, with the condition of effects on a live claim. A caller that needs
+  the condition must apply the effects in the settlement of the claim.
 
 ### Fixed
 
