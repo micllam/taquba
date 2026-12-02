@@ -57,9 +57,9 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     }
 
     /// The object-store path prefix of the runtime's [`MemoStore`]: the memo
-    /// entries, the results of succeeded runs and the manifests of run groups.
-    /// Defaults to `"{queue_name}-memo"`, so runtimes with distinct queue names
-    /// on one object store have distinct memo namespaces.
+    /// entries and the results of succeeded runs. Defaults to
+    /// `"{queue_name}-memo"`, so runtimes with distinct queue names on one
+    /// object store have distinct memo namespaces.
     #[must_use]
     pub fn memo_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.memo_prefix = Some(prefix.into());

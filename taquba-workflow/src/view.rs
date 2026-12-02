@@ -260,30 +260,24 @@ impl WorkflowView {
             .map_err(Error::from)
     }
 
-    /// The status of the run group `group_id`: the members of the manifest of
-    /// its incarnation, counted by the state of their member records. It is
-    /// `None` when the manifest is absent, for a group never submitted or
-    /// removed.
+    /// The status of the run group `group_id`: the members of its incarnation,
+    /// counted by the state of their member records. It is `None` without a
+    /// record, for a group never submitted or removed.
     pub async fn group_status(&self, group_id: &RunId) -> Result<Option<GroupStatus>> {
-        let Some(incarnation) =
-            group::read_incarnation(&self.queue, &self.namespace, &self.memos, group_id).await?
+        let Some((_, record)) = group::group_record(&self.queue, &self.namespace, group_id).await?
         else {
             return Ok(None);
         };
         let mut status = GroupStatus {
             group_id: group_id.clone(),
-            total: incarnation.manifest.members.len(),
+            total: usize::try_from(record.member_count).unwrap_or(usize::MAX),
             pending: 0,
             succeeded: 0,
             failed: 0,
             cancelled: 0,
         };
-        let members = group::read_members(
-            &self.queue,
-            &self.namespace,
-            group_id,
-            &incarnation.manifest_id,
-        );
+        let members =
+            group::read_members(&self.queue, &self.namespace, group_id, &record.manifest_id);
         for member in members.await? {
             match member.status() {
                 None => status.pending += 1,

@@ -119,23 +119,16 @@ pub enum Error {
     #[error("run `{0}` not found")]
     RunNotFound(RunId),
 
-    /// A group operation waited on a member of the manifest that was not
-    /// submitted. A later submission of the group submits it.
-    #[error("member `{key}` of group `{group_id}` was not submitted")]
-    MemberNotSubmitted {
-        /// The group id.
-        group_id: RunId,
-        /// The member's key.
-        key: String,
-    },
-
-    /// A read of one member named a key outside the group's manifest.
-    #[error("group `{group_id}` has no member `{key}`")]
+    /// A read of a group found no member record: for the member `key`, a key
+    /// outside the member set or a member not submitted, and without a key, a
+    /// member of the set not submitted. A later submission of the group submits
+    /// each member of the set.
+    #[error("{}", missing_member(group_id, key.as_deref()))]
     MemberNotFound {
         /// The group id.
         group_id: RunId,
-        /// The key.
-        key: String,
+        /// The key that the read named.
+        key: Option<String>,
     },
 
     /// Two members of one group have the same key.
@@ -143,13 +136,12 @@ pub enum Error {
     DuplicateMemberKey(String),
 
     /// A submission to an existing group supplied a different member set than
-    /// the group's manifest.
+    /// the one that the group's record contains.
     #[error("group `{0}` exists with a different member set")]
     GroupMismatch(RunId),
 
     /// A group operation or a [`Trigger::OnGroup`](crate::Trigger::OnGroup)
-    /// named a group without a record, or without the manifest that its record
-    /// identifies.
+    /// named a group without a record.
     #[error("group `{0}` not found")]
     GroupNotFound(RunId),
 
@@ -219,7 +211,6 @@ impl Error {
             | Self::Serialization(_)
             | Self::Deserialization(_)
             | Self::RunNotFound(_)
-            | Self::MemberNotSubmitted { .. }
             | Self::MemberNotFound { .. }
             | Self::DuplicateMemberKey(_)
             | Self::GroupMismatch(_)
@@ -236,6 +227,14 @@ impl Error {
 /// error and a retrying error otherwise.
 pub(crate) fn worker_error(err: impl Into<Error>) -> taquba::WorkerError {
     crate::runner::StepError::from(err.into()).into_worker_error()
+}
+
+/// The message of [`Error::MemberNotFound`].
+fn missing_member(group_id: &RunId, key: Option<&str>) -> String {
+    match key {
+        Some(key) => format!("group `{group_id}` has no record of member `{key}`"),
+        None => format!("group `{group_id}` has a member without a record"),
+    }
 }
 
 /// Result alias used throughout the crate.
@@ -321,16 +320,9 @@ mod tests {
                 true,
             ),
             (
-                Error::MemberNotSubmitted {
-                    group_id: rid("b"),
-                    key: "k".into(),
-                },
-                true,
-            ),
-            (
                 Error::MemberNotFound {
                     group_id: rid("b"),
-                    key: "k".into(),
+                    key: Some("k".into()),
                 },
                 true,
             ),

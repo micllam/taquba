@@ -26,10 +26,11 @@ and this project adheres to
   the control queue and of every scheduled job. A sender must cancel the command
   job of a waiting submission with a `CancelEntry`.
 - The memo entries and the result of a run are stored under its submission, so a
-  run id submitted again starts with empty memos. The manifest of a group has an
-  id that a KV record of the group names. In 0.16.0 they were stored under the
-  run id and the group id alone. An upgrade needs a new store, as the new layout
-  of `taquba` does.
+  run id submitted again starts with empty memos. The KV record of a group
+  contains the count and a digest of its member set, which replace the manifest
+  object of the group. In 0.16.0 the memo entries and the result were stored
+  under the run id alone, and the manifest of a group under the group id. An
+  upgrade needs a new store, as the new layout of `taquba` does.
 - A runtime stores its runs and its groups in the KV namespace under its queue
   name, so two runtimes on one `Queue` keep apart the runs and the groups of one
   id. In 0.16.0 a run id or a group id named one run or one group for every
@@ -50,6 +51,15 @@ and this project adheres to
   and a submission after the step failed with `Error::OwnerStepEnded`. Owned
   work that must stop sooner must be cancelled with `WorkflowRuntime::cancel` or
   `RunGroup::cancel`.
+- `JobGroup::join` returns the results in key order, so the positional keys
+  `item-{i}` come in lexicographic order, with `item-10` before `item-2`. In
+  0.16.0 it returned them in the order of the submission. A caller that needs
+  another order must sort the results.
+- `Error::MemberNotFound` replaces `Error::MemberNotSubmitted`, and its key is
+  an `Option`. `RunGroup::result` returns it for a key outside the member set
+  and for a member not submitted, and `RunGroup::results` returns it without a
+  key, before its stream, for a group with a member not submitted. A match on
+  `Error::MemberNotSubmitted` must match `Error::MemberNotFound` instead.
 
 ### Removed
 
@@ -79,9 +89,8 @@ and this project adheres to
   next step scheduled indefinitely. In 0.16.0 the worker panicked on the
   overflow of the time.
 - `RunGroup::submit` and `JobGroup::submit` accept a later submission with the
-  members of the group in another order, and `JobGroup::join` returns the
-  results in the order of the first submission. In 0.16.0 the submission failed
-  with `Error::GroupMismatch`.
+  members of the group in another order. In 0.16.0 the submission failed with
+  `Error::GroupMismatch`.
 - `WorkflowRuntime::run` dead-letters a step job or a command job whose payload
   object is missing, and nacks one whose read of the payload store fails. The
   dead letter of a step fails its run. In 0.16.0 `run` ended with the error of

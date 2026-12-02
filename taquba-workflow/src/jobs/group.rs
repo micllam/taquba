@@ -1,7 +1,6 @@
 //! Groups of typed jobs: [`JobGroup`] submits many jobs as one durable set and
 //! joins their typed results.
 
-use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use futures_util::{Stream, StreamExt, TryStreamExt};
@@ -58,7 +57,7 @@ impl<J: Job> JobGroup<J> {
     }
 
     /// Submit `jobs` as the group's members, as [`RunGroup::submit`] submits
-    /// members: the first submission writes the group's manifest, a later one
+    /// members: the first submission writes the group's record, a later one
     /// with a different member set is rejected with
     /// [`Error::GroupMismatch`](crate::Error::GroupMismatch), one with the same
     /// set submits every member whose last recorded termination is not a
@@ -113,25 +112,13 @@ impl<J: Job> JobGroup<J> {
         })
     }
 
-    /// Wait until every member terminates and return their results in the order
-    /// of the group's first submission. See [`results`](Self::results).
+    /// Wait until every member terminates and return their results in key
+    /// order. Positional keys sort as strings, so `item-10` precedes `item-2`.
+    /// See [`results`](Self::results).
     pub async fn join(&self) -> Result<Vec<GroupResult<J>>> {
-        let manifest = self.group.manifest().await?;
-        let mut results: HashMap<String, std::result::Result<J::Output, JobError>> = HashMap::new();
-        let mut stream = std::pin::pin!(self.results().await?);
-        while let Some(result) = stream.try_next().await? {
-            results.insert(result.key, result.result);
-        }
-        Ok(manifest
-            .members
-            .into_iter()
-            .filter_map(|member| {
-                results.remove(&member.key).map(|result| GroupResult {
-                    key: member.key,
-                    result,
-                })
-            })
-            .collect())
+        let mut results: Vec<GroupResult<J>> = self.results().await?.try_collect().await?;
+        results.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        Ok(results)
     }
 
     /// The group's durable state. See [`RunGroup::status`].
@@ -199,7 +186,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_group_joins_its_results_in_its_first_order_and_reruns_failures() {
+    async fn a_group_joins_its_results_in_key_order_and_reruns_failures() {
         let (queue, store) = open_queue().await;
         let runs = Arc::new(AtomicU32::new(0));
         let runner = JobRunner::builder(queue, store)
@@ -211,26 +198,16 @@ mod tests {
         let jobs = || vec![Square { n: 3 }, Square { n: 13 }, Square { n: 2 }];
         let group = runner.group::<Square>(rid("squares"));
         group.submit(jobs()).await.unwrap();
-        let limits: Vec<Option<u32>> = group
-            .group
-            .manifest()
-            .await
-            .unwrap()
-            .members
-            .iter()
-            .map(|member| member.max_attempts)
-            .collect();
-        assert_eq!(limits, [Some(3), Some(13), Some(2)]);
         let results = tokio::time::timeout(std::time::Duration::from_secs(10), group.join())
             .await
             .expect("join finished in time")
             .unwrap();
         let keys: Vec<&str> = results.iter().map(|r| r.key.as_str()).collect();
-        assert_eq!(keys, ["square:3", "square:13", "square:2"]);
-        assert_eq!(results[0].result.as_ref().unwrap(), &9);
-        assert_eq!(results[2].result.as_ref().unwrap(), &4);
+        assert_eq!(keys, ["square:13", "square:2", "square:3"]);
+        assert_eq!(results[1].result.as_ref().unwrap(), &4);
+        assert_eq!(results[2].result.as_ref().unwrap(), &9);
         assert_eq!(group.result("square:2").await.unwrap().result.unwrap(), 4);
-        let failure = results[1].result.as_ref().unwrap_err();
+        let failure = results[0].result.as_ref().unwrap_err();
         assert_eq!(
             (failure.kind, failure.message.as_str()),
             (StepErrorKind::Permanent, "unlucky")
@@ -247,7 +224,7 @@ mod tests {
         );
 
         // A second submission in another order runs the failed member again
-        // only, and the join keeps the order of the first submission.
+        // only, and the join returns key order.
         group.submit(jobs().into_iter().rev()).await.unwrap();
         let results = tokio::time::timeout(std::time::Duration::from_secs(10), group.join())
             .await
@@ -255,7 +232,7 @@ mod tests {
             .unwrap();
         assert_eq!(runs.load(Ordering::SeqCst), 4);
         let keys: Vec<&str> = results.iter().map(|r| r.key.as_str()).collect();
-        assert_eq!(keys, ["square:3", "square:13", "square:2"]);
+        assert_eq!(keys, ["square:13", "square:2", "square:3"]);
 
         let err = group.submit(vec![Square { n: 3 }]).await.unwrap_err();
         assert!(matches!(err, Error::GroupMismatch(id) if id == "squares"));

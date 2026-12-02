@@ -371,12 +371,7 @@ async fn a_member_record_is_rewritten_only_by_the_terminating_settlement() {
         )
         .await
         .unwrap();
-    let manifest_id = runtime
-        .group(rid("g"))
-        .incarnation()
-        .await
-        .unwrap()
-        .manifest_id;
+    let manifest_id = runtime.group(rid("g")).record().await.unwrap().manifest_id;
     let member = crate::group::member_run_id(&rid("g"), &manifest_id, "m", 0);
     let outcome = wait_for(&runtime, &member).await;
     assert_eq!(outcome.termination.status, TerminalStatus::Failed);

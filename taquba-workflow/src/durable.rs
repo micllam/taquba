@@ -13,8 +13,8 @@
 //! reader calls [`decode`] or [`kv_record`], and the failure propagates as
 //! [`Error::Deserialization`](crate::Error::Deserialization): the run record
 //! with its terminal record, the current-step pointer, a member record read on
-//! its own and the group manifest, whose absence starts a new run or group. A
-//! new reader calls one of these and does not deserialize a record directly.
+//! its own and the group record, whose absence starts a new run or group. A new
+//! reader calls one of these and does not deserialize a record directly.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -126,22 +126,15 @@ impl From<&DurableRunRecord> for Submission {
     }
 }
 
-/// The record of a run group: the id of the manifest of its incarnation, a ULID
-/// that each first submission of the group creates.
+/// The record of a run group: its incarnation, a ULID that each first
+/// submission of the group creates, and the count and the digest of its member
+/// set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DurableGroupRecord {
     pub(crate) manifest_id: String,
-}
-
-/// The pending entry of a manifest that a first submission of a group writes
-/// before the record of the group.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum DurablePendingManifest {
-    /// The submission wrote the entry at `marked_at_ms`, and its record commit
-    /// compares the entry.
-    Writing { marked_at_ms: u64 },
-    /// A discard deletes the manifest object, then the entry.
-    Discarding,
+    pub(crate) member_count: u64,
+    /// The digest that [`crate::group::member_set_digest`] computes.
+    pub(crate) member_digest: String,
 }
 
 /// The cancellation request of a run, on its run record: the reason and the

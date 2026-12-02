@@ -32,8 +32,6 @@
 //! - `<prefix>/results/<run_id>/<submission>/<job_id>/<attempt>`: the result of
 //!   a run that succeeded, written by the attempt `attempt` of its final step's
 //!   job `job_id` before the settlement that terminates the run.
-//! - `<prefix>/groups/<group_id>/<manifest_id>`: the manifest of a run group,
-//!   written by the group module, whose KV record names `<manifest_id>`.
 //!
 //! # Cleanup
 //!
@@ -60,8 +58,7 @@ use crate::owner::SubmissionId;
 /// Backing store for [`Memo`] entries, parametrised by an [`ObjectStore`] and a
 /// path prefix. The runtime builds the [`Memo`] views of each step from it.
 ///
-/// The prefix contains the memo entries of each run, the results of succeeded
-/// runs and the manifests of run groups.
+/// The prefix contains the memo entries and the results of succeeded runs.
 #[derive(Clone)]
 pub struct MemoStore {
     objects: ObjectPrefix,
@@ -85,12 +82,6 @@ impl MemoStore {
         Self {
             objects: ObjectPrefix::new(store, prefix),
         }
-    }
-
-    /// The object store and prefix of the memo store, which the group manifests
-    /// share.
-    pub(crate) fn objects(&self) -> &ObjectPrefix {
-        &self.objects
     }
 
     /// Build a [`Memo`] bound to the step `step_number` of the submission

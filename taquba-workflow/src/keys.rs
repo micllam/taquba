@@ -112,8 +112,8 @@ pub const HEADER_GROUP: &str = "workflow.group";
 /// Header key identifying a grouped run's member key within its group, set
 /// together with [`HEADER_GROUP`].
 pub const HEADER_GROUP_KEY: &str = "workflow.group_key";
-/// Header key identifying the incarnation of the group of a grouped run, the id
-/// of its manifest, set together with [`HEADER_GROUP`].
+/// Header key identifying the incarnation of the group of a grouped run, set
+/// together with [`HEADER_GROUP`].
 pub(crate) const HEADER_GROUP_MANIFEST: &str = "workflow.group_manifest";
 
 pub(crate) const DEDUP_PREFIX: &str = "run:";
@@ -142,32 +142,28 @@ pub(crate) enum Section {
     /// [`EffectsHandle::put_run_kv`](crate::EffectsHandle::put_run_kv) and
     /// removed with the run by the memo sweep and the collection of its group.
     RunKv,
-    /// The records of run groups: `group-records/{group_id}`, which identifies
-    /// the manifest of the incarnation of the group.
+    /// The records of run groups: `group-records/{group_id}`, which contains
+    /// the incarnation of the group, the count of its members and the digest of
+    /// its member set.
     GroupRecords,
     /// The member records of the incarnations of run groups:
     /// `groups/{group_id}/{manifest_id}/{key}`, one per member, written with
     /// the member's submission and rewritten in the settlement that terminates
     /// it. The count of a group has the name `groups/{group_id}`.
     Groups,
-    /// The manifests that a first submission writes before the record of its
-    /// group: `pending-manifests/{group_id}/{manifest_id}`, with the time of
-    /// the entry.
-    PendingManifests,
     /// The incarnations of groups that a forget removed and whose state is
     /// waiting for its collection: `collections/{group_id}/{manifest_id}`.
     Collections,
 }
 
 impl Section {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::Runs,
         Self::Steps,
         Self::Terminals,
         Self::RunKv,
         Self::GroupRecords,
         Self::Groups,
-        Self::PendingManifests,
         Self::Collections,
     ];
 
@@ -179,7 +175,6 @@ impl Section {
             Self::RunKv => "run-kv",
             Self::GroupRecords => "group-records",
             Self::Groups => "groups",
-            Self::PendingManifests => "pending-manifests",
             Self::Collections => "collections",
         }
     }
@@ -283,14 +278,6 @@ impl Namespace {
         prefixed(&self.group_members(group_id, manifest_id), key)
     }
 
-    /// The key of the pending manifest `manifest_id` of the group `group_id`.
-    pub(crate) fn pending_manifest(&self, group_id: &RunId, manifest_id: &str) -> Vec<u8> {
-        self.key(
-            Section::PendingManifests,
-            &format!("{group_id}/{manifest_id}"),
-        )
-    }
-
     /// The key of the collection of the incarnation `manifest_id` of the group
     /// `group_id`.
     pub(crate) fn collection(&self, group_id: &RunId, manifest_id: &str) -> Vec<u8> {
@@ -311,8 +298,8 @@ impl Namespace {
         self.entity_range(section, group_id)
     }
 
-    /// The group id and the manifest id of `key`, an entry of `section` that
-    /// [`Self::pending_manifest`] or [`Self::collection`] built.
+    /// The group id and the incarnation of `key`, an entry of `section` that
+    /// [`Self::collection`] built.
     pub(crate) fn incarnation_of(&self, section: Section, key: &[u8]) -> Option<(RunId, String)> {
         let suffix = std::str::from_utf8(key.strip_prefix(self.prefix(section))?).ok()?;
         let (group_id, manifest_id) = suffix.split_once('/')?;

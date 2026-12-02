@@ -134,17 +134,16 @@
 //!
 //! A [`JobGroup`] is a [`RunGroup`](crate::RunGroup) of jobs of one type:
 //! [`JobRunner::group`] identifies the group, [`JobGroup::submit`] writes its
-//! manifest and submits the members, and [`JobGroup::join`] waits for every
-//! member and returns the typed results in the order of the first submission.
-//! Members are identified within the group by key (the job's
-//! [`Job::idempotency_key`], or the positional `item-{i}`), and a member's job
-//! id is derived from the group's incarnation, its key and its count of earlier
-//! runs. A second submission of the same set runs again every member that did
-//! not succeed, so a step that fans out re-submits its group on a retry and
-//! joins the recorded results of the members that completed.
-//! [`JobGroup::status`], [`JobGroup::cancel`] and [`JobGroup::forget`] delegate
-//! to the run group's methods, and [`JobGroup::forget`] removes the group's
-//! state.
+//! record and submits the members, and [`JobGroup::join`] waits for every
+//! member and returns the typed results in key order. Members are identified
+//! within the group by key (the job's [`Job::idempotency_key`], or the
+//! positional `item-{i}`), and a member's job id is derived from the group's
+//! incarnation, its key and its count of earlier runs. A second submission of
+//! the same set runs again every member that did not succeed, so a step that
+//! fans out re-submits its group on a retry and joins the recorded results of
+//! the members that completed. [`JobGroup::status`], [`JobGroup::cancel`] and
+//! [`JobGroup::forget`] delegate to the run group's methods, and
+//! [`JobGroup::forget`] removes the group's state.
 //!
 //! ```ignore
 //! let group = runner.group::<FetchPage>(RunId::new(format!("fetch-{run_id}"))?);
