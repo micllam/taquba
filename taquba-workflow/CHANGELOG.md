@@ -121,6 +121,9 @@ and this project adheres to
   removes, so `RunGroup::results` and `JobGroup::join` read every member until
   then. In 0.16.0 the sweep deleted the result of a member after the memo
   retention, and a read of it failed with `Error::RunNotFound`.
+- `RunGroup::results`, `RunGroup::result` and `JobGroup::join` wait for the new
+  run of a member that a submission runs again during the wait. In 0.16.0 the
+  read failed with `Error::InconsistentRunState` once the earlier run ended.
 
 ## [0.16.0] - 2026-11-06
 

@@ -1179,23 +1179,40 @@ impl RunGroup {
     /// and return its record. Returns [`Error::MemberNotSubmitted`] for a
     /// member without a record.
     async fn wait_member(&self, manifest_id: &str, key: &str) -> Result<DurableMember> {
-        let member = |member: Option<DurableMember>| {
-            member.ok_or_else(|| Error::MemberNotSubmitted {
+        let record = self.read_member(manifest_id, key).await?;
+        self.wait_member_from(manifest_id, key, record).await
+    }
+
+    /// The member record of `key` in the incarnation `manifest_id`, or
+    /// [`Error::MemberNotSubmitted`].
+    async fn read_member(&self, manifest_id: &str, key: &str) -> Result<DurableMember> {
+        self.store()
+            .member(&self.id, manifest_id, key)
+            .await?
+            .ok_or_else(|| Error::MemberNotSubmitted {
                 group_id: self.id.clone(),
                 key: key.to_string(),
             })
-        };
-        let record = member(self.store().member(&self.id, manifest_id, key).await?)?;
-        if record.terminated.is_some() {
-            return Ok(record);
-        }
-        let run_id = record.run_id;
-        self.core().wait_run(&run_id).await?;
-        // The pointer and the member record change in one transaction, so the
-        // record of a run without a pointer is terminated.
-        let record = member(self.store().member(&self.id, manifest_id, key).await?)?;
-        if record.terminated.is_none() {
-            return Err(Error::InconsistentRunState(run_id));
+    }
+
+    /// [`Self::wait_member`] from `record`, a read of the member record. A
+    /// submission that runs the member again during the wait replaces the run,
+    /// and the wait follows the new run.
+    async fn wait_member_from(
+        &self,
+        manifest_id: &str,
+        key: &str,
+        mut record: DurableMember,
+    ) -> Result<DurableMember> {
+        while record.terminated.is_none() {
+            let run_id = record.run_id;
+            self.core().wait_run(&run_id).await?;
+            record = self.read_member(manifest_id, key).await?;
+            // The pointer and the member record change in one transaction, so
+            // the record of the run without a pointer is terminated.
+            if record.terminated.is_none() && record.run_id == run_id {
+                return Err(Error::InconsistentRunState(run_id));
+            }
         }
         Ok(record)
     }
@@ -1621,6 +1638,36 @@ mod tests {
             unsubmitted.result("a").await,
             Err(Error::MemberNotSubmitted { key, .. }) if key == "a"
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_member_wait_follows_the_run_of_a_submission_during_the_wait() {
+        let (queue, store) = open_queue().await;
+        let runtime = WorkflowRuntime::builder(queue, store, TwoSteps)
+            .build()
+            .unwrap();
+        let group = runtime.group(rid("g"));
+        let options = RunOptions::default();
+        group.submit(vec![member("a")], &options).await.unwrap();
+        let manifest_id = group.incarnation().await.unwrap().manifest_id;
+        // A wait read the first run, which a cancel ends and a submission
+        // replaces before the wait reads the member again.
+        let read = group.read_member(&manifest_id, "a").await.unwrap();
+        assert_eq!(group.cancel(None).await.unwrap(), 1);
+        group.submit(vec![member("a")], &options).await.unwrap();
+        let rerun = member_run(&group, "a", 1).await;
+
+        let waiting = {
+            let group = group.clone();
+            let manifest_id = manifest_id.clone();
+            tokio::spawn(async move { group.wait_member_from(&manifest_id, "a", read).await })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!waiting.is_finished(), "the wait follows the active rerun");
+        assert_eq!(group.cancel(None).await.unwrap(), 1);
+        let record = waiting.await.unwrap().unwrap();
+        assert_eq!(record.run_id, rerun);
+        assert!(record.terminated.is_some());
     }
 
     #[tokio::test(start_paused = true)]
