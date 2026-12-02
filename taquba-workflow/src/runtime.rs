@@ -8,7 +8,7 @@ use taquba::{Clock, KvCompare, Queue, SettlementEffects, WaitOutcome, WorkerHand
 use tokio_util::sync::CancellationToken;
 
 use crate::command::CommandWorker;
-use crate::durable::{self, DurableRun, DurableStepRef};
+use crate::durable::{self, DurableRun};
 use crate::error::{Error, Result};
 use crate::group::{GroupStore, OwnedRunGroup, RunGroup};
 use crate::keys::{Namespace, RunId};
@@ -558,14 +558,6 @@ impl RuntimeCore {
             removed += sweep.pass(&self.queue, &*self.clock).await?;
         }
         Ok(removed)
-    }
-
-    /// The current-step pointer of a run whose durable record exists.
-    pub(crate) async fn current_step(&self, run_id: &RunId) -> Result<DurableStepRef> {
-        self.view
-            .current_step_if_active(run_id)
-            .await?
-            .ok_or_else(|| Error::InconsistentRunState(run_id.clone()))
     }
 
     /// Wait until `run_id` terminates, following its current step across steps,

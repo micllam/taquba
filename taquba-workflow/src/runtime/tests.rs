@@ -1,5 +1,7 @@
 use super::*;
-use crate::durable::{self, DurableMember, DurableResult, DurableRun, DurableTermination};
+use crate::durable::{
+    self, DurableMember, DurableResult, DurableRun, DurableStepRef, DurableTermination,
+};
 use crate::effects::{EffectsHandle, TerminalEffects};
 use crate::group::GroupMember;
 use crate::keys::{HEADER_RUN_ID, HEADER_STEP, Section};

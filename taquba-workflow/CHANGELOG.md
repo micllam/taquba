@@ -124,6 +124,9 @@ and this project adheres to
 - `RunGroup::results`, `RunGroup::result` and `JobGroup::join` wait for the new
   run of a member that a submission runs again during the wait. In 0.16.0 the
   read failed with `Error::InconsistentRunState` once the earlier run ended.
+- A submission of a run id whose run terminates during the submission reports
+  the final step of the run. In 0.16.0 it failed with
+  `Error::InconsistentRunState`, a permanent error.
 
 ## [0.16.0] - 2026-11-06
 

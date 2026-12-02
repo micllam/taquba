@@ -139,6 +139,46 @@ impl RuntimeCore {
         }
     }
 
+    /// The job id of the current or the final step of the run `run_id` that
+    /// `entry` read, or `None` without a run. Fails with
+    /// [`Error::InputMismatch`] for a run of another input. A run read as
+    /// active whose pointer is absent terminated after the read, so the call
+    /// reads the run again once.
+    pub(super) async fn known_step(
+        &self,
+        run_id: &RunId,
+        mut entry: Option<DurableRun>,
+        input_hash: [u8; 32],
+    ) -> Result<Option<String>> {
+        let check_input = |existing: [u8; 32]| {
+            if existing == input_hash {
+                Ok(())
+            } else {
+                Err(Error::InputMismatch(run_id.clone()))
+            }
+        };
+        let mut read_again = true;
+        loop {
+            match entry {
+                Some(DurableRun::Active(existing)) => {
+                    check_input(existing.input_hash)?;
+                    if let Some(current) = self.view.current_step_if_active(run_id).await? {
+                        return Ok(Some(current.job_id));
+                    }
+                    if !std::mem::take(&mut read_again) {
+                        return Err(Error::InconsistentRunState(run_id.clone()));
+                    }
+                    entry = self.view.run_entry(run_id).await?;
+                }
+                Some(DurableRun::Terminated(termination)) => {
+                    check_input(termination.input_hash)?;
+                    return Ok(Some(termination.final_step.job_id));
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
     /// One attempt of [`Self::enqueue_run`]. The enqueue of a new run also
     /// tests `compare`.
     pub(super) async fn enqueue_run_once(
@@ -150,30 +190,13 @@ impl RuntimeCore {
         compare: Option<KvCompare>,
     ) -> Result<SubmitOutcome> {
         let input_hash = hash_input(&spec.input);
-        let duplicate = |job_id: String| SubmitOutcome {
-            run_id: run_id.clone(),
-            newly_submitted: false,
-            job_id,
-        };
-        let check_input = |existing: [u8; 32]| {
-            if existing == input_hash {
-                Ok(())
-            } else {
-                Err(Error::InputMismatch(run_id.clone()))
-            }
-        };
-
-        match self.view.run_entry(run_id).await? {
-            Some(DurableRun::Active(existing)) => {
-                check_input(existing.input_hash)?;
-                let current = self.current_step(run_id).await?;
-                return Ok(duplicate(current.job_id));
-            }
-            Some(DurableRun::Terminated(termination)) => {
-                check_input(termination.input_hash)?;
-                return Ok(duplicate(termination.final_step.job_id));
-            }
-            None => {}
+        let entry = self.view.run_entry(run_id).await?;
+        if let Some(job_id) = self.known_step(run_id, entry, input_hash).await? {
+            return Ok(SubmitOutcome {
+                run_id: run_id.clone(),
+                newly_submitted: false,
+                job_id,
+            });
         }
 
         let mut reserved_headers = membership
@@ -260,10 +283,16 @@ impl RuntimeCore {
             // the input to check against. A dedup hit without a record is a
             // store this runtime did not write, reported as a duplicate.
             EnqueueResult::AlreadyEnqueued(existing) => {
-                if let Some(record) = self.view.run_record(run_id).await? {
-                    check_input(record.input_hash)?;
+                if let Some(record) = self.view.run_record(run_id).await?
+                    && record.input_hash != input_hash
+                {
+                    return Err(Error::InputMismatch(run_id.clone()));
                 }
-                return Ok(duplicate(existing));
+                return Ok(SubmitOutcome {
+                    run_id: run_id.clone(),
+                    newly_submitted: false,
+                    job_id: existing,
+                });
             }
         }
 

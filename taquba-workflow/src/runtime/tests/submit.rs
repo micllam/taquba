@@ -399,6 +399,34 @@ async fn two_submissions_that_read_a_run_as_absent_start_it_once() {
     assert_eq!(claim.id, first.job_id);
     assert!(!second.newly_submitted);
     assert_eq!(second.job_id, first.job_id);
-    let current = runtime.inner.core.current_step(&rid("once")).await.unwrap();
-    assert_eq!(current.job_id, first.job_id);
+    let view = &runtime.inner.core.view;
+    let current = view.current_step_if_active(&rid("once")).await.unwrap();
+    assert_eq!(current.unwrap().job_id, first.job_id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_submission_that_read_a_run_as_active_before_its_termination_reports_its_final_step() {
+    let (queue, store) = open_queue().await;
+    let runtime = WorkflowRuntime::builder(queue, store, UnreachableRunner)
+        .build()
+        .unwrap();
+    let spec = RunSpec {
+        run_id: rid("ending"),
+        input: b"in".to_vec(),
+        ..Default::default()
+    };
+    let first = runtime.submit(spec.clone()).await.unwrap();
+    let core = &runtime.inner.core;
+    // A submission read the run as active, and the run terminates before the
+    // submission reads its pointer.
+    let read = core.view.run_entry(&rid("ending")).await.unwrap();
+    assert!(matches!(read, Some(DurableRun::Active(_))));
+    runtime.cancel(&rid("ending"), None).await.unwrap();
+
+    let known = core
+        .known_step(&rid("ending"), read, crate::keys::hash_input(&spec.input))
+        .await
+        .unwrap();
+
+    assert_eq!(known, Some(first.job_id));
 }
