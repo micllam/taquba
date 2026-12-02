@@ -27,7 +27,6 @@ pub struct WorkflowRuntimeBuilder<R> {
     max_concurrent_steps: usize,
     poll_interval: Duration,
     memo_retention: Option<Duration>,
-    step_output_replay: bool,
     clock: Arc<dyn Clock>,
     control_queue: Option<String>,
 }
@@ -58,10 +57,9 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     }
 
     /// The object-store path prefix of the runtime's [`MemoStore`]: the memo
-    /// entries, the step-output replay records, the results of succeeded runs
-    /// and the manifests of run groups. Defaults to `"{queue_name}-memo"`, so
-    /// runtimes with distinct queue names on one object store have distinct
-    /// memo namespaces.
+    /// entries, the results of succeeded runs and the manifests of run groups.
+    /// Defaults to `"{queue_name}-memo"`, so runtimes with distinct queue names
+    /// on one object store have distinct memo namespaces.
     #[must_use]
     pub fn memo_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.memo_prefix = Some(prefix.into());
@@ -91,11 +89,10 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// Every terminated run has a terminal record, which contains its status,
     /// error, final step, time of termination, submission time and headers.
     /// With retention set, a sweep removes the state of a run `retention` after
-    /// its termination. The state comprises the memo entries, the step-output
-    /// replay records, the result object, the terminal record and the run KV
-    /// entries. The sweep runs when the worker starts and at every poll
-    /// interval, so it removes a run within a poll interval of the end of its
-    /// window.
+    /// its termination. The state comprises the memo entries, the result
+    /// object, the terminal record and the run KV entries. The sweep runs when
+    /// the worker starts and at every poll interval, so it removes a run within
+    /// a poll interval of the end of its window.
     ///
     /// A run id submitted again after its run terminated keeps the state of its
     /// new run, because the sweep removes a run only while its terminal record
@@ -112,43 +109,9 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// ```
     ///
     /// [`RunGroup::forget`]: crate::RunGroup::forget
-    /// [`CancelCommand`]: crate::CancelCommand
     #[must_use]
     pub fn memo_retention(mut self, retention: Duration) -> Self {
         self.memo_retention = Some(retention);
-        self
-    }
-
-    /// Enable content-addressed replay of runner-returned step outcomes.
-    ///
-    /// When enabled, the runtime writes every [`StepOutcome`] the runner
-    /// returns, including `Fail` and `Cancel`, to object storage before
-    /// applying it. Step errors ([`StepError`](crate::StepError)) are not
-    /// recorded, so retries still invoke the runner. A record belongs to a run,
-    /// a step and the payload of the step. If the same step is delivered again
-    /// after a crash before ack, the stored outcome is replayed without
-    /// invoking the runner again. The record includes the effects staged
-    /// through [`Delivery::effects`](crate::Delivery::effects), so a replayed
-    /// outcome applies them as well.
-    ///
-    /// A replayed [`StepOutcome::Continue`] keeps the original schedule. The
-    /// replay reduces the delay of [`Trigger::After`] and the timeouts of
-    /// [`Trigger::OnSignal`] and [`Trigger::OnGroup`] by the time elapsed after
-    /// the outcome was stored. The memo sweep of [`Self::memo_retention`]
-    /// removes the records of a run.
-    ///
-    /// This is disabled by default because it adds one object-store read per
-    /// step delivery (the replay lookup) plus one write per recorded outcome,
-    /// and makes that write part of step settlement.
-    ///
-    /// [`StepOutcome`]: crate::StepOutcome
-    /// [`StepOutcome::Continue`]: crate::StepOutcome::Continue
-    /// [`Trigger::After`]: crate::Trigger::After
-    /// [`Trigger::OnSignal`]: crate::Trigger::OnSignal
-    /// [`Trigger::OnGroup`]: crate::Trigger::OnGroup
-    #[must_use]
-    pub fn step_output_replay(mut self) -> Self {
-        self.step_output_replay = true;
         self
     }
 
@@ -281,7 +244,6 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
             memo_store,
             group_store,
             memo_sweep,
-            step_output_replay: self.step_output_replay,
             clock: self.clock,
             terminal_hook: self.terminal_hook,
             control_queue: self.control_queue,
@@ -319,7 +281,6 @@ impl<R: StepRunner> WorkflowRuntime<R> {
             max_concurrent_steps: 16,
             poll_interval: Duration::from_millis(250),
             memo_retention: None,
-            step_output_replay: false,
             clock,
             control_queue: None,
         }

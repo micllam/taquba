@@ -10,8 +10,7 @@
 //! removes an entity's state while its records are those of the marker, read
 //! before the transaction. A guard of the transaction can test a record again.
 //! The removal of the object-store state is unguarded: every consumer of a
-//! swept memo or step-output entry tolerates its absence and re-executes the
-//! step.
+//! swept memo entry tolerates its absence and re-executes the step.
 
 use std::future::Future;
 use std::pin::Pin;

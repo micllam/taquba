@@ -31,7 +31,6 @@ use tokio::sync::oneshot;
 mod cancel;
 mod effects;
 mod reconcile;
-mod replay;
 mod retention;
 mod signals;
 mod steps;

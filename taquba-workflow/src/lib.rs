@@ -89,7 +89,7 @@
 //!
 //! - **Runtime.** [`WorkflowRuntime::builder`] returns a
 //!   [`WorkflowRuntimeBuilder`], which sets the memo prefix, memo retention,
-//!   step-output replay, the clock, the terminal hook and the control queue.
+//!   the clock, the terminal hook and the control queue.
 //!   [`WorkflowRuntime::spawn`] runs the worker as a task.
 //! - **Runs.** [`WorkflowRuntime::submit`] takes a [`RunSpec`] with
 //!   [`RunOptions`] and returns a [`SubmitOutcome`]. [`WorkflowRuntime::wait`]
@@ -101,9 +101,8 @@
 //! - **Memo.** A [`Memo`] records the results of side effects for a step or a
 //!   run, and the [`MemoStore`] keeps the entries in the object store.
 //! - **Effects.** An [`EffectsHandle`] stages KV writes and enqueues into the
-//!   settlement of a step, and a [`KvReadHandle`] reads committed KV state. A
-//!   [`TerminalHook`] stages [`TerminalEffects`] into the settlement that
-//!   terminates a run.
+//!   settlement of a step. A [`TerminalHook`] stages [`TerminalEffects`] into
+//!   the settlement that terminates a run.
 //! - **Groups.** [`WorkflowRuntime::group`] returns the [`RunGroup`] of an id,
 //!   whose results arrive as [`MemberResult`] values. A [`jobs::JobGroup`] is a
 //!   group of typed jobs.
@@ -154,7 +153,6 @@ pub use keys::{
     GroupRef, HEADER_RUN_ID, HEADER_STEP, MAX_RUN_ID_LEN, RESERVED_COUNT_PREFIX,
     RESERVED_HEADER_PREFIX, RESERVED_KV_PREFIX, RunId,
 };
-pub use kv::KvReadHandle;
 pub use memo::{Memo, MemoStore};
 pub use owner::Owner;
 pub use runner::{Delivery, Step, StepError, StepErrorKind, StepOutcome, StepRunner, Trigger};

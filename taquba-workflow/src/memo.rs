@@ -29,8 +29,6 @@
 //! - `<prefix>/memos/<run_id>/<submission>/run/<sha256(user_key)>`: run-scoped
 //!   memo entries. The `run` segment is a sibling of the numeric step segments,
 //!   so [`MemoStore::clear_memos_for_run`] removes both kinds together.
-//! - `<prefix>/step-outputs/<run_id>/<submission>/<step_number>/<sha256(step_payload)>`:
-//!   step-output replay entries written by the workflow runtime when enabled.
 //! - `<prefix>/results/<run_id>/<submission>/<job_id>/<attempt>`: the result of
 //!   a run that succeeded, written by the attempt `attempt` of its final step's
 //!   job `job_id` before the settlement that terminates the run.
@@ -40,11 +38,10 @@
 //! # Cleanup
 //!
 //! The [`Memo`] primitive does not manage its own lifecycle.
-//! [`MemoStore::clear_memos_for_run`] removes every memo entry, step-output
-//! replay entry and result object of a run id, for every submission of it.
-//! Deciding *which* runs are eligible is the caller's concern. The retention
-//! sweep of the runtime removes the objects of the submission that a terminal
-//! record names.
+//! [`MemoStore::clear_memos_for_run`] removes every memo entry and result
+//! object of a run id, for every submission of it. Deciding *which* runs are
+//! eligible is the caller's concern. The retention sweep of the runtime removes
+//! the objects of the submission that a terminal record names.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -63,8 +60,8 @@ use crate::owner::SubmissionId;
 /// Backing store for [`Memo`] entries, parametrised by an [`ObjectStore`] and a
 /// path prefix. The runtime builds the [`Memo`] views of each step from it.
 ///
-/// The prefix contains the memo entries of each run, the step-output replay
-/// records, the results of succeeded runs and the manifests of run groups.
+/// The prefix contains the memo entries of each run, the results of succeeded
+/// runs and the manifests of run groups.
 #[derive(Clone)]
 pub struct MemoStore {
     objects: ObjectPrefix,
@@ -118,11 +115,10 @@ impl MemoStore {
         Memo::new(self.clone(), run_id, submission, MemoScope::Run)
     }
 
-    /// Delete every memo entry, runtime step-output replay entry and result
-    /// object for `run_id`, of every submission of it. Returns the number of
-    /// entries removed. Errors during individual deletes are logged
-    /// (best-effort cleanup) but do not stop the sweep. An aggregated error is
-    /// returned only if a list operation fails.
+    /// Delete every memo entry and result object for `run_id`, of every
+    /// submission of it. Returns the number of entries removed. Errors during
+    /// individual deletes are logged (best-effort cleanup) but do not stop the
+    /// sweep. An aggregated error is returned only if a list operation fails.
     ///
     /// A custom cleanup should select the terminated runs with
     /// [`WorkflowView::runs`](crate::WorkflowView::runs) and
@@ -132,13 +128,10 @@ impl MemoStore {
         let memo_deleted = self
             .clear_prefix(run_id, self.memos_run_prefix(run_id), "memo")
             .await?;
-        let step_output_deleted = self
-            .clear_prefix(run_id, self.step_outputs_run_prefix(run_id), "step output")
-            .await?;
         let result_deleted = self
             .clear_prefix(run_id, self.results_run_prefix(run_id), "result")
             .await?;
-        Ok(memo_deleted + step_output_deleted + result_deleted)
+        Ok(memo_deleted + result_deleted)
     }
 
     async fn clear_prefix(
@@ -167,35 +160,11 @@ impl MemoStore {
         Ok(deleted)
     }
 
-    pub(crate) async fn get_step_output(
-        &self,
-        run_id: &RunId,
-        submission: SubmissionId,
-        step_number: u32,
-        step_payload: &[u8],
-    ) -> Result<Option<Vec<u8>>> {
-        let path = self.step_output_path(run_id, submission, step_number, step_payload);
-        self.objects.get(&path).await
-    }
-
-    pub(crate) async fn put_step_output(
-        &self,
-        run_id: &RunId,
-        submission: SubmissionId,
-        step_number: u32,
-        step_payload: &[u8],
-        value: &[u8],
-    ) -> Result<()> {
-        let path = self.step_output_path(run_id, submission, step_number, step_payload);
-        self.objects.put(&path, value).await
-    }
-
     /// The submissions of `run_id` with an object in the store.
     pub(crate) async fn submissions(&self, run_id: &RunId) -> Result<Vec<SubmissionId>> {
         let mut found = Vec::new();
         for prefix in [
             self.memos_run_prefix(run_id),
-            self.step_outputs_run_prefix(run_id),
             self.results_run_prefix(run_id),
         ] {
             for name in self.objects.children(&prefix).await? {
@@ -209,10 +178,9 @@ impl MemoStore {
         Ok(found)
     }
 
-    /// Delete every memo entry, runtime step-output replay entry and result
-    /// object of the submission `submission` of `run_id`, as
-    /// [`Self::clear_memos_for_run`] does for every submission. The objects of
-    /// another submission of the run id stay.
+    /// Delete every memo entry and result object of the submission `submission`
+    /// of `run_id`, as [`Self::clear_memos_for_run`] does for every submission.
+    /// The objects of another submission of the run id stay.
     pub(crate) async fn clear_submission(
         &self,
         run_id: &RunId,
@@ -222,7 +190,6 @@ impl MemoStore {
         let mut deleted = 0;
         for (prefix, kind) in [
             (self.memos_run_prefix(run_id), "memo"),
-            (self.step_outputs_run_prefix(run_id), "step output"),
             (self.results_run_prefix(run_id), "result"),
         ] {
             deleted += self
@@ -280,10 +247,6 @@ impl MemoStore {
         self.objects.path(&format!("memos/{run_id}"))
     }
 
-    fn step_outputs_run_prefix(&self, run_id: &RunId) -> Path {
-        self.objects.path(&format!("step-outputs/{run_id}"))
-    }
-
     fn results_run_prefix(&self, run_id: &RunId) -> Path {
         self.objects.path(&format!("results/{run_id}"))
     }
@@ -299,19 +262,6 @@ impl MemoStore {
             .join(submission.to_string())
             .join(job_id)
             .join(attempt.to_string())
-    }
-
-    fn step_output_path(
-        &self,
-        run_id: &RunId,
-        submission: SubmissionId,
-        step_number: u32,
-        step_payload: &[u8],
-    ) -> Path {
-        self.step_outputs_run_prefix(run_id)
-            .join(submission.to_string())
-            .join(step_number.to_string())
-            .join(hex_sha256(&[step_payload]))
     }
 }
 
@@ -720,37 +670,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step_output_entries_are_scoped_by_payload_hash() {
-        let store = MemoStore::new(Arc::new(InMemory::new()), "memo");
-
-        store
-            .put_step_output(
-                &rid("run-1"),
-                SubmissionId::detached(),
-                0,
-                b"payload-a",
-                b"out-a",
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(
-            store
-                .get_step_output(&rid("run-1"), SubmissionId::detached(), 0, b"payload-a")
-                .await
-                .unwrap(),
-            Some(b"out-a".to_vec()),
-        );
-        assert!(
-            store
-                .get_step_output(&rid("run-1"), SubmissionId::detached(), 0, b"payload-b")
-                .await
-                .unwrap()
-                .is_none(),
-        );
-    }
-
-    #[tokio::test]
     async fn entries_are_stored_at_the_documented_paths() {
         let backing = Arc::new(InMemory::new());
         let store = MemoStore::new(backing.clone(), "memo");
@@ -767,16 +686,6 @@ mod tests {
         store
             .new_memo(&rid("run-1"), SubmissionId::detached(), 0)
             .content_put("hello", b"content")
-            .await
-            .unwrap();
-        store
-            .put_step_output(
-                &rid("run-1"),
-                SubmissionId::detached(),
-                0,
-                b"payload",
-                b"out",
-            )
             .await
             .unwrap();
         store
@@ -798,8 +707,7 @@ mod tests {
         paths.sort();
 
         // Digests are, in order: sha256("content:" + hex sha256 of the
-        // MessagePack encoding of "hello"), sha256("k") twice and
-        // sha256("payload").
+        // MessagePack encoding of "hello") and sha256("k") twice.
         assert_eq!(
             paths,
             [
@@ -807,13 +715,12 @@ mod tests {
                 "memo/memos/run-1/00000000000000000000000000/0/8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a",
                 "memo/memos/run-1/00000000000000000000000000/run/8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a",
                 "memo/results/run-1/00000000000000000000000000/job-1/2",
-                "memo/step-outputs/run-1/00000000000000000000000000/0/239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5",
             ],
         );
     }
 
     #[tokio::test]
-    async fn clear_memos_for_run_removes_step_output_run_memo_and_result_entries() {
+    async fn clear_memos_for_run_removes_run_memo_and_result_entries() {
         let store = MemoStore::new(Arc::new(InMemory::new()), "memo");
         store
             .new_memo(&rid("run-1"), SubmissionId::detached(), 0)
@@ -823,16 +730,6 @@ mod tests {
         store
             .new_run_memo(&rid("run-1"), SubmissionId::detached())
             .put("k", b"run")
-            .await
-            .unwrap();
-        store
-            .put_step_output(
-                &rid("run-1"),
-                SubmissionId::detached(),
-                0,
-                b"payload",
-                b"out",
-            )
             .await
             .unwrap();
         store
@@ -848,7 +745,7 @@ mod tests {
 
         let deleted = store.clear_memos_for_run(&rid("run-1")).await.unwrap();
 
-        assert_eq!(deleted, 4);
+        assert_eq!(deleted, 3);
         assert!(
             store
                 .get_result(&rid("run-1"), SubmissionId::detached(), "job-1", 1)
@@ -871,13 +768,6 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
-        );
-        assert!(
-            store
-                .get_step_output(&rid("run-1"), SubmissionId::detached(), 0, b"payload")
-                .await
-                .unwrap()
-                .is_none(),
         );
     }
 

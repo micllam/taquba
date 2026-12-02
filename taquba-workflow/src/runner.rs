@@ -10,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::effects::EffectsHandle;
 use crate::keys::{GroupRef, Namespace, RunId, next_step_job_id};
-use crate::kv::KvReadHandle;
 use crate::memo::{Memo, MemoStore};
 use crate::owner::{Owner, OwnerRef, SubmissionId};
 
@@ -112,21 +111,6 @@ pub struct Delivery {
     ///
     /// See [`EffectsHandle`] for the staging rules.
     pub effects: EffectsHandle,
-    /// Read access to the caller KV namespace. A committed value (an earlier
-    /// step's applied effect, a [`crate::RunSpec::effects`] write, a direct
-    /// [`taquba::Queue::kv_put`]) is readable here. Effects staged by this step
-    /// become readable only after it settles. The intended use is a
-    /// read-then-stage marker check:
-    ///
-    /// ```ignore
-    /// if step.kv.get(b"app/indexed/doc-1").await?.is_none() {
-    ///     index_document(&step.payload).await?; // idempotent
-    ///     step.effects.put("app/indexed/doc-1", b"1".to_vec())?;
-    /// }
-    /// ```
-    ///
-    /// See [`KvReadHandle`] for the read semantics.
-    pub kv: KvReadHandle,
     /// This run as the owner of the runs that the step submits with
     /// [`RunOptions::owner`](crate::RunOptions::owner). Once the run has
     /// terminated, each of them ends at the claim of its next step.
@@ -159,7 +143,6 @@ impl Delivery {
             memo: memo_store.new_memo(&run_id, SubmissionId::detached(), 0),
             run_memo: memo_store.new_run_memo(&run_id, SubmissionId::detached()),
             effects: EffectsHandle::detached(),
-            kv: KvReadHandle::detached(),
             owner: Owner {
                 run: OwnerRef {
                     queue: Namespace::default_runtime().queue().clone(),

@@ -8,10 +8,9 @@
 //! its absence means to the reader, and each treatment has a function of its
 //! own. Where absence means that the work runs again, the reader calls
 //! [`decode_or_absent`], which logs the failure and reports the record as
-//! absent: a memo entry is recomputed, a step-output replay record re-executes
-//! the step, and a member record skipped by the group listing is submitted
-//! again. Where absence is read as a fresh entity, the reader calls [`decode`]
-//! or [`kv_record`], and the failure propagates as
+//! absent: a memo entry is recomputed, and a member record skipped by the group
+//! listing is submitted again. Where absence is read as a fresh entity, the
+//! reader calls [`decode`] or [`kv_record`], and the failure propagates as
 //! [`Error::Deserialization`](crate::Error::Deserialization): the run record
 //! with its terminal record, the current-step pointer, a member record read on
 //! its own and the group manifest, whose absence starts a new run or group. A
@@ -19,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -72,10 +70,9 @@ pub(crate) async fn kv_record<T: DeserializeOwned>(
     }
 }
 
-use crate::effects::StagedEffects;
-use crate::keys::{GroupRef, RunId};
+use crate::keys::RunId;
 use crate::owner::SubmissionId;
-use crate::runner::{StepErrorKind, StepOutcome, Trigger};
+use crate::runner::StepErrorKind;
 use crate::terminal::{CancelOrigin, RunTermination, TerminalStatus};
 use crate::view::StepRef;
 
@@ -212,138 +209,6 @@ impl From<DurableStepRef> for StepRef {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub(crate) struct DurableDuration {
-    secs: u64,
-    nanos: u32,
-}
-
-impl From<Duration> for DurableDuration {
-    fn from(duration: Duration) -> Self {
-        Self {
-            secs: duration.as_secs(),
-            nanos: duration.subsec_nanos(),
-        }
-    }
-}
-
-impl From<DurableDuration> for Duration {
-    fn from(duration: DurableDuration) -> Self {
-        Duration::new(duration.secs, duration.nanos)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) enum DurableTrigger {
-    Immediate,
-    After(DurableDuration),
-    OnSignal {
-        timeout: DurableDuration,
-    },
-    OnGroup {
-        group: GroupRef,
-        timeout: DurableDuration,
-    },
-}
-
-impl From<&Trigger> for DurableTrigger {
-    fn from(trigger: &Trigger) -> Self {
-        match trigger {
-            Trigger::Immediate => Self::Immediate,
-            Trigger::After(delay) => Self::After((*delay).into()),
-            Trigger::OnSignal { timeout } => Self::OnSignal {
-                timeout: (*timeout).into(),
-            },
-            Trigger::OnGroup { group, timeout } => Self::OnGroup {
-                group: group.clone(),
-                timeout: (*timeout).into(),
-            },
-        }
-    }
-}
-
-impl From<DurableTrigger> for Trigger {
-    fn from(trigger: DurableTrigger) -> Self {
-        match trigger {
-            DurableTrigger::Immediate => Self::Immediate,
-            DurableTrigger::After(delay) => Self::After(delay.into()),
-            DurableTrigger::OnSignal { timeout } => Self::OnSignal {
-                timeout: timeout.into(),
-            },
-            DurableTrigger::OnGroup { group, timeout } => Self::OnGroup {
-                group,
-                timeout: timeout.into(),
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) enum DurableStepOutcome {
-    Continue {
-        #[serde(with = "serde_bytes")]
-        payload: Vec<u8>,
-        when: DurableTrigger,
-    },
-    Succeed {
-        #[serde(with = "serde_bytes")]
-        result: Vec<u8>,
-    },
-    Fail {
-        reason: String,
-    },
-    Cancel {
-        reason: String,
-    },
-}
-
-impl From<&StepOutcome> for DurableStepOutcome {
-    fn from(outcome: &StepOutcome) -> Self {
-        match outcome {
-            StepOutcome::Continue { payload, when } => Self::Continue {
-                payload: payload.clone(),
-                when: when.into(),
-            },
-            StepOutcome::Succeed { result } => Self::Succeed {
-                result: result.clone(),
-            },
-            StepOutcome::Fail { reason } => Self::Fail {
-                reason: reason.clone(),
-            },
-            StepOutcome::Cancel { reason } => Self::Cancel {
-                reason: reason.clone(),
-            },
-        }
-    }
-}
-
-impl From<DurableStepOutcome> for StepOutcome {
-    fn from(outcome: DurableStepOutcome) -> Self {
-        match outcome {
-            DurableStepOutcome::Continue { payload, when } => Self::Continue {
-                payload,
-                when: when.into(),
-            },
-            DurableStepOutcome::Succeed { result } => Self::Succeed { result },
-            DurableStepOutcome::Fail { reason } => Self::Fail { reason },
-            DurableStepOutcome::Cancel { reason } => Self::Cancel { reason },
-        }
-    }
-}
-
-/// Storage envelope for a step-output replay entry. `stored_at_ms` records when
-/// the outcome was persisted so a replayed delayed `Continue` can schedule the
-/// next step relative to the original settlement. The replay does not reset the
-/// delay.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct DurableStepOutcomeRecord {
-    pub(crate) stored_at_ms: u64,
-    pub(crate) outcome: DurableStepOutcome,
-    /// Effects staged through [`crate::EffectsHandle`] during the recorded
-    /// delivery, restored into the settlement when the outcome is replayed.
-    pub(crate) effects: StagedEffects,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum DurableTerminalStatus {
     Succeeded,
@@ -447,26 +312,5 @@ impl From<DurableErrorKind> for StepErrorKind {
             DurableErrorKind::Transient => Self::Transient,
             DurableErrorKind::Permanent => Self::Permanent,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn payload_bytes_are_stored_as_binary_strings() {
-        // A binary string stores the bytes as they are, so the encoded record
-        // contains the payload as one contiguous window. An integer array
-        // prefixes every byte at or above `0x80`.
-        let payload: Vec<u8> = (0..=255).collect();
-        let is_contiguous = |bytes: &[u8]| bytes.windows(payload.len()).any(|w| w == payload);
-        assert!(is_contiguous(&encode(&DurableStepOutcome::Continue {
-            payload: payload.clone(),
-            when: DurableTrigger::Immediate,
-        })));
-        assert!(is_contiguous(&encode(&DurableStepOutcome::Succeed {
-            result: payload.clone(),
-        })));
     }
 }

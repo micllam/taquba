@@ -136,9 +136,7 @@ impl EffectsState {
 }
 
 /// Writes, deletes and enqueues accumulated by an [`EffectsHandle`] or a
-/// [`TerminalEffects`]. Stored in the step-output replay record so a replayed
-/// delivery applies the same effects, with the keys and values as binary
-/// strings.
+/// [`TerminalEffects`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct StagedEffects {
     pub(crate) writes: HashMap<ByteBuf, ByteBuf>,
@@ -189,8 +187,7 @@ impl EffectsHandle {
     /// delivery's run. The space contains the state of one run, such as a
     /// progress entry or a transcript. An entry of the space belongs to its
     /// run: the memo sweep and the removal of its group delete it with the run,
-    /// and [`KvReadHandle::get_run_kv`](crate::KvReadHandle::get_run_kv) and
-    /// [`WorkflowView::run_kv`](crate::WorkflowView::run_kv) read it.
+    /// and [`WorkflowView::run_kv`](crate::WorkflowView::run_kv) reads it.
     ///
     /// # Errors
     ///

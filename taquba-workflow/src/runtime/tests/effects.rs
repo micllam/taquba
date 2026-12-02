@@ -34,13 +34,14 @@ async fn step_effects_commit_with_the_acking_settlement() {
 #[tokio::test(start_paused = true)]
 async fn a_step_effect_is_readable_by_the_next_step() {
     struct ReadingRunner {
+        view: taquba::QueueView,
         read_under_staging: Arc<StdMutex<Option<Option<Vec<u8>>>>>,
     }
     impl StepRunner for ReadingRunner {
         async fn run_step(&self, step: &Step) -> std::result::Result<StepOutcome, StepError> {
-            let read = step
-                .kv
-                .get(b"app/marker")
+            let read = self
+                .view
+                .kv_get(b"app/marker")
                 .await
                 .map_err(|e| StepError::permanent(e.to_string()))?
                 .map(|b| b.to_vec());
@@ -48,9 +49,9 @@ async fn a_step_effect_is_readable_by_the_next_step() {
                 step.effects
                     .put("app/marker", b"v".to_vec())
                     .map_err(|e| StepError::permanent(e.to_string()))?;
-                let staged_read = step
-                    .kv
-                    .get(b"app/marker")
+                let staged_read = self
+                    .view
+                    .kv_get(b"app/marker")
                     .await
                     .map_err(|e| StepError::permanent(e.to_string()))?
                     .map(|b| b.to_vec());
@@ -69,6 +70,7 @@ async fn a_step_effect_is_readable_by_the_next_step() {
         queue.clone(),
         store,
         ReadingRunner {
+            view: queue.view().clone(),
             read_under_staging: read_under_staging.clone(),
         },
     )
@@ -93,7 +95,9 @@ async fn a_step_effect_is_readable_by_the_next_step() {
 
 #[tokio::test(start_paused = true)]
 async fn a_run_kv_entry_commits_with_its_step_and_reads_within_its_run() {
-    struct RunKvRunner;
+    struct RunKvRunner {
+        view: taquba::QueueView,
+    }
     impl StepRunner for RunKvRunner {
         async fn run_step(&self, step: &Step) -> std::result::Result<StepOutcome, StepError> {
             let permanent = |e: Error| StepError::permanent(e.to_string());
@@ -104,7 +108,13 @@ async fn a_run_kv_entry_commits_with_its_step_and_reads_within_its_run() {
                 return Ok(StepOutcome::continue_now(Vec::new()));
             }
             step.effects.delete_run_kv("c").map_err(permanent)?;
-            let value = step.kv.get_run_kv(b"a").await.map_err(permanent)?;
+            let key = ns().run_kv_entry(&step.run_id, b"a");
+            let value = self
+                .view
+                .kv_get(&key)
+                .await
+                .map_err(Error::from)
+                .map_err(permanent)?;
             Ok(StepOutcome::Succeed {
                 result: value.unwrap_or_default().to_vec(),
             })
@@ -112,7 +122,10 @@ async fn a_run_kv_entry_commits_with_its_step_and_reads_within_its_run() {
     }
 
     let (queue, store) = open_queue().await;
-    let runtime = WorkflowRuntime::builder(queue, store, RunKvRunner)
+    let runner = RunKvRunner {
+        view: queue.view().clone(),
+    };
+    let runtime = WorkflowRuntime::builder(queue, store, runner)
         .build()
         .unwrap();
     let shutdown = spawn_runtime(runtime.clone());

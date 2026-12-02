@@ -175,9 +175,9 @@ impl<R> WorkflowRuntime<R> {
     }
 }
 
-/// The retained state of a terminated run outside a group: its memo and
-/// step-output entries in the object store, and its terminal record and run KV
-/// entries in the queue's KV namespace, removed together by the memo sweep.
+/// The retained state of a terminated run outside a group: its memo entries and
+/// result in the object store, and its terminal record and run KV entries in
+/// the queue's KV namespace, removed together by the memo sweep.
 struct RunStore {
     memo_store: MemoStore,
     queue: Arc<Queue>,
@@ -256,9 +256,6 @@ pub(crate) struct RuntimeCore {
     /// [`WorkflowRuntimeBuilder::memo_retention`] is set. Without it no
     /// terminal marker is written.
     pub(crate) memo_sweep: Option<Arc<Sweep>>,
-    /// Whether runner-returned step outcomes are persisted and replayed by
-    /// `(run_id, submission, step_number, SHA-256(step payload))`.
-    pub(crate) step_output_replay: bool,
     /// Time source. Defaults to the queue's clock. A test can substitute a
     /// [`MockClock`](taquba::MockClock) to virtualise time.
     pub(crate) clock: Arc<dyn Clock>,

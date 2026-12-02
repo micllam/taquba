@@ -318,16 +318,19 @@ async fn a_succeeded_terminal_record_without_a_result_reference_is_inconsistent(
 #[tokio::test(start_paused = true)]
 async fn a_member_record_is_rewritten_only_by_the_terminating_settlement() {
     struct RecordReadingRunner {
+        view: taquba::QueueView,
         pending_seen: Arc<StdMutex<Vec<bool>>>,
     }
 
     impl StepRunner for RecordReadingRunner {
-        async fn run_step(&self, step: &Step) -> std::result::Result<StepOutcome, StepError> {
-            let group = step.kv.get(&ns().group_record(&rid("g"))).await?;
+        async fn run_step(&self, _: &Step) -> std::result::Result<StepOutcome, StepError> {
+            let read = |key: Vec<u8>| {
+                let view = self.view.clone();
+                async move { view.kv_get(&key).await.map_err(Error::from) }
+            };
+            let group = read(ns().group_record(&rid("g"))).await?;
             let group: crate::durable::DurableGroupRecord = durable::decode(&group.unwrap())?;
-            let record = step
-                .kv
-                .get(&ns().group_member(&rid("g"), &group.manifest_id, "m"))
+            let record = read(ns().group_member(&rid("g"), &group.manifest_id, "m"))
                 .await?
                 .expect("the member record is written with the submission");
             let member: DurableMember = durable::decode(&record).unwrap();
@@ -345,6 +348,7 @@ async fn a_member_record_is_rewritten_only_by_the_terminating_settlement() {
         queue.clone(),
         store,
         RecordReadingRunner {
+            view: queue.view().clone(),
             pending_seen: pending_seen.clone(),
         },
     )

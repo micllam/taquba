@@ -5,18 +5,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use taquba::{FailWith, JobRecord, LeaseHandle, SettlementEffects, Worker, WorkerError};
 use tracing::{debug, warn};
 
-use crate::durable::{self, DurableStepOutcome, DurableStepOutcomeRecord, Submission};
-use crate::effects::{EffectsHandle, StagedEffects};
-use crate::error::{self, Error, worker_error};
+use crate::durable::Submission;
+use crate::effects::EffectsHandle;
+use crate::error::{Error, worker_error};
 use crate::group::Membership;
 use crate::keys::{HEADER_RUN_ID, HEADER_STEP, RunId, next_step_job_id, submitter_headers};
-use crate::kv::KvReadHandle;
-use crate::owner::{HEADER_OWNER, Owner, OwnerRef, SubmissionId};
+use crate::owner::{HEADER_OWNER, Owner, OwnerRef};
 use crate::runner::{Delivery, Step, StepError, StepErrorKind, StepOutcome, StepRunner, Trigger};
 use crate::runtime::{RuntimeCore, RuntimeInner, StepEnqueueOpts};
 use crate::terminal::{CancelOrigin, TerminalStatus};
@@ -280,8 +278,8 @@ pub(crate) struct ExternalCancel {
 
 impl<R: StepRunner> RuntimeInner<R> {
     /// Process one claimed step job of the runtime's queue, whose payload bytes
-    /// are `payload`. The step runs through the runner, or its stored outcome
-    /// is replayed, and the job is settled with the effects of the outcome.
+    /// are `payload`. The step runs through the runner, and the job is settled
+    /// with the effects of the outcome.
     pub(crate) async fn process_step(
         &self,
         job: &JobRecord,
@@ -371,11 +369,6 @@ impl<R: StepRunner> RuntimeInner<R> {
                     .memo_store
                     .new_run_memo(run_id, record.submission_id),
                 effects: effects_handle.clone(),
-                kv: KvReadHandle::for_delivery(
-                    self.core.queue.clone(),
-                    self.core.namespace.clone(),
-                    run_id.clone(),
-                ),
                 owner: Owner {
                     run: Submission::from(&record).owner(self.core.namespace.queue(), run_id),
                     queue: Some(self.core.queue.clone()),
@@ -386,28 +379,12 @@ impl<R: StepRunner> RuntimeInner<R> {
             signal: job.signal.clone(),
         };
 
-        let replayed = if self.core.step_output_replay {
-            self.core
-                .load_step_output(run_id, record.submission_id, step_number, payload)
-                .await
-                .map_err(worker_error)?
-        } else {
-            None
-        };
-        let (outcome, replayed) = match replayed {
-            Some((outcome, effects)) => {
-                debug!(run_id = %run_id, step_number, "replaying stored step outcome");
-                (Ok(outcome), Some(effects))
-            }
-            None => (self.runner.run_step(&step).await, None),
-        };
+        let outcome = self.runner.run_step(&step).await;
 
         // Sealed as soon as the runner returns. An effect staged through a
         // retained handle clone after this point cannot join the settlement, so
         // staging it errors.
-        let staged = effects_handle.seal_and_take();
-        let replayed_step_output = replayed.is_some();
-        let caller_effects = replayed.unwrap_or(staged);
+        let caller_effects = effects_handle.seal_and_take();
 
         // A request that lands after this read is recorded on the run record
         // and settles the next step before it runs. A token fired by a request
@@ -427,24 +404,6 @@ impl<R: StepRunner> RuntimeInner<R> {
             None
         };
         let cancelled_externally = external_cancel.is_some();
-
-        if self.core.step_output_replay
-            && !replayed_step_output
-            && !cancelled_externally
-            && let Ok(ref outcome) = outcome
-        {
-            self.core
-                .store_step_output(
-                    run_id,
-                    record.submission_id,
-                    step_number,
-                    payload,
-                    outcome,
-                    &caller_effects,
-                )
-                .await
-                .map_err(worker_error)?;
-        }
 
         let runner_cancelled = matches!(outcome, Ok(StepOutcome::Cancel { .. }));
         let settled = self
@@ -466,93 +425,5 @@ impl<R: StepRunner> RuntimeInner<R> {
             }
             effects
         })
-    }
-}
-
-/// The portion of `delay` that remains after `now_ms`, measured from
-/// `stored_at_ms`. Saturates to the full delay if the clock reads earlier than
-/// the stored timestamp.
-fn remaining_delay(stored_at_ms: u64, now_ms: u64, delay: Duration) -> Duration {
-    let elapsed = Duration::from_millis(now_ms.saturating_sub(stored_at_ms));
-    delay.saturating_sub(elapsed)
-}
-
-impl RuntimeCore {
-    pub(crate) async fn load_step_output(
-        &self,
-        run_id: &RunId,
-        submission: SubmissionId,
-        step_number: u32,
-        step_payload: &[u8],
-    ) -> error::Result<Option<(StepOutcome, StagedEffects)>> {
-        let Some(bytes) = self
-            .memo_store
-            .get_step_output(run_id, submission, step_number, step_payload)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let Some(record) = durable::decode_or_absent::<DurableStepOutcomeRecord>(
-            &bytes,
-            "step-output replay record",
-            &format_args!("{run_id}/{step_number}"),
-        ) else {
-            return Ok(None);
-        };
-        let mut outcome = StepOutcome::from(record.outcome);
-        match &mut outcome {
-            StepOutcome::Continue {
-                when: Trigger::After(delay),
-                ..
-            } => {
-                *delay = remaining_delay(record.stored_at_ms, self.clock.now_ms(), *delay);
-            }
-            StepOutcome::Continue {
-                when: Trigger::OnSignal { timeout } | Trigger::OnGroup { timeout, .. },
-                ..
-            } => {
-                *timeout = remaining_delay(record.stored_at_ms, self.clock.now_ms(), *timeout);
-            }
-            _ => {}
-        }
-        Ok(Some((outcome, record.effects)))
-    }
-
-    pub(crate) async fn store_step_output(
-        &self,
-        run_id: &RunId,
-        submission: SubmissionId,
-        step_number: u32,
-        step_payload: &[u8],
-        outcome: &StepOutcome,
-        effects: &StagedEffects,
-    ) -> error::Result<()> {
-        let record = DurableStepOutcomeRecord {
-            stored_at_ms: self.clock.now_ms(),
-            outcome: DurableStepOutcome::from(outcome),
-            effects: effects.clone(),
-        };
-        self.memo_store
-            .put_step_output(
-                run_id,
-                submission,
-                step_number,
-                step_payload,
-                &durable::encode(&record),
-            )
-            .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn remaining_delay_measures_from_stored_timestamp() {
-        let delay = Duration::from_secs(10);
-        assert_eq!(remaining_delay(1_000, 4_000, delay), Duration::from_secs(7));
-        assert_eq!(remaining_delay(1_000, 20_000, delay), Duration::ZERO);
-        assert_eq!(remaining_delay(5_000, 1_000, delay), delay);
     }
 }

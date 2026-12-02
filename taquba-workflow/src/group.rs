@@ -1176,7 +1176,7 @@ pub(crate) fn terminated_member(run_id: &RunId, termination: DurableTermination)
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use super::*;
@@ -1221,18 +1221,6 @@ mod tests {
         member_run_id(group.id(), &manifest_id, key, rerun)
     }
 
-    /// Fails each run, and counts the runs.
-    struct Failing(Arc<AtomicU32>);
-
-    impl StepRunner for Failing {
-        async fn run_step(&self, _: &Step) -> std::result::Result<StepOutcome, StepError> {
-            let run = self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(StepOutcome::Fail {
-                reason: format!("run {run}"),
-            })
-        }
-    }
-
     #[test]
     fn rerun_of_reads_the_rerun_number_of_a_member_run_id() {
         for rerun in [0, 1, 12] {
@@ -1241,40 +1229,6 @@ mod tests {
                 rerun
             );
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_member_run_again_does_not_replay_the_step_outputs_of_its_earlier_run() {
-        let (queue, store) = open_queue().await;
-        let runs = Arc::new(AtomicU32::new(0));
-        let runtime = WorkflowRuntime::builder(queue, store, Failing(runs.clone()))
-            .step_output_replay()
-            .build()
-            .unwrap();
-        let group = runtime.group(rid("g"));
-        let worker = runtime.spawn(std::future::pending::<()>());
-        let mut results = Vec::new();
-        for _ in 0..2 {
-            group
-                .submit(vec![member("a")], &RunOptions::default())
-                .await
-                .unwrap();
-            let mut member: Vec<MemberResult> =
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    group.results().await.unwrap().try_collect().await
-                })
-                .await
-                .expect("results finished in time")
-                .unwrap();
-            results.push(member.remove(0));
-        }
-        worker.shutdown().await.unwrap();
-
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
-        assert_eq!(results[0].outcome.run_id, member_run(&group, "a", 0).await);
-        assert_eq!(results[1].outcome.run_id, member_run(&group, "a", 1).await);
-        let termination = &results[1].outcome.termination;
-        assert_eq!(termination.error.as_deref(), Some("run 1"));
     }
 
     #[tokio::test(start_paused = true)]

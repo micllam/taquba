@@ -25,11 +25,11 @@ and this project adheres to
   0.16.0 the cancel claimed each waiting submission of the run, after a scan of
   the control queue and of every scheduled job. A sender must cancel the command
   job of a waiting submission with a `CancelEntry`.
-- The memo entries, the step-output replay entries and the result of a run are
-  stored under its submission, so a run id submitted again starts with empty
-  memos. The manifest of a group has an id that a KV record of the group names.
-  In 0.16.0 they were stored under the run id and the group id alone. An upgrade
-  needs a new store, as the new layout of `taquba` does.
+- The memo entries and the result of a run are stored under its submission, so a
+  run id submitted again starts with empty memos. The manifest of a group has an
+  id that a KV record of the group names. In 0.16.0 they were stored under the
+  run id and the group id alone. An upgrade needs a new store, as the new layout
+  of `taquba` does.
 - A runtime stores its runs and its groups in the KV namespace under its queue
   name, so two runtimes on one `Queue` keep apart the runs and the groups of one
   id. In 0.16.0 a run id or a group id named one run or one group for every
@@ -65,6 +65,12 @@ and this project adheres to
   the group again with its members.
 - `Error::OwnerStepEnded`, which a submission with the `Owner` of an ended step
   returned. A match on `Error` must drop the variant.
+- `WorkflowRuntimeBuilder::step_output_replay`, which stored each outcome of a
+  runner and replayed it after a crash before the settlement. A step whose work
+  must not run twice must record that work in its memo.
+- `KvReadHandle` and `Delivery::kv`, the reads of committed KV state in a step.
+  A step must read through a `taquba::QueueView` of its runner, and the run KV
+  through `WorkflowView::run_kv`.
 
 ### Fixed
 

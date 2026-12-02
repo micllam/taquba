@@ -221,9 +221,8 @@
 //! and attempt count, the delivery's lease and cancellation token, a durable
 //! [`memo`](crate::Delivery::memo) for the results of slow or billed calls,
 //! staged KV effects ([`effects`](crate::Delivery::effects)) applied atomically
-//! with the job's successful completion and committed KV reads
-//! ([`kv`](crate::Delivery::kv)). A handler that submits further jobs keeps a
-//! [`JobRunner`] in its registered state.
+//! with the job's successful completion. A handler that submits further jobs
+//! keeps a [`JobRunner`] in its registered state.
 //!
 //! # Core types
 //!
