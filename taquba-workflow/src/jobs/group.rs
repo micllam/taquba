@@ -165,6 +165,79 @@ impl<J: Job> JobGroup<J> {
     }
 }
 
+/// A [`JobGroup`] owned by the run of a step, as an
+/// [`OwnedRunGroup`](crate::OwnedRunGroup) is. Obtained from
+/// [`JobRunner::owned_group`](crate::jobs::JobRunner::owned_group). The removal
+/// of the owner's run removes the group, so the type omits `forget` and
+/// `resume`.
+pub struct OwnedJobGroup<J: Job> {
+    group: JobGroup<J>,
+}
+
+impl<J: Job> OwnedJobGroup<J> {
+    pub(crate) fn new(group: RunGroup) -> Self {
+        Self {
+            group: JobGroup::new(group),
+        }
+    }
+
+    /// The group id, which the runtime derives from the owner and the name.
+    pub fn id(&self) -> &RunId {
+        self.group.id()
+    }
+
+    /// The reference of the group, as [`RunGroup::reference`] returns it.
+    pub fn reference(&self) -> GroupRef {
+        self.group.reference()
+    }
+
+    /// Submit `jobs` as the group's members with the queue's default options.
+    /// See [`submit_with`](Self::submit_with).
+    pub async fn submit(&self, jobs: impl IntoIterator<Item = J>) -> Result<()> {
+        self.group.submit(jobs).await
+    }
+
+    /// Submit `jobs` as the group's members, as [`JobGroup::submit_with`]
+    /// submits them, with the owner of the group as the owner of each member.
+    /// See [`OwnedRunGroup::submit`](crate::OwnedRunGroup::submit).
+    pub async fn submit_with(
+        &self,
+        jobs: impl IntoIterator<Item = J>,
+        options: RunOptions,
+    ) -> Result<()> {
+        self.group.submit_with(jobs, options).await
+    }
+
+    /// The members' results as each member terminates. See
+    /// [`JobGroup::results`].
+    pub async fn results(&self) -> Result<impl Stream<Item = Result<GroupResult<J>>> + use<J>> {
+        self.group.results().await
+    }
+
+    /// The result of the member `key` once it terminates. See
+    /// [`JobGroup::result`].
+    pub async fn result(&self, key: &str) -> Result<GroupResult<J>> {
+        self.group.result(key).await
+    }
+
+    /// Wait until every member terminates and return their results. See
+    /// [`JobGroup::join`].
+    pub async fn join(&self) -> Result<Vec<GroupResult<J>>> {
+        self.group.join().await
+    }
+
+    /// The group's durable state. See [`RunGroup::status`].
+    pub async fn status(&self) -> Result<GroupStatus> {
+        self.group.status().await
+    }
+
+    /// Request cancellation of every active member for `reason`. See
+    /// [`RunGroup::cancel`].
+    pub async fn cancel(&self, reason: Option<String>) -> Result<usize> {
+        self.group.cancel(reason).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

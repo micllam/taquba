@@ -9,6 +9,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `WorkflowRuntime::owned_group` and `JobRunner::owned_group` return an
+  `OwnedRunGroup` or an `OwnedJobGroup` of a step's `Delivery::owner` and a
+  name, which each step of the owner's run gets again. The removal of the
+  owner's run by its memo retention removes the group, so the types omit
+  `forget` and `resume`.
+
 ### Changed
 
 - A submission whose call is dropped at a timeout can still start its run,
@@ -42,6 +50,12 @@ and this project adheres to
 - `Error::KvCompareInEffects` is renamed `Error::CompareInEffects`, which
   `RunSpec::effects` also returns for a `taquba::CountCompare` or a
   `taquba::JobCompare`. A match on the variant must now use the new name.
+- `RunGroup::submit`, `RunGroup::resume` and the `JobGroup` submissions reject
+  `RunOptions::owner` with the new `Error::OwnerInGroupOptions`, because the
+  owner of a group is part of its identity. In 0.16.0 the owner made the members
+  owned runs, and the group lived until a `forget` or its retention. A step must
+  take an owned group from `WorkflowRuntime::owned_group` or
+  `JobRunner::owned_group`, with its `Delivery::owner` and a name.
 
 ### Removed
 

@@ -128,8 +128,9 @@ pub struct Delivery {
     /// See [`KvReadHandle`] for the read semantics.
     pub kv: KvReadHandle,
     /// This run as the owner of the runs that the step submits with
-    /// [`RunOptions::owner`](crate::RunOptions::owner). The run's termination
-    /// cancels them.
+    /// [`RunOptions::owner`](crate::RunOptions::owner) and of the groups of
+    /// [`WorkflowRuntime::owned_group`](crate::WorkflowRuntime::owned_group).
+    /// The run's termination cancels them.
     pub owner: Owner,
 }
 

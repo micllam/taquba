@@ -146,8 +146,13 @@
 //! to the run group's methods. [`JobRunnerBuilder::group_retention`] removes a
 //! group's state a window after a consumer observed its last termination.
 //!
+//! A step that fans out should own its group: [`JobRunner::owned_group`]
+//! returns the [`OwnedJobGroup`] of the step's
+//! [`Delivery::owner`](crate::Delivery) and a name. Each step of the run gets
+//! the same group, and the group lives as long as the run.
+//!
 //! ```ignore
-//! let group = runner.group::<FetchPage>(format!("fetch-{run_id}"))?;
+//! let group = runner.owned_group::<FetchPage>(&step.owner, "fetch");
 //! group.submit(urls.iter().map(|url| FetchPage { url: url.clone() })).await?;
 //! for member in group.join().await? {
 //!     println!("{}: {:?}", member.key, member.result);
@@ -256,7 +261,7 @@ mod runner;
 
 pub use crate::RunnerHandle;
 pub use context::JobContext;
-pub use group::{GroupResult, JobGroup};
+pub use group::{GroupResult, JobGroup, OwnedJobGroup};
 pub use handle::{JobError, JobHandle, JoinError};
 pub use job::{Job, payload_idempotency_key};
 pub use runner::{JobRunner, JobRunnerBuilder};

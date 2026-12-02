@@ -73,8 +73,8 @@ pub enum Error {
     ReservedCountName(String),
 
     /// A submission named an [`crate::Owner`] whose step has returned or lost
-    /// its claim, or the stored owner of a group, which does not have a step. A
-    /// submission with an owner must happen during the owner's step.
+    /// its claim. A submission with an owner must happen during the owner's
+    /// step.
     #[error("the step of owner run `{0}` has ended")]
     OwnerStepEnded(RunId),
 
@@ -165,6 +165,13 @@ pub enum Error {
     #[error("group `{0}` has an active member")]
     GroupActive(RunId),
 
+    /// A group submission set [`RunOptions::owner`](crate::RunOptions::owner).
+    /// The owner of a group is part of its identity, so an owned group must
+    /// come from [`WorkflowRuntime::owned_group`](crate::WorkflowRuntime::owned_group),
+    /// whose submission sets the owner of the members.
+    #[error("the submission of group `{0}` sets an owner in its options")]
+    OwnerInGroupOptions(RunId),
+
     /// The queue of [`crate::WorkflowRuntimeBuilder::control_queue`] breaks a
     /// requirement of a control queue.
     #[error("invalid control queue `{queue}`: {reason}")]
@@ -232,6 +239,7 @@ impl Error {
             | Self::DuplicateMemberKey(_)
             | Self::GroupMismatch(_)
             | Self::GroupNotFound(_)
+            | Self::OwnerInGroupOptions(_)
             | Self::InvalidControlQueue { .. } => true,
             Self::Queue(e) => e.is_permanent(),
             Self::Store(_) | Self::GroupActive(_) => false,
@@ -321,6 +329,7 @@ mod tests {
             (Error::GroupMismatch(rid("b")), true),
             (Error::GroupNotFound(rid("b")), true),
             (Error::GroupActive(rid("b")), false),
+            (Error::OwnerInGroupOptions(rid("b")), true),
             (Error::RunNotFound(rid("run-1")), true),
             (
                 Error::InvalidControlQueue {

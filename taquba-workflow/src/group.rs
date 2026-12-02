@@ -13,6 +13,12 @@
 //! exact name. A first submission writes its manifest under a pending entry,
 //! which the record commit removes, so the collection pass deletes the manifest
 //! of a submission that ended before its record.
+//!
+//! An [`OwnedRunGroup`] has an id derived from its owner and its name. Its
+//! record commits with the fence of the owner's step, the owner's queue and an
+//! index entry under the owner. The removal of the owner's state writes an
+//! entry for the owner in this runtime's namespace, and the collection pass
+//! removes each group of the index once no member is active.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,6 +30,7 @@ use futures_util::stream::{self, FuturesUnordered, Stream, StreamExt, TryStreamE
 use serde::{Deserialize, Serialize};
 use taquba::object_store::path::Path;
 use taquba::{KvCompare, KvOrder, Queue, QueueView, SettlementEffects};
+use tokio::sync::OwnedRwLockReadGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -34,15 +41,16 @@ use crate::durable::{
 use crate::error::{Error, Result};
 use crate::keys::{
     GroupRef, HEADER_GROUP, HEADER_GROUP_KEY, HEADER_GROUP_MANIFEST, Namespace, RunId, Section,
+    owned_group_id,
 };
 use crate::kv::delete_run_state;
 use crate::memo::MemoStore;
-use crate::owner::{Owner, OwnerRef};
+use crate::owner::{OWNER_TERMINATED, Owner, OwnerRef};
 use crate::runtime::{
     CancelRunOutcome, RunOptions, RunSpec, RuntimeCore, StepEnqueueOpts, StepWait,
 };
 use crate::sweep::{Clearable, Cleared, Sweep, run_periodically};
-use crate::terminal::{TerminalStatus, TerminatedRun};
+use crate::terminal::{CancelOrigin, TerminalStatus, TerminatedRun};
 use crate::worker::ClaimedStep;
 
 /// Member submissions and cancellations in flight at once. Each blocks on a
@@ -240,13 +248,11 @@ fn member_set(members: &[GroupMember]) -> Vec<(&str, &[u8])> {
     identities
 }
 
-/// The members of one group in submission order and the owner of its first
-/// submission.
+/// The members of one group in submission order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub(crate) group_id: RunId,
     pub(crate) members: Vec<GroupMember>,
-    pub(crate) owner: Option<OwnerRef>,
 }
 
 /// The durable state of a group, read from its manifest and member records by
@@ -478,16 +484,20 @@ impl GroupStore {
 
     /// Write `manifest` as a new incarnation of its group, at `now_ms`: a
     /// pending entry, the manifest object, then the record with a compare of
-    /// its absence and of the pending entry, which the commit removes. Returns
-    /// the record with its stored bytes, or `None` when another record exists
-    /// or the collection pass discarded the pending entry. No record identifies
-    /// the manifest of a failed record commit, which deletes the object and
-    /// then the pending entry. The manifest of a submission that ends before
-    /// its record stays until the collection pass.
+    /// its absence and of the pending entry, which the commit removes. The
+    /// record commit of an owned group also applies the effects of `owned`,
+    /// under its guard of the owner's step until the commit resolves. Returns
+    /// the record with its stored bytes, or `None` when another record exists,
+    /// the collection pass discarded the pending entry or the owner's queues
+    /// changed. No record identifies the manifest of a record commit that
+    /// failed a compare or the fence of the owner's claim, which deletes the
+    /// object and then the pending entry. The manifest of a submission that
+    /// ends before its record stays until the collection pass.
     async fn first_submission(
         &self,
         manifest: &Manifest,
         now_ms: u64,
+        owned: Option<(SettlementEffects, OwnedRwLockReadGuard<bool>)>,
     ) -> Result<Option<(Vec<u8>, DurableGroupRecord)>> {
         let group_id = &manifest.group_id;
         let manifest_id = ulid::Ulid::new().to_string();
@@ -506,21 +516,29 @@ impl GroupStore {
             terminal_at_ms: None,
         };
         let stored = durable::encode(&record);
-        let effects = SettlementEffects::default()
+        let (effects, guard) = owned.unzip();
+        let effects = effects
+            .unwrap_or_default()
             .kv_compare(KvCompare::absent(key.clone()))
             .kv_compare(KvCompare::value(pending.clone(), marked.clone()))
             .kv_delete(pending.clone())
             .kv_put(key, stored.clone());
-        match self.queue.commit_effects(effects).await {
+        let queue = self.queue.clone();
+        let commit = async move { queue.commit_effects(effects).await };
+        match RuntimeCore::commit_owned(guard, commit).await {
             Ok(_) => Ok(Some((stored, record))),
-            Err(taquba::Error::KvCompareFailed { .. }) => {
+            Err(err @ (taquba::Error::KvCompareFailed { .. } | taquba::Error::ClaimLost)) => {
                 objects.delete(&path).await?;
                 let entry = SettlementEffects::default()
                     .kv_compare(KvCompare::value(pending.clone(), marked))
                     .kv_delete(pending);
                 match self.queue.commit_effects(entry).await {
-                    Ok(_) | Err(taquba::Error::KvCompareFailed { .. }) => Ok(None),
-                    Err(err) => Err(err.into()),
+                    Ok(_) | Err(taquba::Error::KvCompareFailed { .. }) => {}
+                    Err(err) => return Err(err.into()),
+                }
+                match err {
+                    taquba::Error::ClaimLost => Err(err.into()),
+                    _ => Ok(None),
                 }
             }
             Err(err) => Err(err.into()),
@@ -587,18 +605,40 @@ impl GroupStore {
     /// a member is active at the commit of the removal. A group without a
     /// record has its removed incarnations collected.
     pub(crate) async fn forget(&self, group_id: &RunId) -> Result<()> {
+        if self.remove_idle(group_id, None).await? {
+            Ok(())
+        } else {
+            Err(Error::GroupActive(group_id.clone()))
+        }
+    }
+
+    /// Remove the state of `group_id` while no member is active. The removal
+    /// deletes `owned`, the index entry of an owned group, in its transaction.
+    /// Returns `false` when a member is active at the commit of the removal. A
+    /// group without a record has its removed incarnations collected and its
+    /// index entry deleted.
+    pub(crate) async fn remove_idle(
+        &self,
+        group_id: &RunId,
+        owned: Option<Vec<u8>>,
+    ) -> Result<bool> {
         loop {
             let Some((stored, record)) = self.record(group_id).await? else {
                 self.collect_removed(group_id).await?;
-                return Ok(());
+                if let Some(index) = owned {
+                    let effects = SettlementEffects::default().kv_delete(index);
+                    self.queue.commit_effects(effects).await?;
+                }
+                return Ok(true);
             };
             let count = self.namespace.group_count_name(group_id);
-            let removal = SettlementEffects::default().count_compare(count, 0);
+            let mut removal = SettlementEffects::default().count_compare(count, 0);
+            if let Some(index) = &owned {
+                removal = removal.kv_delete(index.clone());
+            }
             match self.remove(group_id, stored, &record, removal).await {
-                Ok(()) => return Ok(()),
-                Err(Error::Queue(taquba::Error::CountCompareFailed { .. })) => {
-                    return Err(Error::GroupActive(group_id.clone()));
-                }
+                Ok(()) => return Ok(true),
+                Err(Error::Queue(taquba::Error::CountCompareFailed { .. })) => return Ok(false),
                 Err(Error::Queue(taquba::Error::KvCompareFailed { .. })) => {}
                 Err(err) => return Err(err),
             }
@@ -701,7 +741,7 @@ impl GroupStore {
     }
 
     /// The collection pass at `now_ms`: collect each removed incarnation of
-    /// every group, and discard each pending manifest older than
+    /// every group and discard each pending manifest older than
     /// [`PENDING_MANIFEST_AGE`].
     pub(crate) async fn collection_pass(&self, now_ms: u64) -> Result<()> {
         for (key, _) in self.incarnation_entries(Section::Collections, None).await? {
@@ -829,11 +869,27 @@ impl Clearable for GroupStore {
 pub struct RunGroup {
     runtime: Arc<RuntimeCore>,
     id: RunId,
+    /// The owner of an owned group, which owns each member.
+    owner: Option<Owner>,
 }
 
 impl RunGroup {
     pub(crate) fn new(runtime: Arc<RuntimeCore>, id: RunId) -> Self {
-        Self { runtime, id }
+        Self {
+            runtime,
+            id,
+            owner: None,
+        }
+    }
+
+    /// The group `name` of `owner`, under the id that [`owned_group_id`]
+    /// derives.
+    pub(crate) fn owned(runtime: Arc<RuntimeCore>, owner: Owner, name: &str) -> Self {
+        Self {
+            runtime,
+            id: owned_group_id(&owner.run, name),
+            owner: Some(owner),
+        }
     }
 
     /// The group id.
@@ -886,12 +942,15 @@ impl RunGroup {
     /// same set submits every member whose last recorded termination is not a
     /// success, so a group is re-submitted after a crash or to run its failed
     /// members again. The member set compares keys and inputs in any order, and
-    /// a later submission applies its own attempt limits and owner. Two members
-    /// with one key are rejected with [`Error::DuplicateMemberKey`]. `options`
-    /// applies to every member, and the manifest stores the owner of the first
-    /// submission. A submission that fails returns after the members submitted
-    /// so far, and a repeat of the call submits the rest.
+    /// a later submission applies its own attempt limits. Two members with one
+    /// key are rejected with [`Error::DuplicateMemberKey`]. `options` applies
+    /// to every member, and an owner in it is rejected with
+    /// [`Error::OwnerInGroupOptions`]. A submission that fails returns after
+    /// the members submitted so far, and a repeat of the call submits the rest.
     pub async fn submit(&self, members: Vec<GroupMember>, options: &RunOptions) -> Result<()> {
+        if options.owner.is_some() {
+            return Err(Error::OwnerInGroupOptions(self.id.clone()));
+        }
         let mut seen = std::collections::HashSet::new();
         for member in &members {
             if !seen.insert(member.key.as_str()) {
@@ -901,17 +960,18 @@ impl RunGroup {
         let manifest = Manifest {
             group_id: self.id.clone(),
             members,
-            owner: options.owner.as_ref().map(|owner| owner.run.clone()),
         };
+        let options = RunOptions {
+            owner: self.owner.clone(),
+            ..options.clone()
+        };
+        let options = &options;
         loop {
             let (stored, record) = match self.store().record(&self.id).await? {
-                None => {
-                    let now_ms = self.core().clock.now_ms();
-                    match self.store().first_submission(&manifest, now_ms).await? {
-                        Some(written) => written,
-                        None => continue,
-                    }
-                }
+                None => match self.first_submission(&manifest).await? {
+                    Some(written) => written,
+                    None => continue,
+                },
                 Some((stored, record)) => {
                     let existing = self
                         .store()
@@ -935,14 +995,43 @@ impl RunGroup {
         }
     }
 
+    /// The first submission of `manifest`: the effects of the owner for an
+    /// owned group, under the guard of the owner's step, then
+    /// [`GroupStore::first_submission`]. Fails with [`Error::OwnerStepEnded`]
+    /// once the owner's step has ended.
+    async fn first_submission(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<Option<(Vec<u8>, DurableGroupRecord)>> {
+        let core = self.core();
+        let owned = match &self.owner {
+            Some(owner) => {
+                let guard = core.open_owned_submission(owner).await?;
+                let index = core.namespace.owned_group(&owner.run, &self.id);
+                let effects = SettlementEffects::default().kv_put(index, Vec::new());
+                Some((core.owned_work_effects(effects, owner).await?, guard))
+            }
+            None => None,
+        };
+        let now_ms = core.clock.now_ms();
+        let written = self.store().first_submission(manifest, now_ms, owned).await;
+        match (written, &self.owner) {
+            (Err(Error::Queue(taquba::Error::ClaimLost)), Some(owner)) => {
+                Err(Error::OwnerStepEnded(owner.run.run_id.clone()))
+            }
+            (written, _) => written,
+        }
+    }
+
     /// Submit the members of the group's manifest whose last recorded
     /// termination is not a success: a member still active continues, and the
     /// rest run, with the attempt limits of the first submission. Returns
     /// [`Error::GroupNotFound`] for a group never submitted. `options` applies
-    /// as in [`submit`](Self::submit). The members of an owned group need the
-    /// owner of a running step of the owner run in `options`, and a resume
-    /// without it fails with [`Error::OwnerStepEnded`].
+    /// as in [`submit`](Self::submit).
     pub async fn resume(&self, options: &RunOptions) -> Result<()> {
+        if options.owner.is_some() {
+            return Err(Error::OwnerInGroupOptions(self.id.clone()));
+        }
         loop {
             let Some((stored, record)) = self.store().record(&self.id).await? else {
                 return Err(Error::GroupNotFound(self.id.clone()));
@@ -952,20 +1041,8 @@ impl RunGroup {
                 .manifest(&self.id, &record.manifest_id)
                 .await?
                 .ok_or_else(|| Error::GroupNotFound(self.id.clone()))?;
-            // The stored owner does not have a step, so its submission fails.
-            let owner = options.owner.clone().or_else(|| {
-                manifest.owner.map(|run| Owner {
-                    run,
-                    queue: Some(self.core().queue.clone()),
-                    step: None,
-                })
-            });
-            let options = RunOptions {
-                owner,
-                ..options.clone()
-            };
             match self
-                .submit_members(&record, manifest.members, &options, &stored)
+                .submit_members(&record, manifest.members, options, &stored)
                 .await
             {
                 Err(err) if record_changed(&self.core().namespace, &self.id, &err) => {}
@@ -1267,17 +1344,172 @@ impl RunGroup {
     }
 }
 
+/// A group of runs owned by the run of a step, identified by the owner and a
+/// name. Obtained from
+/// [`WorkflowRuntime::owned_group`](crate::WorkflowRuntime::owned_group). A
+/// clone copies an `Arc`, the owner and the group id.
+///
+/// Each member is an owned run of the owner, which the owner's termination
+/// cancels. A later step of the owner's run gets the same group from its own
+/// [`Delivery::owner`](crate::Delivery::owner) and the name. A new submission
+/// of the owner's run id has its own groups. The group lives as long as the
+/// owner's run, and the removal of the owner's state removes the group, so the
+/// type omits `forget` and `resume`. An owner on a runtime without
+/// [`memo_retention`](crate::WorkflowRuntimeBuilder::memo_retention) keeps its
+/// groups, and an owner that never terminates keeps every group it submits.
+/// Apart from the owner, the group behaves as a [`RunGroup`].
+#[derive(Clone)]
+pub struct OwnedRunGroup {
+    group: RunGroup,
+}
+
+impl OwnedRunGroup {
+    pub(crate) fn new(group: RunGroup) -> Self {
+        Self { group }
+    }
+
+    /// The group id, which the runtime derives from the owner and the name.
+    pub fn id(&self) -> &RunId {
+        self.group.id()
+    }
+
+    /// The reference of the group, as [`RunGroup::reference`] returns it.
+    pub fn reference(&self) -> GroupRef {
+        self.group.reference()
+    }
+
+    /// Submit `members` as the group's members, as [`RunGroup::submit`] submits
+    /// them, with the owner of the group as the owner of each member. A
+    /// submission that writes the group or runs a member must happen during a
+    /// step of the owner's run and fails with [`Error::OwnerStepEnded`]
+    /// otherwise. An owner in `options` is rejected with
+    /// [`Error::OwnerInGroupOptions`].
+    pub async fn submit(&self, members: Vec<GroupMember>, options: &RunOptions) -> Result<()> {
+        self.group.submit(members, options).await
+    }
+
+    /// The members' results as each one terminates. See [`RunGroup::results`].
+    pub async fn results(&self) -> Result<impl Stream<Item = Result<MemberResult>> + use<>> {
+        self.group.results().await
+    }
+
+    /// The result of the member `key` once it terminates. See
+    /// [`RunGroup::result`].
+    pub async fn result(&self, key: &str) -> Result<MemberResult> {
+        self.group.result(key).await
+    }
+
+    /// The group's durable state. See [`RunGroup::status`].
+    pub async fn status(&self) -> Result<GroupStatus> {
+        self.group.status().await
+    }
+
+    /// Request cancellation of every active member for `reason`. See
+    /// [`RunGroup::cancel`].
+    pub async fn cancel(&self, reason: Option<String>) -> Result<usize> {
+        self.group.cancel(reason).await
+    }
+}
+
 impl RuntimeCore {
     /// The collection loop of the groups: a pass when the worker starts, then
     /// one every [`PENDING_MANIFEST_AGE`], until `stop` is cancelled. A failed
     /// pass is logged, and the next pass retries.
     pub(crate) async fn run_group_collection(&self, stop: CancellationToken) {
         run_periodically(PENDING_MANIFEST_AGE, &stop, (), |()| async {
-            if let Err(err) = self.group_store.collection_pass(self.clock.now_ms()).await {
+            if let Err(err) = self.group_collection_pass().await {
                 warn!("group collection pass failed: {err}");
             }
         })
         .await;
+    }
+
+    /// One collection pass of the groups: the pass of the group store, then the
+    /// removal of the groups of each ended owner. A failure of one owner is
+    /// logged, and the pass continues with the next owner.
+    pub(crate) async fn group_collection_pass(&self) -> Result<()> {
+        let stored = self.group_store.collection_pass(self.clock.now_ms()).await;
+        let owners = self.remove_ended_owners().await;
+        stored.and(owners)
+    }
+
+    /// Remove the groups of each owner of [`Section::EndedOwners`], and then
+    /// the entry of an owner without a group left. A group with an active
+    /// member after the cancel of its members stays for the next pass.
+    async fn remove_ended_owners(&self) -> Result<()> {
+        let namespace = &self.namespace;
+        let prefix = namespace.prefix(Section::EndedOwners);
+        let range = namespace.section_range(Section::EndedOwners);
+        let mut entries = std::pin::pin!(self.queue.view().kv_entries(
+            prefix,
+            range,
+            KvOrder::Ascending,
+            MEMBER_PAGE_SIZE
+        ));
+        while let Some((key, _)) = entries.try_next().await? {
+            let Some(owner) = namespace.owner_of_ended(&key) else {
+                warn!(key = %String::from_utf8_lossy(&key), "ended owner entry without an owner");
+                continue;
+            };
+            match self.remove_owned(&owner).await {
+                Ok(true) => {
+                    let effects = SettlementEffects::default().kv_delete(key);
+                    self.queue.commit_effects(effects).await?;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let owner = owner.header_value();
+                    warn!(owner = %owner, "removal of the groups of an ended owner failed: {err}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove each group of `owner`. Returns whether every group is removed.
+    async fn remove_owned(&self, owner: &OwnerRef) -> Result<bool> {
+        let prefix = self.namespace.prefix(Section::OwnedGroups);
+        let range = self.namespace.owned_groups(owner);
+        let mut index = std::pin::pin!(self.queue.view().kv_entries(
+            prefix,
+            range,
+            KvOrder::Ascending,
+            MEMBER_PAGE_SIZE
+        ));
+        let mut removed = true;
+        while let Some((key, _)) = index.try_next().await? {
+            let Some(group_id) = self.namespace.group_of_owned(&key) else {
+                continue;
+            };
+            removed &= self.remove_owned_group(&group_id, key).await?;
+        }
+        Ok(removed)
+    }
+
+    /// Remove the group `group_id` of an ended owner with its index entry
+    /// `index`. The active members of a group are cancelled, as the cancel job
+    /// of the owner does, and the removal runs again. Returns whether the group
+    /// is removed.
+    async fn remove_owned_group(&self, group_id: &RunId, index: Vec<u8>) -> Result<bool> {
+        let store = &self.group_store;
+        if store.remove_idle(group_id, Some(index.clone())).await? {
+            return Ok(true);
+        }
+        if let Some((_, record)) = store.record(group_id).await? {
+            let members = store.members(group_id, &record.manifest_id).await?;
+            let mut cancels = stream::iter(members.into_iter().filter(|m| m.status().is_none()))
+                .map(|member| async move {
+                    self.cancel_run_with(
+                        &member.record.run_id,
+                        Some(OWNER_TERMINATED.to_string()),
+                        CancelOrigin::Owner,
+                    )
+                    .await
+                })
+                .buffer_unordered(SUBMIT_CONCURRENCY);
+            while cancels.try_next().await?.is_some() {}
+        }
+        store.remove_idle(group_id, Some(index)).await
     }
 
     /// Build the effects that advance the run of `claimed` to a step that waits
@@ -1508,11 +1740,10 @@ mod tests {
         let manifest = Manifest {
             group_id: rid("h"),
             members: vec![member("a")],
-            owner: None,
         };
         unsubmitted
             .store()
-            .first_submission(&manifest, 0)
+            .first_submission(&manifest, 0, None)
             .await
             .unwrap()
             .unwrap();
@@ -1995,11 +2226,10 @@ mod tests {
         let manifest = Manifest {
             group_id: rid("g"),
             members: vec![member("a")],
-            owner: None,
         };
         group
             .store()
-            .first_submission(&manifest, 0)
+            .first_submission(&manifest, 0, None)
             .await
             .unwrap()
             .unwrap();

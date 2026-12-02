@@ -1,16 +1,17 @@
 //! Inner fan-out composing workflow steps with a job group: a workflow step
-//! submits one typed job per URL as the members of a group named after the run.
+//! submits one typed job per URL as the members of a group that the run owns.
 //! The run waits for the group without a worker, and the next step joins the
 //! typed results into a report.
 //!
 //! - **Step 0 (`fetch`)**: submits one `FetchPage` job per URL in the run
-//!   input to the group `fetch-{run_id}` and continues on the group.
+//!   input to the run's group `fetch` and continues on the group.
 //! - **Step 1 (`report`)**: runs once the last job terminates, joins the
 //!   recorded results and formats them into the run's final result.
 //!
 //! The group keeps the fan-out safe under at-least-once delivery: a retry of
 //! step 0 submits the same group again, which runs only the members that did
-//! not succeed.
+//! not succeed. Each step gets the group from its owner and the name, and the
+//! group lives as long as the run.
 //!
 //! Both layers consume one shared `Arc<Queue>`: the workflow runtime and the
 //! job runner are consumers of the same store, in the same process, on
@@ -67,8 +68,7 @@ struct FanoutRunner {
 
 impl StepRunner for FanoutRunner {
     async fn run_step(&self, step: &Step) -> Result<StepOutcome, StepError> {
-        let group_id = RunId::new(format!("fetch-{}", step.run_id))?;
-        let group = self.jobs.group::<FetchPage>(group_id);
+        let group = self.jobs.owned_group::<FetchPage>(&step.owner, "fetch");
         match step.step_number {
             STEP_FETCH => {
                 let input = std::str::from_utf8(&step.payload)
