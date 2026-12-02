@@ -9,15 +9,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Owner, RunGroup, RunOptions, RunSpec, RunnerHandle, Step, StepError, StepOutcome, StepRunner,
-    WorkflowRuntime,
+    RunOptions, RunSpec, RunnerHandle, Step, StepError, StepOutcome, StepRunner, WorkflowRuntime,
 };
 use taquba::object_store::ObjectStore;
 use taquba::{Clock, Queue, QueueName, SettlementEffects};
 
 use crate::Result;
 use crate::jobs::context::{JobContext, State};
-use crate::jobs::group::{JobGroup, OwnedJobGroup};
+use crate::jobs::group::JobGroup;
 use crate::jobs::handle::JobHandle;
 use crate::jobs::job::Job;
 use crate::keys::RunId;
@@ -244,17 +243,6 @@ impl JobRunner {
     /// A group of `J` jobs with a generated id.
     pub fn new_group<J: Job>(&self) -> JobGroup<J> {
         JobGroup::new(self.runtime.new_group())
-    }
-
-    /// The group of `J` jobs `name` of `owner`, as
-    /// [`WorkflowRuntime::owned_group`](crate::WorkflowRuntime::owned_group)
-    /// returns it.
-    pub fn owned_group<J: Job>(&self, owner: &Owner, name: &str) -> OwnedJobGroup<J> {
-        OwnedJobGroup::new(RunGroup::owned(
-            self.runtime.inner.core.clone(),
-            owner.clone(),
-            name,
-        ))
     }
 
     /// Spawn the worker task and return a handle for graceful shutdown.

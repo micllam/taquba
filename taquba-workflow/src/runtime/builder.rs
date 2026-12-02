@@ -105,11 +105,8 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// is the one that its marker names. Every reader tolerates absence: a step
     /// that finds an entry absent runs the work again, as a redelivery does.
     ///
-    /// The sweep leaves the members of a group, which the removal of the group
-    /// removes: [`RunGroup::forget`], or the removal of the owner of an
-    /// [`OwnedRunGroup`](crate::OwnedRunGroup). The removal of an owner by the
-    /// sweep removes its owned groups at the next collection pass of their
-    /// runtime, within an hour.
+    /// The sweep leaves the members of a group, which [`RunGroup::forget`]
+    /// removes with the group.
     ///
     /// ```rust,ignore
     /// let runtime = WorkflowRuntime::builder(queue, store, runner)

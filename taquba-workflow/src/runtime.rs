@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::command::CommandWorker;
 use crate::durable::{self, DurableRun};
 use crate::error::{Error, Result};
-use crate::group::{GroupStore, OwnedRunGroup, RunGroup};
+use crate::group::{GroupStore, RunGroup};
 use crate::keys::{Namespace, RunId};
 use crate::kv::delete_run_state;
 use crate::memo::MemoStore;
@@ -56,9 +56,8 @@ pub struct RunOptions {
     pub run_at: Option<SystemTime>,
     /// The run that owns this run, from [`Delivery::owner`](crate::Delivery) of
     /// one of its steps. The owner's termination cancels this run. A duplicate
-    /// submission keeps the owner of the first. A group submission rejects an
-    /// owner with [`Error::OwnerInGroupOptions`], and the members of a group
-    /// from [`WorkflowRuntime::owned_group`] have the group's owner.
+    /// submission keeps the owner of the first, and a group submission makes
+    /// each member an owned run.
     pub owner: Option<Owner>,
 }
 
@@ -372,9 +371,7 @@ impl<R: StepRunner> WorkflowRuntime<R> {
         self.inner.core.cancel_run(run_id, reason).await
     }
 
-    /// The group named `id`. The id of an [`OwnedRunGroup`] identifies a group
-    /// that its owner submits, and a `RunGroup` of that id submits and forgets
-    /// the group without the owner.
+    /// The group named `id`.
     pub fn group(&self, id: RunId) -> RunGroup {
         RunGroup::new(self.inner.core.clone(), id)
     }
@@ -385,17 +382,6 @@ impl<R: StepRunner> WorkflowRuntime<R> {
             self.inner.core.clone(),
             RunId::generate(&self.inner.core.queue),
         )
-    }
-
-    /// The group `name` of `owner`, from [`Delivery::owner`](crate::Delivery)
-    /// of a step. Each step of the owner's run gets the same group from its
-    /// owner and the name. The removal of the owner's run removes the group.
-    pub fn owned_group(&self, owner: &Owner, name: &str) -> OwnedRunGroup {
-        OwnedRunGroup::new(RunGroup::owned(
-            self.inner.core.clone(),
-            owner.clone(),
-            name,
-        ))
     }
 
     /// Spawn [`Self::run`] as a Tokio task and return a handle for graceful

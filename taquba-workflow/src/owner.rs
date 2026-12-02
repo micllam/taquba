@@ -127,8 +127,7 @@ impl OwnerRef {
 }
 
 /// The run of a step as the owner of the runs submitted with it in
-/// [`RunOptions::owner`](crate::RunOptions::owner) and of the groups of
-/// [`WorkflowRuntime::owned_group`](crate::WorkflowRuntime::owned_group), from
+/// [`RunOptions::owner`](crate::RunOptions::owner), from
 /// [`Delivery::owner`](crate::Delivery::owner). The owner's termination cancels
 /// its owned runs. An owner is valid while its step runs: a submission with it
 /// fails with [`Error::OwnerStepEnded`] once the step has returned or its claim
@@ -480,14 +479,8 @@ mod tests {
                 }
                 Work::Group => {
                     self.members
-                        .owned_group(&step.owner, "g")
-                        .submit(
-                            vec![member("a"), member("b")],
-                            &RunOptions {
-                                owner: None,
-                                ..options
-                            },
-                        )
+                        .group(rid("g"))
+                        .submit(vec![member("a"), member("b")], &options)
                         .await?;
                 }
             }
@@ -496,7 +489,7 @@ mod tests {
                 End::Succeed => StepOutcome::Succeed { result: Vec::new() },
                 End::WaitForGroup => StepOutcome::continue_on_group(
                     Vec::new(),
-                    self.members.owned_group(&step.owner, "g").reference(),
+                    self.members.group(rid("g")).reference(),
                     hour,
                 ),
                 End::Wait => StepOutcome::continue_after(Vec::new(), hour),
@@ -571,7 +564,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_cancel_of_an_owner_cancels_its_owned_group_on_another_queue() {
+    async fn a_cancel_of_an_owner_cancels_the_owned_members_of_a_group_on_another_queue() {
         let (queue, store, _clock) = open_queue_at(10_000).await;
         let members = members_runtime(&queue, &store);
         let (owners, kept) =
@@ -580,7 +573,7 @@ mod tests {
 
         owners.cancel(&owner_id, None).await.unwrap();
         let owner = kept.lock().unwrap().clone().unwrap();
-        let group = members.owned_group(&owner, "g");
+        let group = members.group(rid("g"));
         let worker = members.spawn(std::future::pending::<()>());
         let results: Vec<MemberResult> = tokio::time::timeout(Duration::from_secs(10), async {
             group.results().await.unwrap().try_collect().await
@@ -698,13 +691,6 @@ mod tests {
         };
         let err = members.submit(spec(&stale)).await.unwrap_err();
         assert!(matches!(err, Error::OwnerStepEnded(_)));
-        // A group takes its owner from the owned handle alone.
-        let err = members
-            .group(rid("g"))
-            .submit(vec![member("a")], &owned(&owner))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::OwnerInGroupOptions(_)));
 
         let err = foreign.submit(spec(&owner)).await.unwrap_err();
         assert!(matches!(err, Error::OwnerOfAnotherQueue(_)));
@@ -842,143 +828,5 @@ mod tests {
         let effects = core.owner_termination_effects(SettlementEffects::default(), &owned);
         let err = queue.commit_effects(effects).await.unwrap_err();
         assert!(matches!(err, taquba::Error::KvCompareFailed { .. }));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_owned_group_ends_at_the_first_pass_after_its_owner_without_an_active_member() {
-        let (queue, store, clock) = open_queue_at(10_000).await;
-        let members = members_runtime(&queue, &store);
-        let (owners, kept) = owners_runtime(&queue, &store, &members, Work::Group, End::Succeed);
-        let owner_id = owners.submit(RunSpec::default()).await.unwrap().run_id;
-        let worker = owners.spawn(std::future::pending::<()>());
-        tokio::time::timeout(Duration::from_secs(10), owners.wait(&owner_id))
-            .await
-            .expect("the owner terminated in time")
-            .unwrap();
-        worker.shutdown().await.unwrap();
-        let owner = kept.lock().unwrap().clone().unwrap();
-        let group = members.owned_group(&owner, "g");
-        let core = &members.inner.core;
-        let index = core.namespace.owned_group(&owner.run, group.id());
-        let ended = core.namespace.ended_owner(&owner.run);
-        let present = |key: Vec<u8>| {
-            let queue = queue.clone();
-            async move { queue.view().kv_get(&key).await.unwrap().is_some() }
-        };
-        assert!(present(index.clone()).await);
-        clock.advance(Duration::from_secs(60));
-        assert_eq!(owners.inner.core.sweep_once().await.unwrap(), 1);
-        assert!(present(ended.clone()).await);
-
-        // The cancel job of the owner has not run. Member `b` is running, so
-        // its cancel waits for its step.
-        let (_, record) = core.group_store.record(group.id()).await.unwrap().unwrap();
-        let member_b = core
-            .group_store
-            .member(group.id(), &record.manifest_id, "b");
-        let run_b = member_b.await.unwrap().unwrap().run_id;
-        let step_b = core.view.current_step_if_active(&run_b).await.unwrap();
-        let lease = Duration::from_secs(30);
-        let claim = match queue.claim_by_id(&step_b.unwrap().job_id, lease).await {
-            Ok(taquba::ClaimOutcome::Claimed(claim)) => claim,
-            other => panic!("the step of `b` is claimable: {other:?}"),
-        };
-        core.group_collection_pass().await.unwrap();
-        let status = group.status().await.unwrap();
-        assert_eq!((status.pending, status.cancelled), (1, 1));
-        assert!(present(ended.clone()).await);
-
-        // The next attempt of the step of `b` sees the cancel request.
-        queue.nack(&claim, "retried").await.unwrap();
-        let worker = members.spawn(std::future::pending::<()>());
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while group.status().await.unwrap().pending > 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the member was cancelled in time");
-        worker.shutdown().await.unwrap();
-        core.group_collection_pass().await.unwrap();
-        assert!(matches!(group.status().await, Err(Error::GroupNotFound(_))));
-        assert!(!present(index).await);
-        assert!(!present(ended).await);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_record_of_an_owned_group_commits_with_the_claim_of_its_owner() {
-        let (queue, store, _clock) = open_queue_at(10_000).await;
-        let members = members_runtime(&queue, &store);
-        let (owners, kept) = owners_runtime(&queue, &store, &members, Work::Run, End::Wait);
-        let owner_id = run_owner_step(&owners).await;
-        let owner = kept.lock().unwrap().clone().unwrap();
-        // An attempt whose seal is open and whose claim has ended.
-        let stale = Owner {
-            step: owner
-                .step
-                .as_ref()
-                .map(|step| OwnerStep::new(step.fence.clone())),
-            ..owner.clone()
-        };
-
-        let group = members.owned_group(&stale, "g");
-        let err = group
-            .submit(vec![member("a")], &RunOptions::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::OwnerStepEnded(id) if id == owner_id));
-        assert!(matches!(group.status().await, Err(Error::GroupNotFound(_))));
-        let namespace = &members.inner.core.namespace;
-        let pending: Vec<_> = queue
-            .view()
-            .kv_entries(
-                namespace.prefix(Section::PendingManifests),
-                ..,
-                KvOrder::Ascending,
-                16,
-            )
-            .try_collect()
-            .await
-            .unwrap();
-        assert!(
-            pending.is_empty(),
-            "the failed commit discarded its manifest"
-        );
-        let index = namespace.owned_group(&owner.run, group.id());
-        assert!(queue.view().kv_get(&index).await.unwrap().is_none());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_removal_of_one_ended_owner_leaves_the_next_owner_to_the_pass() {
-        let (queue, store, _clock) = open_queue_at(10_000).await;
-        let members = members_runtime(&queue, &store);
-        let core = &members.inner.core;
-        let owner = |run_id: &str| OwnerRef {
-            queue: qn("owners"),
-            run_id: rid(run_id),
-            submission_id: SubmissionId::of_job(&queue.next_job_id()),
-        };
-        let (first, second) = (owner("a"), owner("b"));
-        // The group of the first owner has a record that fails to decode. A
-        // forget removed the record of the group of the second owner.
-        let (broken, removed) = (rid("broken"), rid("removed"));
-        let namespace = &core.namespace;
-        let effects = SettlementEffects::default()
-            .kv_put(namespace.ended_owner(&first), Vec::new())
-            .kv_put(namespace.owned_group(&first, &broken), Vec::new())
-            .kv_put(namespace.group_record(&broken), b"not a record".to_vec())
-            .kv_put(namespace.ended_owner(&second), Vec::new())
-            .kv_put(namespace.owned_group(&second, &removed), Vec::new());
-        queue.commit_effects(effects).await.unwrap();
-
-        core.group_collection_pass().await.unwrap();
-
-        let present = |key: Vec<u8>| {
-            let queue = queue.clone();
-            async move { queue.view().kv_get(&key).await.unwrap().is_some() }
-        };
-        assert!(present(namespace.ended_owner(&first)).await);
-        assert!(!present(namespace.ended_owner(&second)).await);
-        assert!(!present(namespace.owned_group(&second, &removed)).await);
     }
 }

@@ -105,10 +105,8 @@
 //!   [`TerminalHook`] stages [`TerminalEffects`] into the settlement that
 //!   terminates a run.
 //! - **Groups.** [`WorkflowRuntime::group`] returns the [`RunGroup`] of an id,
-//!   whose results arrive as [`MemberResult`] values.
-//!   [`WorkflowRuntime::owned_group`] returns the [`OwnedRunGroup`] of a step's
-//!   [`Owner`] and a name, which lives as long as the owner's run. A
-//!   [`jobs::JobGroup`] is a group of typed jobs.
+//!   whose results arrive as [`MemberResult`] values. A [`jobs::JobGroup`] is a
+//!   group of typed jobs.
 //! - **Typed jobs.** The [`jobs`] module runs a typed async function as a
 //!   single-step run.
 //! - **Other processes.** A [`Command`] submits or cancels a run through the
@@ -151,7 +149,7 @@ mod worker;
 pub use command::{CancelCommand, Command, CommandState, SubmitCommand};
 pub use effects::{EffectsHandle, TerminalEffects};
 pub use error::{ControlQueueError, Error, Result};
-pub use group::{GroupMember, GroupStatus, MemberResult, OwnedRunGroup, RunGroup};
+pub use group::{GroupMember, GroupStatus, MemberResult, RunGroup};
 pub use keys::{
     GroupRef, HEADER_RUN_ID, HEADER_STEP, MAX_RUN_ID_LEN, RESERVED_COUNT_PREFIX,
     RESERVED_HEADER_PREFIX, RESERVED_KV_PREFIX, RunId,

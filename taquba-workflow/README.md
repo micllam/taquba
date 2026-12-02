@@ -165,8 +165,7 @@ let message_id = runner.submit(SendEmail { to: "user@example.com".into() }).awai
 
 A group submits many runs or jobs as one durable set. Its results stream back as
 they complete, and a second submission runs again only the members that did not
-succeed. A step fans out by submitting a group that its run owns and waiting for
-it, and the group lives as long as the run.
+succeed. A step fans out by submitting a group and waiting for it.
 
 ## Stability
 

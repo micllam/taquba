@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
-use taquba::{KvCompare, KvOrder, Queue, QueueName, SettlementEffects};
+use taquba::{KvCompare, KvOrder, Queue, SettlementEffects};
 
-use crate::durable;
 use crate::error::Result;
 use crate::keys::{Namespace, RunId, Section};
 
@@ -91,14 +90,11 @@ impl KvReadHandle {
 
 /// Delete the run KV entries and the queues of the owned work of the run
 /// `run_id` of the runtime with the namespace `namespace`, besides its record,
-/// in transactions of at most [`RUN_KV_PAGE_SIZE`] keys. The transaction that
-/// deletes the queues of an owner writes the owner's entry of the ended owners
-/// in the namespace of each queue, whose collection pass removes the owner's
-/// groups. Each transaction compares `guard`, so the deletion stops once a
-/// later submission of the run id can exist, which writes to the same ranges.
-/// Returns `false` when the guard failed. A caller without a guard must exclude
-/// a later submission otherwise, as the run ids of an ended group incarnation
-/// do.
+/// in transactions of at most [`RUN_KV_PAGE_SIZE`] keys. Each transaction
+/// compares `guard`, so the deletion stops once a later submission of the run
+/// id can exist, which writes to the same ranges. Returns `false` when the
+/// guard failed. A caller without a guard must exclude a later submission
+/// otherwise, as the run ids of an ended group incarnation do.
 pub(crate) async fn delete_run_state(
     queue: &Queue,
     namespace: &Namespace,
@@ -110,7 +106,7 @@ pub(crate) async fn delete_run_state(
         (Section::OwnerQueues, namespace.owner_queues_of(run_id)),
     ] {
         loop {
-            let page: Vec<(Vec<u8>, Bytes)> = queue
+            let page: Vec<Vec<u8>> = queue
                 .view()
                 .kv_entries(
                     namespace.prefix(section),
@@ -118,25 +114,14 @@ pub(crate) async fn delete_run_state(
                     KvOrder::Ascending,
                     RUN_KV_PAGE_SIZE,
                 )
+                .map_ok(|(key, _)| key)
                 .take(RUN_KV_PAGE_SIZE)
                 .try_collect()
                 .await?;
             if page.is_empty() {
                 break;
             }
-            let mut effects = SettlementEffects::default();
-            for (key, value) in page {
-                if let Some(owner) = namespace.owner_of_queues(&key) {
-                    let id = owner.header_value();
-                    let queues: Vec<String> =
-                        durable::decode_or_absent(&value, "owner queues", &id).unwrap_or_default();
-                    for owned in queues.into_iter().filter_map(|q| QueueName::new(q).ok()) {
-                        let owned = Namespace::new(owned);
-                        effects = effects.kv_put(owned.ended_owner(&owner), Vec::new());
-                    }
-                }
-                effects = effects.kv_delete(key);
-            }
+            let mut effects = SettlementEffects::default().kv_deletes(page);
             if let Some(guard) = guard {
                 effects = effects.kv_compare(guard.clone());
             }

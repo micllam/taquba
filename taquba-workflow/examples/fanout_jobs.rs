@@ -1,17 +1,16 @@
 //! Inner fan-out composing workflow steps with a job group: a workflow step
-//! submits one typed job per URL as the members of a group that the run owns.
+//! submits one typed job per URL as the members of a group named after the run.
 //! The run waits for the group without a worker, and the next step joins the
 //! typed results into a report.
 //!
 //! - **Step 0 (`fetch`)**: submits one `FetchPage` job per URL in the run
-//!   input to the run's group `fetch` and continues on the group.
+//!   input to the group `fetch-{run_id}` and continues on the group.
 //! - **Step 1 (`report`)**: runs once the last job terminates, joins the
 //!   recorded results and formats them into the run's final result.
 //!
 //! The group keeps the fan-out safe under at-least-once delivery: a retry of
 //! step 0 submits the same group again, which runs only the members that did
-//! not succeed. Each step gets the group from its owner and the name, and the
-//! group lives as long as the run.
+//! not succeed. The example forgets the group once the run has ended.
 //!
 //! Both layers consume one shared `Arc<Queue>`: the workflow runtime and the
 //! job runner are consumers of the same store, in the same process, on
@@ -62,13 +61,18 @@ const STEP_REPORT: u32 = 1;
 /// The longest wait of the run for its fetches.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// The id of the fetch group of the run `run_id`.
+fn fetch_group_id(run_id: &RunId) -> taquba_workflow::Result<RunId> {
+    RunId::new(format!("fetch-{run_id}"))
+}
+
 struct FanoutRunner {
-    jobs: JobRunner,
+    jobs: Arc<JobRunner>,
 }
 
 impl StepRunner for FanoutRunner {
     async fn run_step(&self, step: &Step) -> Result<StepOutcome, StepError> {
-        let group = self.jobs.owned_group::<FetchPage>(&step.owner, "fetch");
+        let group = self.jobs.group::<FetchPage>(fetch_group_id(&step.run_id)?);
         match step.step_number {
             STEP_FETCH => {
                 let input = std::str::from_utf8(&step.payload)
@@ -125,12 +129,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Typed-jobs layer, sharing the queue with the workflow runtime below. The
     // runner's dispatch worker runs until shutdown.
-    let jobs = JobRunner::builder(queue.clone(), store.clone())
-        .register::<FetchPage>()
-        .build();
+    let jobs = Arc::new(
+        JobRunner::builder(queue.clone(), store.clone())
+            .register::<FetchPage>()
+            .build(),
+    );
     let jobs_handle = jobs.spawn(std::future::pending::<()>());
 
-    let runtime = WorkflowRuntime::builder(queue, store, FanoutRunner { jobs }).build()?;
+    let runner = FanoutRunner { jobs: jobs.clone() };
+    let runtime = WorkflowRuntime::builder(queue, store, runner).build()?;
     let worker = runtime.spawn(std::future::pending());
 
     let urls = [
@@ -154,6 +161,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, Some(err)) => eprintln!("error: {err}"),
         (None, None) => {}
     }
+
+    // The run has ended, so no step reads the group again.
+    let group = jobs.group::<FetchPage>(fetch_group_id(&run.run_id)?);
+    group.forget().await?;
 
     worker.shutdown().await?;
     jobs_handle.shutdown().await?;

@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use taquba::{EnqueueRequest, Queue, QueueName, SettlementEffects};
 
 use crate::error::{Error, Result};
-use crate::owner::{OwnerRef, SubmissionId};
+use crate::owner::OwnerRef;
 
 /// Header key carrying the run identifier on every step job.
 pub const HEADER_RUN_ID: &str = "workflow.run_id";
@@ -176,19 +176,10 @@ pub(crate) enum Section {
     /// owned run and removed with the owner by the memo sweep and the
     /// collection of its group.
     OwnerQueues,
-    /// The index of the groups of this runtime owned by a run of any runtime:
-    /// `owned-groups/{owner}/{group_id}`, written with the record of each owned
-    /// group and deleted with its removal.
-    OwnedGroups,
-    /// The owners of groups of this runtime whose state their runtime removed:
-    /// `ended-owners/{owner}`, written in the transaction that deletes the
-    /// owner's queues. The collection pass removes the owner's groups and then
-    /// the entry.
-    EndedOwners,
 }
 
 impl Section {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 12] = [
         Self::Runs,
         Self::Steps,
         Self::Terminals,
@@ -201,8 +192,6 @@ impl Section {
         Self::Collections,
         Self::Owned,
         Self::OwnerQueues,
-        Self::OwnedGroups,
-        Self::EndedOwners,
     ];
 
     fn name(self) -> &'static str {
@@ -219,8 +208,6 @@ impl Section {
             Self::Collections => "collections",
             Self::Owned => "owned",
             Self::OwnerQueues => "owner-queues",
-            Self::OwnedGroups => "owned-groups",
-            Self::EndedOwners => "ended-owners",
         }
     }
 }
@@ -396,65 +383,6 @@ impl Namespace {
             &format!("{}/{}", owner.run_id, owner.submission_id),
         )
     }
-
-    /// The owner of `key`, a key of the owner's queues in this namespace that
-    /// [`Self::owner_queues`] built.
-    pub(crate) fn owner_of_queues(&self, key: &[u8]) -> Option<OwnerRef> {
-        let suffix =
-            std::str::from_utf8(key.strip_prefix(self.prefix(Section::OwnerQueues))?).ok()?;
-        let (run_id, submission_id) = suffix.split_once('/')?;
-        Some(OwnerRef {
-            queue: self.queue.clone(),
-            run_id: RunId::new(run_id).ok()?,
-            submission_id: SubmissionId::parse(submission_id)?,
-        })
-    }
-
-    /// The index entry of the group `group_id` of this runtime, owned by
-    /// `owner`.
-    pub(crate) fn owned_group(&self, owner: &OwnerRef, group_id: &RunId) -> Vec<u8> {
-        self.key(
-            Section::OwnedGroups,
-            &format!("{}/{group_id}", owner.header_value()),
-        )
-    }
-
-    /// The range of the index entries of the groups of this runtime owned by
-    /// `owner`.
-    pub(crate) fn owned_groups(&self, owner: &OwnerRef) -> Range<Vec<u8>> {
-        self.entity_range(Section::OwnedGroups, &owner.header_value())
-    }
-
-    /// The group id of `key`, an index entry that [`Self::owned_group`] built.
-    pub(crate) fn group_of_owned(&self, key: &[u8]) -> Option<RunId> {
-        let suffix =
-            std::str::from_utf8(key.strip_prefix(self.prefix(Section::OwnedGroups))?).ok()?;
-        RunId::new(suffix.rsplit_once('/')?.1).ok()
-    }
-
-    /// The entry of `owner`, an owner of groups of this runtime whose state its
-    /// runtime removed.
-    pub(crate) fn ended_owner(&self, owner: &OwnerRef) -> Vec<u8> {
-        self.key(Section::EndedOwners, &owner.header_value())
-    }
-
-    /// The owner of `key`, an entry that [`Self::ended_owner`] built.
-    pub(crate) fn owner_of_ended(&self, key: &[u8]) -> Option<OwnerRef> {
-        let suffix =
-            std::str::from_utf8(key.strip_prefix(self.prefix(Section::EndedOwners))?).ok()?;
-        OwnerRef::from_header(suffix).ok()
-    }
-}
-
-/// The id of the group `name` of `owner`: the hex SHA-256 digest of the owner
-/// and the name, so each submission of the owner's run id has its own groups.
-pub(crate) fn owned_group_id(owner: &OwnerRef, name: &str) -> RunId {
-    RunId::digest(&[
-        b"owned-group/",
-        owner.header_value().as_bytes(),
-        b"/",
-        name.as_bytes(),
-    ])
 }
 
 /// The group of the count name `name`, when [`Namespace::group_count_name`]
@@ -688,20 +616,6 @@ mod tests {
         assert_eq!(group_of_count_name(&name), Some(group));
         assert_eq!(group_of_count_name("workflow/jobs/runs/g-1"), None);
         assert_eq!(group_of_count_name("orders/g-1"), None);
-    }
-
-    #[test]
-    fn an_owned_group_id_belongs_to_one_submission_of_its_owner_and_one_name() {
-        let owner = |job_id: &str| OwnerRef {
-            queue: QueueName::new("owners").unwrap(),
-            run_id: RunId::new("o").unwrap(),
-            submission_id: SubmissionId::of_job(job_id),
-        };
-        let first = owner(&ulid::Ulid::new().to_string());
-        let second = owner(&ulid::Ulid::new().to_string());
-        assert_eq!(owned_group_id(&first, "g"), owned_group_id(&first, "g"));
-        assert_ne!(owned_group_id(&first, "g"), owned_group_id(&second, "g"));
-        assert_ne!(owned_group_id(&first, "g"), owned_group_id(&first, "h"));
     }
 
     #[test]
