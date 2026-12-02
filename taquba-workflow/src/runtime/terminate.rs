@@ -75,16 +75,16 @@ impl RuntimeCore {
     /// record, the write of the terminal marker (when memo retention is enabled
     /// and the run is not a group member), the write of the member record and
     /// the decrement of the count of its group (when the run is a group member)
-    /// and the effects that the
-    /// hook stages through [`TerminalHook::stage_effects`] as
-    /// [`SettlementEffects`] for the settlement transaction. `terminal_step` is
-    /// the step that produced the outcome, or the pending step a cancellation
-    /// removes, and the run ends with `ending`. `result` contains the stored
-    /// reference and the bytes of the result of a succeeded run, and
-    /// `submission` comes from the run record. `owned` contains the queues of
-    /// the run's owned work as the caller read them after the run's step ended,
-    /// and the effects cancel the work on each queue. The termination of an
-    /// owned run deletes its index entry.
+    /// and the effects that the hook stages through
+    /// [`TerminalHook::stage_effects`] as [`SettlementEffects`] for the
+    /// settlement transaction. `terminal_step` is the step that produced the
+    /// outcome, or the pending step a cancellation removes, and the run ends
+    /// with `ending`. `result` contains the stored reference and the bytes of
+    /// the result of a succeeded run, and `submission` comes from the run
+    /// record. `owned` contains the queues of the run's owned work as the
+    /// caller read them after the run's step ended, and the effects cancel the
+    /// work on each queue. The termination of an owned run deletes its index
+    /// entry.
     ///
     /// The effects are pure: this function does not write or mutate state, so a
     /// caller that builds them and then commits a non-terminal outcome does not
