@@ -28,7 +28,6 @@ pub struct WorkflowRuntimeBuilder<R> {
     max_concurrent_steps: usize,
     poll_interval: Duration,
     memo_retention: Option<Duration>,
-    group_retention: Option<Duration>,
     step_output_replay: bool,
     clock: Arc<dyn Clock>,
     control_queue: Option<String>,
@@ -106,6 +105,12 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// is the one that its marker names. Every reader tolerates absence: a step
     /// that finds an entry absent runs the work again, as a redelivery does.
     ///
+    /// The sweep leaves the members of a group, which the removal of the group
+    /// removes: [`RunGroup::forget`], or the removal of the owner of an
+    /// [`OwnedRunGroup`](crate::OwnedRunGroup). The removal of an owner by the
+    /// sweep removes its owned groups at the next collection pass of their
+    /// runtime, within an hour.
+    ///
     /// ```rust,ignore
     /// let runtime = WorkflowRuntime::builder(queue, store, runner)
     ///     .memo_retention(Duration::from_secs(24 * 60 * 60))
@@ -174,25 +179,6 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     #[must_use]
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
-        self
-    }
-
-    /// Remove a [`RunGroup`]'s state (its manifest, member records and the memo
-    /// entries and terminal records of its members) `retention` after a
-    /// [`RunGroup::results`] consumer observed the last member's termination,
-    /// through a sweep when the worker starts and at every poll interval after
-    /// that. A submission after that observation that enqueues a member run
-    /// keeps the group until `retention` after the next observation. When unset
-    /// (default), no group terminal marker is written. A group whose results
-    /// are never consumed is retained until [`RunGroup::forget`] in either
-    /// case.
-    ///
-    /// [`RunGroup`]: crate::RunGroup
-    /// [`RunGroup::results`]: crate::RunGroup::results
-    /// [`RunGroup::forget`]: crate::RunGroup::forget
-    #[must_use]
-    pub fn group_retention(mut self, retention: Duration) -> Self {
-        self.group_retention = Some(retention);
         self
     }
 
@@ -302,13 +288,6 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
                 },
             ))
         });
-        let group_sweep = self.group_retention.map(|retention| {
-            Arc::new(Sweep::new(
-                namespace.prefix(Section::GroupTerminals).to_vec(),
-                retention,
-                group_store.clone(),
-            ))
-        });
         let core = RuntimeCore {
             queue: self.queue,
             view,
@@ -319,7 +298,6 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
             group_store,
             memo_sweep,
             cancel_sweep,
-            group_sweep,
             step_output_replay: self.step_output_replay,
             clock: self.clock,
             terminal_hook: self.terminal_hook,
@@ -358,7 +336,6 @@ impl<R: StepRunner> WorkflowRuntime<R> {
             max_concurrent_steps: 16,
             poll_interval: Duration::from_millis(250),
             memo_retention: None,
-            group_retention: None,
             step_output_replay: false,
             clock,
             control_queue: None,

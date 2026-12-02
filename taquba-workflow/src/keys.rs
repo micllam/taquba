@@ -150,7 +150,7 @@ pub(crate) enum Section {
     CancelMarkers,
     /// The run KV entries: `run-kv/{run_id}/{key}`, staged through
     /// [`EffectsHandle::put_run_kv`](crate::EffectsHandle::put_run_kv) and
-    /// removed with the run by the memo sweep and the group sweep.
+    /// removed with the run by the memo sweep and the collection of its group.
     RunKv,
     /// The records of run groups: `group-records/{group_id}`, which identifies
     /// the manifest of the incarnation of the group.
@@ -167,17 +167,14 @@ pub(crate) enum Section {
     /// The incarnations of groups that a forget removed and whose state is
     /// waiting for its collection: `collections/{group_id}/{manifest_id}`.
     Collections,
-    /// The terminal markers of run groups, read by the group retention sweep:
-    /// entries of a [`taquba::ExpiryIndex`] with the group id as the suffix.
-    GroupTerminals,
     /// The index of the runs of this runtime owned by a run of any runtime:
     /// `owned/{owner}/{run_id}`, written with the submission of each owned run
     /// and deleted with its termination.
     Owned,
     /// The queues with owned runs of each owner of this runtime:
     /// `owner-queues/{run_id}/{submission_id}`, written by the runtime of each
-    /// owned run and removed with the owner by the memo sweep and the group
-    /// sweep.
+    /// owned run and removed with the owner by the memo sweep and the
+    /// collection of its group.
     OwnerQueues,
     /// The index of the groups of this runtime owned by a run of any runtime:
     /// `owned-groups/{owner}/{group_id}`, written with the record of each owned
@@ -191,7 +188,7 @@ pub(crate) enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 14] = [
         Self::Runs,
         Self::Steps,
         Self::Terminals,
@@ -202,7 +199,6 @@ impl Section {
         Self::Groups,
         Self::PendingManifests,
         Self::Collections,
-        Self::GroupTerminals,
         Self::Owned,
         Self::OwnerQueues,
         Self::OwnedGroups,
@@ -221,7 +217,6 @@ impl Section {
             Self::Groups => "groups",
             Self::PendingManifests => "pending-manifests",
             Self::Collections => "collections",
-            Self::GroupTerminals => "group-terminals",
             Self::Owned => "owned",
             Self::OwnerQueues => "owner-queues",
             Self::OwnedGroups => "owned-groups",

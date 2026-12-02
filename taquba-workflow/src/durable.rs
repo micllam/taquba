@@ -130,15 +130,10 @@ impl From<&DurableRunRecord> for Submission {
 }
 
 /// The record of a run group: the id of the manifest of its incarnation, a ULID
-/// that each first submission of the group creates, and the time of the
-/// terminal marker of the group retention. A record with a terminal time has a
-/// count of zero and no member enqueue after the commit of the time, because
-/// the marking compares the count and every member enqueue compares or clears
-/// the time.
+/// that each first submission of the group creates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DurableGroupRecord {
     pub(crate) manifest_id: String,
-    pub(crate) terminal_at_ms: Option<u64>,
 }
 
 /// The pending entry of a manifest that a first submission of a group writes

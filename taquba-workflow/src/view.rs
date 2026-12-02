@@ -97,10 +97,11 @@ impl WorkflowView {
     /// with `page_size` records in a page. A run id that the runtime generates
     /// comes from [`Queue::next_job_id`](taquba::Queue::next_job_id), so such
     /// runs list in the order of their submission. A terminated run lists until
-    /// the memo sweep removes its terminal record. The listing is not a
-    /// snapshot. A run lists once, in the state of its read. A run that is
-    /// submitted or removed during the listing can be absent, and with
-    /// [`RunFilter::Active`] so can a run that terminates before its read.
+    /// the memo sweep removes its terminal record, and a member of a group
+    /// until the removal of its group. The listing is not a snapshot. A run
+    /// lists once, in the state of its read. A run that is submitted or removed
+    /// during the listing can be absent, and with [`RunFilter::Active`] so can
+    /// a run that terminates before its read.
     pub fn runs(
         &self,
         filter: RunFilter,

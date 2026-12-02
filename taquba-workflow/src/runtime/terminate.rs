@@ -72,9 +72,10 @@ impl RuntimeCore {
 
     /// Settle a run into its terminal state: return the delete of the
     /// current-step pointer, the write of the terminal record over the run
-    /// record, the write of the terminal marker (when memo retention is
-    /// enabled), the write of the member record and the decrement of the count
-    /// of its group (when the run is a group member) and the effects that the
+    /// record, the write of the terminal marker (when memo retention is enabled
+    /// and the run is not a group member), the write of the member record and
+    /// the decrement of the count of its group (when the run is a group member)
+    /// and the effects that the
     /// hook stages through [`TerminalHook::stage_effects`] as
     /// [`SettlementEffects`] for the settlement transaction. `terminal_step` is
     /// the step that produced the outcome, or the pending step a cancellation
@@ -132,9 +133,10 @@ impl RuntimeCore {
             effects = effects.kv_delete(self.namespace.owned_run(owner, run_id));
         }
         effects = self.owner_termination_effects(effects, owned);
-        match &self.memo_sweep {
-            Some(sweep) => sweep.mark(effects, run_id, terminated_at_ms),
-            None => effects,
+        // The removal of its group removes a member.
+        match (&self.memo_sweep, &terminal_step.membership) {
+            (Some(sweep), None) => sweep.mark(effects, run_id, terminated_at_ms),
+            _ => effects,
         }
     }
 

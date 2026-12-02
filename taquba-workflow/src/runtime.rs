@@ -171,9 +171,9 @@ impl<R> WorkflowRuntime<R> {
     }
 }
 
-/// The retained state of a terminated run: its memo and step-output entries in
-/// the object store, and its terminal record and run KV entries in the queue's
-/// KV namespace, removed together by the memo sweep.
+/// The retained state of a terminated run outside a group: its memo and
+/// step-output entries in the object store, and its terminal record and run KV
+/// entries in the queue's KV namespace, removed together by the memo sweep.
 struct RunStore {
     memo_store: MemoStore,
     queue: Arc<Queue>,
@@ -183,10 +183,9 @@ struct RunStore {
 impl Clearable for RunStore {
     type Error = Error;
 
-    /// A run id without the terminal record of the marker was removed by the
-    /// collection of its group, and the marker goes alone. The removal compares
-    /// the record read, and it removes the objects of the submission of that
-    /// record.
+    /// A marker whose run has another terminal record or none goes alone. The
+    /// removal compares the record read, and it removes the objects of the
+    /// submission of that record.
     async fn clear(&self, run_id: &RunId, marked_at_ms: u64) -> Result<Cleared> {
         let key = self.namespace.run(run_id);
         let Some(read) = self.queue.view().kv_get(&key).await? else {
@@ -256,10 +255,6 @@ pub(crate) struct RuntimeCore {
     /// The sweep that removes the cancel record of a run after the memo
     /// retention. Without it no cancel marker is written.
     pub(crate) cancel_sweep: Option<Arc<Sweep>>,
-    /// The sweep that removes the state of a group a window after its last
-    /// member terminated, when [`WorkflowRuntimeBuilder::group_retention`] is
-    /// set. Without it no group marker is written.
-    pub(crate) group_sweep: Option<Arc<Sweep>>,
     /// Whether runner-returned step outcomes are persisted and replayed by
     /// `(run_id, submission, step_number, SHA-256(step payload))`.
     pub(crate) step_output_replay: bool,
@@ -420,8 +415,7 @@ impl<R: StepRunner> WorkflowRuntime<R> {
     /// that terminates runs whose step the queue dead-lettered outside the
     /// worker, the collection of removed group incarnations, a memo sweep and a
     /// sweep of the cancel records when
-    /// [`WorkflowRuntimeBuilder::memo_retention`] is set, a group sweep when
-    /// [`WorkflowRuntimeBuilder::group_retention`] is set and a command worker
+    /// [`WorkflowRuntimeBuilder::memo_retention`] is set and a command worker
     /// when [`WorkflowRuntimeBuilder::control_queue`] is set, all running in
     /// parallel. Every loop stops when `shutdown` resolves or the step worker
     /// or the command worker returns. The step processors finish their
@@ -552,10 +546,7 @@ impl RuntimeCore {
 
     /// The retention sweeps [`WorkflowRuntime::run`] runs.
     fn sweeps(&self) -> impl Iterator<Item = &Arc<Sweep>> {
-        self.memo_sweep
-            .iter()
-            .chain(self.cancel_sweep.iter())
-            .chain(self.group_sweep.iter())
+        self.memo_sweep.iter().chain(self.cancel_sweep.iter())
     }
 
     /// One pass of every retention sweep. Returns the number of markers

@@ -282,7 +282,6 @@ pub struct JobRunnerBuilder {
     concurrency: Option<usize>,
     poll_interval: Option<Duration>,
     retention: Option<Duration>,
-    group_retention: Option<Duration>,
     clock: Option<Arc<dyn Clock>>,
 }
 
@@ -299,7 +298,6 @@ impl JobRunnerBuilder {
             concurrency: None,
             poll_interval: None,
             retention: None,
-            group_retention: None,
             clock: None,
         }
     }
@@ -372,8 +370,8 @@ impl JobRunnerBuilder {
     }
 
     /// Remove a job's memo, result object and terminal record `retention` after
-    /// it reaches a terminal state. When unset (default), records are retained
-    /// indefinitely.
+    /// it reaches a terminal state. A job of a group stays until the removal of
+    /// its group. When unset (default), records are retained indefinitely.
     ///
     /// Once the records are removed, [`JobHandle::fetch_result`] for that job
     /// returns `Ok(None)` and an idempotent re-submission of the same payload
@@ -384,20 +382,6 @@ impl JobRunnerBuilder {
     #[must_use]
     pub fn retention(mut self, retention: Duration) -> Self {
         self.retention = Some(retention);
-        self
-    }
-
-    /// Remove a job group's state (its manifest, member records and the memo
-    /// entries and result objects of its members) `retention` after a
-    /// [`JobGroup::results`] or [`JobGroup::join`] consumer observed the last
-    /// member's termination. See
-    /// [`WorkflowRuntimeBuilder::group_retention`][group-retention]. When unset
-    /// (default), a group is retained until [`JobGroup::forget`].
-    ///
-    /// [group-retention]: crate::WorkflowRuntimeBuilder::group_retention
-    #[must_use]
-    pub fn group_retention(mut self, retention: Duration) -> Self {
-        self.group_retention = Some(retention);
         self
     }
 
@@ -431,9 +415,6 @@ impl JobRunnerBuilder {
         }
         if let Some(retention) = self.retention {
             builder = builder.memo_retention(retention);
-        }
-        if let Some(retention) = self.group_retention {
-            builder = builder.group_retention(retention);
         }
         JobRunner {
             // A runtime without a hook or a control queue passes the checks of
@@ -1132,30 +1113,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn group_retention_removes_a_job_group_after_its_window_on_the_runner_clock() {
+    async fn retention_removes_a_job_after_its_window_on_the_runner_clock() {
         let (queue, store, _queue_clock) = open_queue_at_with(10_000, fast_options()).await;
         let clock = MockClock::new(10_000);
         let runner = JobRunner::builder(queue, store)
             .state("ok")
             .clock(Arc::new(clock.clone()))
-            .group_retention(Duration::from_secs(1))
+            .retention(Duration::from_secs(1))
             .register::<Adder>()
             .build();
         let handle = runner.spawn(std::future::pending::<()>());
 
-        let group = runner.group::<Adder>(crate::test_util::rid("adders"));
-        group.submit(vec![Adder { a: 1, b: 2 }]).await.unwrap();
-        let results = tokio::time::timeout(Duration::from_secs(10), group.join())
+        let job = runner.submit(Adder { a: 1, b: 2 }).await.unwrap();
+        let sum = tokio::time::timeout(Duration::from_secs(10), job.clone())
             .await
-            .expect("join finished in time")
+            .expect("the job finished in time")
             .unwrap();
-        assert_eq!(results[0].result.as_ref().unwrap(), &3);
+        assert_eq!(sum, 3);
         handle.shutdown().await.unwrap();
 
         // Only the runner's clock passes the window.
         clock.advance(Duration::from_secs(2));
         assert_eq!(runner.runtime.inner.core.sweep_once().await.unwrap(), 1);
-        assert!(matches!(group.status().await, Err(Error::GroupNotFound(_))));
+        assert!(job.fetch_result().await.unwrap().is_none());
     }
 
     #[derive(Serialize, Deserialize)]

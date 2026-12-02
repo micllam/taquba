@@ -62,6 +62,11 @@ and this project adheres to
 - `MemoStore::new_memo` and `MemoStore::new_run_memo`. A test must take its
   memos from `Delivery::detached`, and clone the delivery to share them between
   two attempts.
+- `WorkflowRuntimeBuilder::group_retention` and
+  `JobRunnerBuilder::group_retention`, whose window started at a read of the
+  results and never started for a group without a reader. A step that fans out
+  must submit an owned group, which ends with its owner. A caller must end any
+  other group with `forget`.
 
 ### Fixed
 
@@ -112,6 +117,10 @@ and this project adheres to
 - `WorkflowRuntime::cancel` of an owner cancels the owned work on each queue,
   also when a running attempt of the owner's step submits owned work to a new
   queue during the cancel. In 0.16.0 the owned runs on that queue kept running.
+- The memo sweep leaves the members of a group, which the removal of the group
+  removes, so `RunGroup::results` and `JobGroup::join` read every member until
+  then. In 0.16.0 the sweep deleted the result of a member after the memo
+  retention, and a read of it failed with `Error::RunNotFound`.
 
 ## [0.16.0] - 2026-11-06
 

@@ -188,8 +188,8 @@ impl EffectsHandle {
     /// Stage a write of `value` under `key` in the run KV space of the
     /// delivery's run. The space contains the state of one run, such as a
     /// progress entry or a transcript. An entry of the space belongs to its
-    /// run: the memo sweep and the group sweep delete it with the run, and
-    /// [`KvReadHandle::get_run_kv`](crate::KvReadHandle::get_run_kv) and
+    /// run: the memo sweep and the removal of its group delete it with the run,
+    /// and [`KvReadHandle::get_run_kv`](crate::KvReadHandle::get_run_kv) and
     /// [`WorkflowView::run_kv`](crate::WorkflowView::run_kv) read it.
     ///
     /// # Errors

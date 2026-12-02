@@ -143,8 +143,8 @@
 //! not succeed, so a step that fans out re-submits its group on a retry and
 //! joins the recorded results of the members that completed.
 //! [`JobGroup::status`], [`JobGroup::cancel`] and [`JobGroup::forget`] delegate
-//! to the run group's methods. [`JobRunnerBuilder::group_retention`] removes a
-//! group's state a window after a consumer observed its last termination.
+//! to the run group's methods, and [`JobGroup::forget`] removes the group's
+//! state.
 //!
 //! A step that fans out should own its group: [`JobRunner::owned_group`]
 //! returns the [`OwnedJobGroup`] of the step's
@@ -163,8 +163,9 @@
 //!
 //! [`JobRunnerBuilder::retention`] removes a job's terminal record, result
 //! object and memo entries a configured window after the job reaches a terminal
-//! state, through the workflow runtime's memo retention. When the option is
-//! unset (default), records are retained indefinitely.
+//! state, through the workflow runtime's memo retention. A job of a group stays
+//! until the removal of its group. When the option is unset (default), records
+//! are retained indefinitely.
 //!
 //! ```no_run
 //! # use std::sync::Arc;
