@@ -947,34 +947,6 @@ impl RunGroup {
         }
     }
 
-    /// Submit the members of the group's manifest whose last recorded
-    /// termination is not a success: a member still active continues, and the
-    /// rest run, with the attempt limits of the first submission. Returns
-    /// [`Error::GroupNotFound`] for a group never submitted. `options` applies
-    /// as in [`submit`](Self::submit).
-    pub async fn resume(&self, options: &RunOptions) -> Result<()> {
-        if options.owner.is_some() {
-            return Err(Error::OwnerInGroupOptions(self.id.clone()));
-        }
-        loop {
-            let Some((stored, record)) = self.store().record(&self.id).await? else {
-                return Err(Error::GroupNotFound(self.id.clone()));
-            };
-            let manifest = self
-                .store()
-                .manifest(&self.id, &record.manifest_id)
-                .await?
-                .ok_or_else(|| Error::GroupNotFound(self.id.clone()))?;
-            match self
-                .submit_members(&record, manifest.members, options, &stored)
-                .await
-            {
-                Err(err) if record_changed(&self.core().namespace, &self.id, &err) => {}
-                resumed => return resumed,
-            }
-        }
-    }
-
     /// Submit each of `members` without an active or a succeeded run in the
     /// incarnation of `record`, under the record of the group as `stored`
     /// contains it.
@@ -1241,7 +1213,7 @@ impl RunGroup {
 /// [`Delivery::owner`](crate::Delivery::owner) and the name. A new submission
 /// of the owner's run id has its own groups. The group lives as long as the
 /// owner's run, and the removal of the owner's state removes the group, so the
-/// type omits `forget` and `resume`. An owner on a runtime without
+/// type omits `forget`. An owner on a runtime without
 /// [`memo_retention`](crate::WorkflowRuntimeBuilder::memo_retention) keeps its
 /// groups, and an owner that never terminates keeps every group it submits.
 /// Apart from the owner, the group behaves as a [`RunGroup`].
@@ -1705,7 +1677,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_submission_applies_its_attempt_limits_and_a_resume_those_of_the_manifest() {
+    async fn a_later_submission_applies_its_own_attempt_limits() {
         let (queue, store) = open_queue().await;
         let runtime = WorkflowRuntime::builder(queue, store, TwoSteps)
             .build()
@@ -1740,10 +1712,6 @@ mod tests {
         group.cancel(None).await.unwrap();
         group.submit(vec![limited(4)], &options).await.unwrap();
         assert_eq!(limit_of_run(1).await, 4);
-
-        group.cancel(None).await.unwrap();
-        group.resume(&options).await.unwrap();
-        assert_eq!(limit_of_run(2).await, 2);
     }
 
     #[tokio::test(start_paused = true)]

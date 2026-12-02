@@ -36,8 +36,8 @@ pub(crate) use enqueue::{StepEnqueueOpts, StepWait};
 pub const DEFAULT_QUEUE_NAME: &str = "workflow-steps";
 
 /// The settings of a run's steps, applied by [`WorkflowRuntime::submit`]
-/// through [`RunSpec::options`], by [`RunGroup::submit`] and
-/// [`RunGroup::resume`] to every member of a group and by
+/// through [`RunSpec::options`], by [`RunGroup::submit`] to every member of a
+/// group and by
 /// [`jobs::JobRunner::submit_with`](crate::jobs::JobRunner::submit_with) to a
 /// job.
 #[derive(Debug, Clone, Default)]

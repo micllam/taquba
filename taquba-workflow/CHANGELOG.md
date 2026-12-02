@@ -15,7 +15,7 @@ and this project adheres to
   `OwnedRunGroup` or an `OwnedJobGroup` of a step's `Delivery::owner` and a
   name, which each step of the owner's run gets again. The removal of the
   owner's run by its memo retention removes the group, so the types omit
-  `forget` and `resume`.
+  `forget`.
 
 ### Changed
 
@@ -50,12 +50,12 @@ and this project adheres to
 - `Error::KvCompareInEffects` is renamed `Error::CompareInEffects`, which
   `RunSpec::effects` also returns for a `taquba::CountCompare` or a
   `taquba::JobCompare`. A match on the variant must now use the new name.
-- `RunGroup::submit`, `RunGroup::resume` and the `JobGroup` submissions reject
-  `RunOptions::owner` with the new `Error::OwnerInGroupOptions`, because the
-  owner of a group is part of its identity. In 0.16.0 the owner made the members
-  owned runs, and the group lived until a `forget` or its retention. A step must
-  take an owned group from `WorkflowRuntime::owned_group` or
-  `JobRunner::owned_group`, with its `Delivery::owner` and a name.
+- `RunGroup::submit` and the `JobGroup` submissions reject `RunOptions::owner`
+  with the new `Error::OwnerInGroupOptions`, because the owner of a group is
+  part of its identity. In 0.16.0 the owner made the members owned runs, and the
+  group lived until a `forget` or its retention. A step must take an owned group
+  from `WorkflowRuntime::owned_group` or `JobRunner::owned_group`, with its
+  `Delivery::owner` and a name.
 
 ### Removed
 
@@ -67,6 +67,9 @@ and this project adheres to
   results and never started for a group without a reader. A step that fans out
   must submit an owned group, which ends with its owner. A caller must end any
   other group with `forget`.
+- `RunGroup::resume`, `JobGroup::resume` and `JobGroup::resume_with`, which ran
+  the members of the stored manifest that did not succeed. A caller must submit
+  the group again with its members.
 
 ### Fixed
 

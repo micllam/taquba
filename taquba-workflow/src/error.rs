@@ -127,7 +127,7 @@ pub enum Error {
     RunNotFound(RunId),
 
     /// A group operation waited on a member of the manifest that was not
-    /// submitted. [`RunGroup::resume`](crate::RunGroup::resume) submits it.
+    /// submitted. A later submission of the group submits it.
     #[error("member `{key}` of group `{group_id}` was not submitted")]
     MemberNotSubmitted {
         /// The group id.

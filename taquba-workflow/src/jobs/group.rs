@@ -84,20 +84,6 @@ impl<J: Job> JobGroup<J> {
         self.group.submit(members, &options).await
     }
 
-    /// Submit the members of the group's manifest that did not succeed, with
-    /// the queue's default options. See [`resume_with`](Self::resume_with).
-    pub async fn resume(&self) -> Result<()> {
-        self.resume_with(RunOptions::default()).await
-    }
-
-    /// Submit the members of the group's manifest whose last recorded
-    /// termination is not a success, without the jobs. See
-    /// [`RunGroup::resume`]. `options` applies as in
-    /// [`submit_with`](Self::submit_with).
-    pub async fn resume_with(&self, options: RunOptions) -> Result<()> {
-        self.group.resume(&options).await
-    }
-
     /// The members' results as each member terminates, in completion order. The
     /// stream yields a member that already terminated at once. A member that
     /// failed or was cancelled is reported as a [`JobError`]. Returns
@@ -168,8 +154,7 @@ impl<J: Job> JobGroup<J> {
 /// A [`JobGroup`] owned by the run of a step, as an
 /// [`OwnedRunGroup`](crate::OwnedRunGroup) is. Obtained from
 /// [`JobRunner::owned_group`](crate::jobs::JobRunner::owned_group). The removal
-/// of the owner's run removes the group, so the type omits `forget` and
-/// `resume`.
+/// of the owner's run removes the group, so the type omits `forget`.
 pub struct OwnedJobGroup<J: Job> {
     group: JobGroup<J>,
 }
@@ -347,9 +332,9 @@ mod tests {
         let err = group.submit(vec![Square { n: 3 }]).await.unwrap_err();
         assert!(matches!(err, Error::GroupMismatch(id) if id == "squares"));
 
-        // A resume from the manifest runs the failed member once more, and the
-        // results stream yields the succeeded ones at once.
-        group.resume().await.unwrap();
+        // A third submission runs the failed member once more, and the results
+        // stream yields the succeeded ones at once.
+        group.submit(jobs()).await.unwrap();
         let mut streamed = 0;
         let mut results = std::pin::pin!(group.results().await.unwrap());
         while let Some(result) =
@@ -366,7 +351,6 @@ mod tests {
 
         group.forget().await.unwrap();
         assert!(matches!(group.status().await, Err(Error::GroupNotFound(_))));
-        assert!(matches!(group.resume().await, Err(Error::GroupNotFound(_))));
         assert!(matches!(
             group.results().await,
             Err(Error::GroupNotFound(_))
