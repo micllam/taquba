@@ -27,6 +27,7 @@ pub struct WorkflowRuntimeBuilder<R> {
     max_concurrent_steps: usize,
     poll_interval: Duration,
     memo_retention: Option<Duration>,
+    group_retention: Option<Duration>,
     clock: Arc<dyn Clock>,
     control_queue: Option<String>,
 }
@@ -99,8 +100,8 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     /// is the one that its marker names. Every reader tolerates absence: a step
     /// that finds an entry absent runs the work again, as a redelivery does.
     ///
-    /// The sweep leaves the members of a group, which [`RunGroup::forget`]
-    /// removes with the group.
+    /// The sweep leaves the members of a group, which [`RunGroup::forget`] or
+    /// the sweep of [`Self::group_retention`] removes with the group.
     ///
     /// ```rust,ignore
     /// let runtime = WorkflowRuntime::builder(queue, store, runner)
@@ -136,6 +137,31 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     #[must_use]
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Remove the state of each [`RunGroup`] `retention` after the first
+    /// submission of its incarnation: its record, its member records and the
+    /// memo entries, result objects, terminal records and run KV entries of its
+    /// members. A sweep at every poll interval removes a group whose window has
+    /// passed once no member is active. A later submission of the group leaves
+    /// the window unchanged, and a submission after the removal starts a new
+    /// incarnation. When unset (default), a group stays until
+    /// [`RunGroup::forget`].
+    ///
+    /// The window should exceed the life of the group's runs. A read of
+    /// [`RunGroup::results`] that waits past the window can fail with
+    /// [`Error::MemberNotFound`] or [`Error::GroupNotFound`] once the last
+    /// member ends.
+    ///
+    /// [`RunGroup`]: crate::RunGroup
+    /// [`RunGroup::forget`]: crate::RunGroup::forget
+    /// [`RunGroup::results`]: crate::RunGroup::results
+    /// [`Error::MemberNotFound`]: crate::Error::MemberNotFound
+    /// [`Error::GroupNotFound`]: crate::Error::GroupNotFound
+    #[must_use]
+    pub fn group_retention(mut self, retention: Duration) -> Self {
+        self.group_retention = Some(retention);
         self
     }
 
@@ -235,6 +261,13 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
                 },
             ))
         });
+        let group_sweep = self.group_retention.map(|retention| {
+            Arc::new(Sweep::new(
+                namespace.prefix(Section::GroupMarkers).to_vec(),
+                retention,
+                group_store.clone(),
+            ))
+        });
         let core = RuntimeCore {
             queue: self.queue,
             view,
@@ -244,6 +277,7 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
             memo_store,
             group_store,
             memo_sweep,
+            group_sweep,
             clock: self.clock,
             terminal_hook: self.terminal_hook,
             control_queue: self.control_queue,
@@ -281,6 +315,7 @@ impl<R: StepRunner> WorkflowRuntime<R> {
             max_concurrent_steps: 16,
             poll_interval: Duration::from_millis(250),
             memo_retention: None,
+            group_retention: None,
             clock,
             control_queue: None,
         }

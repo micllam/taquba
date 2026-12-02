@@ -270,6 +270,7 @@ pub struct JobRunnerBuilder {
     concurrency: Option<usize>,
     poll_interval: Option<Duration>,
     retention: Option<Duration>,
+    group_retention: Option<Duration>,
     clock: Option<Arc<dyn Clock>>,
 }
 
@@ -286,6 +287,7 @@ impl JobRunnerBuilder {
             concurrency: None,
             poll_interval: None,
             retention: None,
+            group_retention: None,
             clock: None,
         }
     }
@@ -373,6 +375,19 @@ impl JobRunnerBuilder {
         self
     }
 
+    /// Remove a job group's state `retention` after its first submission, once
+    /// no member is active. See
+    /// [`WorkflowRuntimeBuilder::group_retention`][group-retention]. When unset
+    /// (default), a group stays until [`JobGroup::forget`].
+    ///
+    /// [group-retention]: crate::WorkflowRuntimeBuilder::group_retention
+    /// [`JobGroup::forget`]: crate::jobs::JobGroup::forget
+    #[must_use]
+    pub fn group_retention(mut self, retention: Duration) -> Self {
+        self.group_retention = Some(retention);
+        self
+    }
+
     /// Override the [`Clock`] the runner reads timestamps from. Defaults to the
     /// queue's clock ([`Queue::clock`]).
     #[must_use]
@@ -403,6 +418,9 @@ impl JobRunnerBuilder {
         }
         if let Some(retention) = self.retention {
             builder = builder.memo_retention(retention);
+        }
+        if let Some(retention) = self.group_retention {
+            builder = builder.group_retention(retention);
         }
         JobRunner {
             // A runtime without a hook or a control queue passes the checks of
@@ -1101,13 +1119,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn retention_removes_a_job_after_its_window_on_the_runner_clock() {
+    async fn the_retentions_remove_a_job_and_a_group_after_their_windows_on_the_runner_clock() {
         let (queue, store, _queue_clock) = open_queue_at_with(10_000, fast_options()).await;
         let clock = MockClock::new(10_000);
         let runner = JobRunner::builder(queue, store)
             .state("ok")
             .clock(Arc::new(clock.clone()))
             .retention(Duration::from_secs(1))
+            .group_retention(Duration::from_secs(1))
             .register::<Adder>()
             .build();
         let handle = runner.spawn(std::future::pending::<()>());
@@ -1118,12 +1137,20 @@ mod tests {
             .expect("the job finished in time")
             .unwrap();
         assert_eq!(sum, 3);
+        let group = runner.group::<Adder>(crate::test_util::rid("adders"));
+        group.submit(vec![Adder { a: 2, b: 2 }]).await.unwrap();
+        let results = tokio::time::timeout(Duration::from_secs(10), group.join())
+            .await
+            .expect("join finished in time")
+            .unwrap();
+        assert_eq!(results[0].result.as_ref().unwrap(), &4);
         handle.shutdown().await.unwrap();
 
-        // Only the runner's clock passes the window.
+        // Only the runner's clock passes the windows.
         clock.advance(Duration::from_secs(2));
-        assert_eq!(runner.runtime.inner.core.sweep_once().await.unwrap(), 1);
+        assert_eq!(runner.runtime.inner.core.sweep_once().await.unwrap(), 2);
         assert!(job.fetch_result().await.unwrap().is_none());
+        assert!(matches!(group.status().await, Err(Error::GroupNotFound(_))));
     }
 
     #[derive(Serialize, Deserialize)]

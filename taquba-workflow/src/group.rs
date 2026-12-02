@@ -10,7 +10,10 @@
 //! count of the group, and each termination lowers it. A forget removes the
 //! record in one transaction that compares it and a count of zero, and writes
 //! an entry for the collection of the incarnation, which deletes its state by
-//! exact name.
+//! exact name. With
+//! [`group_retention`](crate::WorkflowRuntimeBuilder::group_retention) set, the
+//! first submission writes a marker of the group, and the group sweep removes
+//! the group as a forget does once the window has passed.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,7 +37,7 @@ use crate::memo::MemoStore;
 use crate::runtime::{
     CancelRunOutcome, RunOptions, RunSpec, RuntimeCore, StepEnqueueOpts, StepWait,
 };
-use crate::sweep::run_periodically;
+use crate::sweep::{Clearable, Cleared, run_periodically};
 use crate::terminal::{TerminalStatus, TerminatedRun};
 use crate::worker::ClaimedStep;
 
@@ -386,24 +389,18 @@ impl GroupStore {
         group_record(self.queue.view(), &self.namespace, group_id).await
     }
 
-    /// Write the record of a new incarnation of `group_id` with `member_count`
-    /// members and the member set digest `member_digest`, under a compare of
-    /// its absence. Returns the record with its stored bytes, or `None` when
-    /// another record exists.
+    /// Write `record` as the record of a new incarnation of `group_id` with
+    /// `effects`, under a compare of its absence. Returns the record with its
+    /// stored bytes, or `None` when another record exists.
     async fn first_submission(
         &self,
         group_id: &RunId,
-        member_count: u64,
-        member_digest: &str,
+        record: DurableGroupRecord,
+        effects: SettlementEffects,
     ) -> Result<Option<(Vec<u8>, DurableGroupRecord)>> {
-        let record = DurableGroupRecord {
-            manifest_id: ulid::Ulid::new().to_string(),
-            member_count,
-            member_digest: member_digest.to_string(),
-        };
         let stored = durable::encode(&record);
         let key = self.namespace.group_record(group_id);
-        let effects = SettlementEffects::default()
+        let effects = effects
             .kv_compare(KvCompare::absent(key.clone()))
             .kv_put(key, stored.clone());
         match self.queue.commit_effects(effects).await {
@@ -579,6 +576,35 @@ impl GroupStore {
     }
 }
 
+impl Clearable for GroupStore {
+    type Error = Error;
+
+    /// A record with another time of first submission belongs to a later
+    /// incarnation, which has a marker of its own. A group without a record has
+    /// its removed incarnations collected.
+    async fn clear(&self, group_id: &RunId, marked_at_ms: u64) -> Result<Cleared> {
+        let removed = Cleared::Removed {
+            keys: Vec::new(),
+            guard: None,
+        };
+        let Some((stored, record)) = self.record(group_id).await? else {
+            self.collect_removed(group_id).await?;
+            return Ok(removed);
+        };
+        if record.first_submitted_at_ms != marked_at_ms {
+            return Ok(Cleared::Superseded);
+        }
+        let count = self.namespace.group_count_name(group_id);
+        let removal = SettlementEffects::default().count_compare(count, 0);
+        match self.remove(group_id, stored, &record, removal).await {
+            Ok(()) => Ok(removed),
+            Err(Error::Queue(taquba::Error::CountCompareFailed { .. })) => Ok(Cleared::Kept),
+            Err(Error::Queue(taquba::Error::KvCompareFailed { .. })) => Ok(Cleared::Superseded),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 /// A group of runs of one runtime, identified by a group id. Obtained from
 /// [`WorkflowRuntime::group`](crate::WorkflowRuntime::group) or
 /// [`WorkflowRuntime::new_group`](crate::WorkflowRuntime::new_group). A clone
@@ -666,9 +692,20 @@ impl RunGroup {
         loop {
             let (stored, record) = match self.store().record(&self.id).await? {
                 None => {
-                    let store = self.store();
-                    match store
-                        .first_submission(&self.id, member_count, &member_digest)
+                    let now_ms = self.core().clock.now_ms();
+                    let record = DurableGroupRecord {
+                        manifest_id: ulid::Ulid::new().to_string(),
+                        member_count,
+                        member_digest: member_digest.clone(),
+                        first_submitted_at_ms: now_ms,
+                    };
+                    let effects = match &self.core().group_sweep {
+                        Some(sweep) => sweep.mark(SettlementEffects::default(), &self.id, now_ms),
+                        None => SettlementEffects::default(),
+                    };
+                    match self
+                        .store()
+                        .first_submission(&self.id, record, effects)
                         .await?
                     {
                         Some(written) => written,
@@ -1147,10 +1184,16 @@ mod tests {
         ));
         // A record written without its members, as a crash leaves it.
         let unsubmitted = runtime.group(rid("h"));
-        let digest = member_set_digest(&[member("a")]);
+        let record = DurableGroupRecord {
+            manifest_id: "01UNSUBMITTED0000000000000".to_string(),
+            member_count: 1,
+            member_digest: member_set_digest(&[member("a")]),
+            first_submitted_at_ms: 0,
+        };
         let store = unsubmitted.store();
-        let written = store.first_submission(&rid("h"), 1, &digest).await;
-        written.unwrap().unwrap();
+        let effects = SettlementEffects::default();
+        let written = store.first_submission(unsubmitted.id(), record, effects);
+        written.await.unwrap().unwrap();
         assert!(matches!(
             unsubmitted.result("a").await,
             Err(Error::MemberNotFound { key: Some(key), .. }) if key == "a"
@@ -1635,6 +1678,45 @@ mod tests {
         assert_eq!(keys, [won]);
         let record = group.record().await.unwrap();
         assert_eq!(record.member_digest, member_set_digest(&[member(won)]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_group_sweep_removes_a_group_a_window_after_its_first_submission_once_idle() {
+        let (queue, store, clock) = open_queue_at(10_000).await;
+        let runtime = WorkflowRuntime::builder(queue, store, TwoSteps)
+            .group_retention(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let core = &runtime.inner.core;
+        let group = runtime.group(rid("g"));
+        let options = RunOptions::default();
+        let submit = || group.submit(vec![member("a")], &options);
+
+        // A later submission leaves the window, and an active member keeps the
+        // group past it.
+        submit().await.unwrap();
+        clock.advance(Duration::from_millis(500));
+        assert_eq!(group.cancel(None).await.unwrap(), 1);
+        submit().await.unwrap();
+        let rerun = member_run(&group, "a", 1).await;
+        clock.advance(Duration::from_millis(500));
+        assert_eq!(core.sweep_once().await.unwrap(), 0);
+        assert_eq!(group.status().await.unwrap().pending, 1);
+
+        assert_eq!(group.cancel(None).await.unwrap(), 1);
+        assert_eq!(core.sweep_once().await.unwrap(), 1);
+        assert!(matches!(group.status().await, Err(Error::GroupNotFound(_))));
+        assert!(runtime.status(&rerun).await.unwrap().is_none());
+
+        // The marker of a forgotten incarnation leaves a later one.
+        submit().await.unwrap();
+        assert_eq!(group.cancel(None).await.unwrap(), 1);
+        group.forget().await.unwrap();
+        clock.advance(Duration::from_millis(500));
+        submit().await.unwrap();
+        clock.advance(Duration::from_millis(500));
+        assert_eq!(core.sweep_once().await.unwrap(), 1);
+        assert_eq!(group.status().await.unwrap().pending, 1);
     }
 
     /// Submits any `members` as the group `g` of `members_runtime` and

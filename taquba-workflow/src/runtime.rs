@@ -256,6 +256,10 @@ pub(crate) struct RuntimeCore {
     /// [`WorkflowRuntimeBuilder::memo_retention`] is set. Without it no
     /// terminal marker is written.
     pub(crate) memo_sweep: Option<Arc<Sweep>>,
+    /// The sweep that removes the state of a group a window after its first
+    /// submission, when [`WorkflowRuntimeBuilder::group_retention`] is set.
+    /// Without it no group marker is written.
+    pub(crate) group_sweep: Option<Arc<Sweep>>,
     /// Time source. Defaults to the queue's clock. A test can substitute a
     /// [`MockClock`](taquba::MockClock) to virtualise time.
     pub(crate) clock: Arc<dyn Clock>,
@@ -399,7 +403,8 @@ impl<R: StepRunner> WorkflowRuntime<R> {
     /// `max_concurrent_steps` step processors, the dead-step reconciliation
     /// that terminates runs whose step the queue dead-lettered outside the
     /// worker, the collection of removed group incarnations, a memo sweep when
-    /// [`WorkflowRuntimeBuilder::memo_retention`] is set and a command worker
+    /// [`WorkflowRuntimeBuilder::memo_retention`] is set, a group sweep when
+    /// [`WorkflowRuntimeBuilder::group_retention`] is set and a command worker
     /// when [`WorkflowRuntimeBuilder::control_queue`] is set, all running in
     /// parallel. Every loop stops when `shutdown` resolves or the step worker
     /// or the command worker returns. The step processors finish their
@@ -530,7 +535,7 @@ impl RuntimeCore {
 
     /// The retention sweeps [`WorkflowRuntime::run`] runs.
     fn sweeps(&self) -> impl Iterator<Item = &Arc<Sweep>> {
-        self.memo_sweep.iter()
+        self.memo_sweep.iter().chain(self.group_sweep.iter())
     }
 
     /// One pass of every retention sweep. Returns the number of markers

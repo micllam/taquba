@@ -154,10 +154,14 @@ pub(crate) enum Section {
     /// The incarnations of groups that a forget removed and whose state is
     /// waiting for its collection: `collections/{group_id}/{manifest_id}`.
     Collections,
+    /// The markers of run groups, read by the group retention sweep: entries of
+    /// a [`taquba::ExpiryIndex`] with the group id as the suffix, dated at the
+    /// first submission of the incarnation.
+    GroupMarkers,
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Runs,
         Self::Steps,
         Self::Terminals,
@@ -165,6 +169,7 @@ impl Section {
         Self::GroupRecords,
         Self::Groups,
         Self::Collections,
+        Self::GroupMarkers,
     ];
 
     fn name(self) -> &'static str {
@@ -176,6 +181,7 @@ impl Section {
             Self::GroupRecords => "group-records",
             Self::Groups => "groups",
             Self::Collections => "collections",
+            Self::GroupMarkers => "group-markers",
         }
     }
 }

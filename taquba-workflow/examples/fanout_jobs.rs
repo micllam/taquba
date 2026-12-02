@@ -10,7 +10,8 @@
 //!
 //! The group keeps the fan-out safe under at-least-once delivery: a retry of
 //! step 0 submits the same group again, which runs only the members that did
-//! not succeed. The example forgets the group once the run has ended.
+//! not succeed. The job runner removes the group a day after its first
+//! submission, once no member is active.
 //!
 //! Both layers consume one shared `Arc<Queue>`: the workflow runtime and the
 //! job runner are consumers of the same store, in the same process, on
@@ -132,6 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let jobs = Arc::new(
         JobRunner::builder(queue.clone(), store.clone())
             .register::<FetchPage>()
+            .group_retention(Duration::from_secs(24 * 60 * 60))
             .build(),
     );
     let jobs_handle = jobs.spawn(std::future::pending::<()>());
@@ -161,10 +163,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, Some(err)) => eprintln!("error: {err}"),
         (None, None) => {}
     }
-
-    // The run has ended, so no step reads the group again.
-    let group = jobs.group::<FetchPage>(fetch_group_id(&run.run_id)?);
-    group.forget().await?;
 
     worker.shutdown().await?;
     jobs_handle.shutdown().await?;

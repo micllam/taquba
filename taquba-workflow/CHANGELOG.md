@@ -60,16 +60,17 @@ and this project adheres to
   and for a member not submitted, and `RunGroup::results` returns it without a
   key, before its stream, for a group with a member not submitted. A match on
   `Error::MemberNotSubmitted` must match `Error::MemberNotFound` instead.
+- The window of `WorkflowRuntimeBuilder::group_retention` and
+  `JobRunnerBuilder::group_retention` starts at the first submission of a group,
+  and the sweep removes the group once no member is active. In 0.16.0 the window
+  started at a read of the results and never started for a group without a
+  reader. A caller should set a window above the life of the group's runs.
 
 ### Removed
 
 - `MemoStore::new_memo` and `MemoStore::new_run_memo`. A test must take its
   memos from `Delivery::detached`, and clone the delivery to share them between
   two attempts.
-- `WorkflowRuntimeBuilder::group_retention` and
-  `JobRunnerBuilder::group_retention`, whose window started at a read of the
-  results and never started for a group without a reader. A caller must end a
-  group with `forget`.
 - `RunGroup::resume`, `JobGroup::resume` and `JobGroup::resume_with`, which ran
   the members of the stored manifest that did not succeed. A caller must submit
   the group again with its members.

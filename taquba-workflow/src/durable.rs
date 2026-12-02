@@ -127,14 +127,15 @@ impl From<&DurableRunRecord> for Submission {
 }
 
 /// The record of a run group: its incarnation, a ULID that each first
-/// submission of the group creates, and the count and the digest of its member
-/// set.
+/// submission of the group creates, the count and the digest of its member set
+/// and the time of the first submission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DurableGroupRecord {
     pub(crate) manifest_id: String,
     pub(crate) member_count: u64,
     /// The digest that [`crate::group::member_set_digest`] computes.
     pub(crate) member_digest: String,
+    pub(crate) first_submitted_at_ms: u64,
 }
 
 /// The cancellation request of a run, on its run record: the reason and the
