@@ -22,11 +22,6 @@ and this project adheres to
   `Error::CountCompareFailed` otherwise. A struct literal of `SettlementEffects`
   must now add `count_compares: Vec::new()`, and a match on `Error` needs the
   new variant.
-- `SettlementEffects::job_compare` and `JobCompare`: the effects apply only
-  while a job has a status, and a settlement fails with
-  `Error::JobCompareFailed` otherwise. A struct literal of `SettlementEffects`
-  must now add `job_compares: Vec::new()`, and a match on `Error` needs the new
-  variant.
 - `QueueStats::dead_lettered`: the cumulative count of the dead-letters of a
   queue, which a requeue does not lower, so a change reports a dead-letter that
   `QueueStats::dead` hides. A struct literal of `QueueStats` must now add the

@@ -78,10 +78,9 @@ pub enum Error {
     #[error("owner run `{0}` belongs to another queue")]
     OwnerOfAnotherQueue(RunId),
 
-    /// [`crate::RunSpec::effects`] contains a [`taquba::KvCompare`], a
-    /// [`taquba::CountCompare`] or a [`taquba::JobCompare`]. A failed compare
-    /// reruns a step, which the runtime does not define for the effects of a
-    /// caller.
+    /// [`crate::RunSpec::effects`] contains a [`taquba::KvCompare`] or a
+    /// [`taquba::CountCompare`]. A failed compare reruns a step, which the
+    /// runtime does not define for the effects of a caller.
     #[error("the effects of a run spec contain a compare")]
     CompareInEffects,
 

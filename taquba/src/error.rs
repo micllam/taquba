@@ -69,15 +69,6 @@ pub enum Error {
         name: String,
     },
 
-    /// A [`crate::JobCompare`] of a [`crate::SettlementEffects`] did not match
-    /// the status of the job, or the job is missing, so neither the settlement
-    /// nor its effects committed.
-    #[error("job {id:?} does not match the compare of the settlement")]
-    JobCompareFailed {
-        /// The compared job.
-        id: String,
-    },
-
     /// A value written to the user KV namespace exceeded the configured maximum
     /// size. The cap is enforced at the API boundary to keep bulk payload out
     /// of the LSM tree. Store large blobs in the underlying object store and
@@ -304,7 +295,6 @@ impl Error {
             Self::Storage(_)
             | Self::KvCompareFailed { .. }
             | Self::CountCompareFailed { .. }
-            | Self::JobCompareFailed { .. }
             | Self::PayloadStore(_)
             | Self::StoreNotInitialized { .. }
             | Self::InboxStore(_) => false,

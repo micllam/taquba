@@ -318,8 +318,6 @@ mod tests {
         // The ack ends the claim, and its count change wakes the waiter.
         let down = SettlementEffects::default()
             .count_compare("g", 1)
-            .job_compare(waiter.clone(), JobStatus::Scheduled)
-            .job_compare(claim.id.clone(), JobStatus::Claimed)
             .count_down("g");
         q.ack_with(&claim, down).await.unwrap();
 

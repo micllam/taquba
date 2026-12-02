@@ -40,8 +40,8 @@ and this project adheres to
   `RunGroup::reference` and `JobGroup::reference` return. An upgrade needs a new
   store.
 - `Error::KvCompareInEffects` is renamed `Error::CompareInEffects`, which
-  `RunSpec::effects` also returns for a `taquba::CountCompare` or a
-  `taquba::JobCompare`. A match on the variant must now use the new name.
+  `RunSpec::effects` also returns for a `taquba::CountCompare`. A match on the
+  variant must now use the new name.
 - An owned run ends as cancelled at the claim of its next step after the
   termination of its owner, without a call of the runner, so a running step
   finishes its attempt. An `Owner` stays valid for the life of its run, so a

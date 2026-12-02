@@ -73,8 +73,7 @@
 //!   [`Queue::dead_letter_with`] and [`Queue::enqueue_with_effects`] commit
 //!   [`SettlementEffects`] in the transaction of the call. The effects are
 //!   enqueues, KV writes under [`KvCompare`] conditions, count changes under
-//!   [`CountCompare`] conditions and [`ExpiryIndex`] entries. A [`JobCompare`]
-//!   makes effects conditional on the status of a job.
+//!   [`CountCompare`] conditions and [`ExpiryIndex`] entries.
 //! - **Reads.** [`QueueView`], from [`Queue::view`], reads jobs, attempt
 //!   history, KV entries and statistics. [`QueueReader`] gives another process
 //!   a lagging copy of the view and reads the [`WriterHeartbeat`].
@@ -162,7 +161,7 @@ pub mod worker;
 
 pub use claim::Claim;
 pub use clock::{Clock, MockClock, SystemClock};
-pub use effects::{CountCompare, EnqueueRequest, JobCompare, KvCompare, SettlementEffects};
+pub use effects::{CountCompare, EnqueueRequest, KvCompare, SettlementEffects};
 pub use error::{Error, FormError, Result, StoreUrlError};
 pub use expiry::{Expired, ExpiryIndex};
 pub use history::{AttemptOutcome, JobAttempt};

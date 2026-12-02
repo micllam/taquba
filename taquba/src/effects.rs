@@ -16,7 +16,7 @@ use crate::kv::{kv_state_matches, validate_kv_value_size};
 use crate::options::EnqueueOptions;
 use crate::queue::{EnqueueResult, validate_id_override};
 use crate::queue_core::QueueCore;
-use crate::txn::{Txn, job_status_matches};
+use crate::txn::Txn;
 
 /// One enqueue contained in [`SettlementEffects`]. The serde form stores the
 /// payload as bytes.
@@ -71,16 +71,6 @@ pub struct CountCompare {
     pub active: i64,
 }
 
-/// A condition of [`SettlementEffects`] on a job: the status that the job `id`
-/// must have. The compare of a missing job fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JobCompare {
-    /// The compared job.
-    pub id: String,
-    /// The status that the job must have.
-    pub status: JobStatus,
-}
-
 /// Effects applied in the same transaction as a settlement: an acknowledgement
 /// via [`Queue::ack_with`](crate::Queue::ack_with), a dead-letter via
 /// [`Queue::dead_letter_with`](crate::Queue::dead_letter_with) or
@@ -99,16 +89,14 @@ pub struct JobCompare {
 /// [`Self::count_down`] apply before the enqueues, so an enqueue that waits for
 /// a count reads the changed count.
 ///
-/// The settlement tests every compare of [`Self::kv_compares`],
-/// [`Self::count_compares`] and [`Self::job_compares`] in its transaction
-/// before it stages any write, on the branches that apply the effects, so a
-/// compare reads the state before the settlement. A compare that does not match
-/// fails the settlement with [`Error::KvCompareFailed`],
-/// [`Error::CountCompareFailed`] or [`Error::JobCompareFailed`], and nothing
-/// commits. A commit of a compared key, count or job by another transaction
-/// before this one commits retries the settlement, which tests the compares
-/// again. The effects can write or delete a compared key and change a compared
-/// count.
+/// The settlement tests every compare of [`Self::kv_compares`] and
+/// [`Self::count_compares`] in its transaction before it stages any write, on
+/// the branches that apply the effects, so a compare reads the state before the
+/// settlement. A compare that does not match fails the settlement with
+/// [`Error::KvCompareFailed`] or [`Error::CountCompareFailed`], and nothing
+/// commits. A commit of a compared key or count by another transaction before
+/// this one commits retries the settlement, which tests the compares again. The
+/// effects can write or delete a compared key and change a compared count.
 #[derive(Debug, Clone, Default)]
 pub struct SettlementEffects {
     /// The conditions on user KV keys under which the effects apply.
@@ -127,8 +115,6 @@ pub struct SettlementEffects {
     pub count_changes: HashMap<String, i64>,
     /// The conditions on counts under which the effects apply.
     pub count_compares: Vec<CountCompare>,
-    /// The conditions on the status of jobs under which the effects apply.
-    pub job_compares: Vec<JobCompare>,
 }
 
 impl SettlementEffects {
@@ -139,17 +125,6 @@ impl SettlementEffects {
         self.count_compares.push(CountCompare {
             name: name.into(),
             active,
-        });
-        self
-    }
-
-    /// Add one compare to [`Self::job_compares`]: the job `id` must have
-    /// `status`.
-    #[must_use]
-    pub fn job_compare(mut self, id: impl Into<String>, status: JobStatus) -> Self {
-        self.job_compares.push(JobCompare {
-            id: id.into(),
-            status,
         });
         self
     }
@@ -252,7 +227,6 @@ pub(crate) struct PreparedEffects {
     pub(crate) expiry_entries: Vec<(ExpiryIndex, u64)>,
     pub(crate) count_changes: HashMap<String, i64>,
     pub(crate) count_compares: Vec<CountCompare>,
-    pub(crate) job_compares: Vec<JobCompare>,
 }
 
 impl QueueCore {
@@ -360,7 +334,6 @@ impl QueueCore {
             expiry_entries: effects.expiry_entries,
             count_changes: effects.count_changes,
             count_compares: effects.count_compares,
-            job_compares: effects.job_compares,
         })
     }
 
@@ -380,8 +353,7 @@ impl QueueCore {
     /// Test every compare of `prepared` against `txn`. A transaction calls it
     /// before it stages a write, so each compare reads the state before the
     /// transaction. A compare that does not match returns
-    /// [`Error::KvCompareFailed`], [`Error::CountCompareFailed`] or
-    /// [`Error::JobCompareFailed`].
+    /// [`Error::KvCompareFailed`] or [`Error::CountCompareFailed`].
     pub(crate) async fn test_compares(
         &self,
         txn: &mut Txn,
@@ -399,13 +371,6 @@ impl QueueCore {
             if !count_matches(txn, &compare.name, compare.active).await? {
                 return Err(Error::CountCompareFailed {
                     name: compare.name.clone(),
-                });
-            }
-        }
-        for compare in &prepared.job_compares {
-            if !job_status_matches(txn, &compare.id, compare.status).await? {
-                return Err(Error::JobCompareFailed {
-                    id: compare.id.clone(),
                 });
             }
         }
@@ -1171,40 +1136,6 @@ mod tests {
         let follow_up = q.view().get_job(&follow_up_ids).await.unwrap().unwrap();
         let payload = q.view().payload(&follow_up).await.unwrap();
         assert_eq!(payload.as_deref(), Some(&[4u8; 256][..]));
-        q.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_job_compare_fails_a_settlement_whose_job_moved_before_its_commit() {
-        use crate::txn::{Commit, Durability};
-        let q = Queue::open(make_store(), "test").await.unwrap();
-        let once = EnqueueOptions::default().max_attempts(1);
-        let id = q.enqueue_with("work", b"x".to_vec(), once).await.unwrap();
-        let claim = q
-            .claim("work", Duration::from_secs(30))
-            .await
-            .unwrap()
-            .unwrap();
-        q.nack(&claim, "fail").await.unwrap();
-        let compared = || {
-            SettlementEffects::default()
-                .job_compare(id.clone(), JobStatus::Dead)
-                .kv_put(b"applied".to_vec(), b"v".to_vec())
-        };
-        let core = &q.core;
-        let prepared = core.prepare_effects(compared()).unwrap();
-        // The transaction reads the job as dead before the requeue commits.
-        let mut txn = core.begin().unwrap();
-        core.test_compares(&mut txn, &prepared).await.unwrap();
-        core.stage_effects(&mut txn, &prepared).await.unwrap();
-
-        q.requeue_dead_job(&id).await.unwrap();
-
-        let committed = core.commit(txn, Durability::Awaited).await.unwrap();
-        assert!(matches!(committed, Commit::Conflict));
-        let retried = q.commit_effects(compared()).await.unwrap_err();
-        assert!(matches!(retried, Error::JobCompareFailed { id: failed } if failed == id));
-        assert!(q.view().kv_get(b"applied").await.unwrap().is_none());
         q.close().await.unwrap();
     }
 }

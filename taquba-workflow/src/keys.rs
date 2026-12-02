@@ -90,10 +90,7 @@ pub(crate) fn check_enqueue(request: &EnqueueRequest, runtime_queue: Option<&str
 /// Checks every KV key and every enqueue of the effects of a caller of the
 /// runtime with the queue `runtime_queue`, and rejects a compare.
 pub(crate) fn check_effects(effects: &SettlementEffects, runtime_queue: &str) -> Result<()> {
-    if !effects.kv_compares.is_empty()
-        || !effects.count_compares.is_empty()
-        || !effects.job_compares.is_empty()
-    {
+    if !effects.kv_compares.is_empty() || !effects.count_compares.is_empty() {
         return Err(Error::CompareInEffects);
     }
     let deletes = effects.kv_deletes.iter();

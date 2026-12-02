@@ -347,26 +347,6 @@ pub(crate) async fn get_indexed_job(
     Ok(Some((index_key, current_key, job)))
 }
 
-/// Whether the job `id` has `status` in `txn`. The index key of the job and its
-/// record key join the read set of `txn`, so a commit that moves or removes the
-/// job conflicts with it.
-pub(crate) async fn job_status_matches(
-    txn: &DbTransaction,
-    id: &str,
-    status: JobStatus,
-) -> Result<bool> {
-    let index_key = job_index_key(id);
-    txn.mark_read([&index_key])?;
-    let Some(current_key) = txn.get(&index_key).await? else {
-        return Ok(false);
-    };
-    txn.mark_read([&current_key])?;
-    let Some(bytes) = txn.get(&current_key).await? else {
-        return Ok(false);
-    };
-    Ok(JobRecord::decode(&current_key, &bytes)?.status == status)
-}
-
 /// The key and the record of the claim `claim` while the claim is live, or
 /// `None` once it has ended. The claimed record joins the read set of `txn`, so
 /// a commit that ends the claim before `txn` commits fails `txn` with a
