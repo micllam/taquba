@@ -377,7 +377,7 @@ async fn two_submissions_that_read_a_run_as_absent_start_it_once() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     payloads.config_mut(|config| config.wait_put_per_call = Duration::ZERO);
     let first = runtime.submit(spec()).await.unwrap();
-    // The claim of step 0 releases its dedup key.
+    // A worker claims step 0 before the second submission commits.
     let claim = queue
         .claim("workflow-steps", Duration::from_secs(60))
         .await

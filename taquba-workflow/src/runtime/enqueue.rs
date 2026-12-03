@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use taquba::{EnqueueOptions, EnqueueRequest, EnqueueResult, KvCompare, SettlementEffects};
+use taquba::{EnqueueOptions, EnqueueRequest, KvCompare, SettlementEffects};
 use tracing::{debug, instrument};
 
 use super::{RunSpec, RuntimeCore, SubmitOutcome};
@@ -9,8 +9,7 @@ use crate::durable::{self, DurableRun, DurableRunRecord, DurableStepRef};
 use crate::error::{Error, Result};
 use crate::group::{Membership, pending_member};
 use crate::keys::{
-    DEDUP_PREFIX, HEADER_RUN_ID, HEADER_STEP, RunId, check_effects, check_headers, hash_input,
-    next_step_job_id,
+    HEADER_RUN_ID, HEADER_STEP, RunId, check_effects, check_headers, hash_input, next_step_job_id,
 };
 use crate::owner::{HEADER_OWNER, SubmissionId};
 use crate::worker::ClaimedStep;
@@ -24,9 +23,8 @@ fn current_step_bytes(step_number: u32, job_id: &str) -> Vec<u8> {
 }
 
 /// Per-step enqueue options the runtime forwards through to Taquba. The runtime
-/// always owns `headers` (it injects [`HEADER_RUN_ID`] and [`HEADER_STEP`]) and
-/// `dedup_key` (it derives one from `(run_id, step_number)`), so callers choose
-/// the fields below.
+/// always owns `headers` (it injects [`HEADER_RUN_ID`] and [`HEADER_STEP`]), so
+/// callers choose the fields below.
 #[derive(Debug, Default)]
 pub(crate) struct StepEnqueueOpts {
     /// Earliest claimable time for the step. `None` means immediate.
@@ -220,28 +218,9 @@ impl RuntimeCore {
             job_id,
         };
 
-        let enqueued = self
-            .queue
+        self.queue
             .enqueue_with_effects(&request.queue, request.payload, request.options, effects)
             .await?;
-        match enqueued.0 {
-            EnqueueResult::New(_) => {}
-            // A concurrent submission committed first, and its record contains
-            // the input to check against. A dedup hit without a record is a
-            // store this runtime did not write, reported as a duplicate.
-            EnqueueResult::AlreadyEnqueued(existing) => {
-                if let Some(record) = self.view.run_record(run_id).await?
-                    && record.input_hash != input_hash
-                {
-                    return Err(Error::InputMismatch(run_id.clone()));
-                }
-                return Ok(SubmitOutcome {
-                    run_id: run_id.clone(),
-                    newly_submitted: false,
-                    job_id: existing,
-                });
-            }
-        }
 
         debug!(run_id = %run_id, job_id = %submitted.job_id, "run submitted");
         Ok(submitted)
@@ -279,7 +258,6 @@ impl RuntimeCore {
                 .run_at(opts.run_at)
                 .priority(opts.priority)
                 .max_attempts(opts.max_attempts)
-                .dedup_key(Some(format!("{DEDUP_PREFIX}{run_id}:{step_number}")))
                 .id_override(Some(job_id))
                 .signal_wait(signal_wait)
                 .count_wait(count_wait),

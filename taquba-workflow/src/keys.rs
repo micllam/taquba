@@ -1,6 +1,6 @@
 //! The runtime's reserved namespaces: the `workflow.` header keys, the
 //! `workflow/` prefix in the caller KV namespace, the [`Namespace`] of each
-//! runtime within it, the step dedup-key prefix and the validated [`RunId`].
+//! runtime within it and the validated [`RunId`].
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -115,8 +115,6 @@ pub const HEADER_GROUP_KEY: &str = "workflow.group_key";
 /// Header key identifying the incarnation of the group of a grouped run, set
 /// together with [`HEADER_GROUP`].
 pub(crate) const HEADER_GROUP_MANIFEST: &str = "workflow.group_manifest";
-
-pub(crate) const DEDUP_PREFIX: &str = "run:";
 
 /// Maximum byte length of a [`RunId`], the limit Taquba applies to a
 /// caller-supplied job id.
