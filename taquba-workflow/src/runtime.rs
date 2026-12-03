@@ -314,16 +314,6 @@ impl<R: StepRunner> WorkflowRuntime<R> {
         self.inner.core.wait(run_id).await
     }
 
-    /// [`Self::wait`] bounded by `timeout`. Returns `Ok(None)` when the timeout
-    /// elapses first.
-    pub async fn wait_timeout(
-        &self,
-        run_id: &RunId,
-        timeout: Duration,
-    ) -> Result<Option<TerminatedRun>> {
-        self.inner.core.wait_timeout(run_id, timeout).await
-    }
-
     /// Request cancellation of an active run for `reason`.
     ///
     /// The run terminates with `reason` on [`RunTermination::error`] and
@@ -514,18 +504,6 @@ impl RuntimeCore {
         self.wait_run(run_id)
             .await?
             .ok_or_else(|| Error::RunNotFound(run_id.clone()))
-    }
-
-    /// [`WorkflowRuntime::wait_timeout`].
-    pub(crate) async fn wait_timeout(
-        &self,
-        run_id: &RunId,
-        timeout: Duration,
-    ) -> Result<Option<TerminatedRun>> {
-        match tokio::time::timeout(timeout, self.wait(run_id)).await {
-            Ok(end) => end.map(Some),
-            Err(_) => Ok(None),
-        }
     }
 
     /// The retention sweeps [`WorkflowRuntime::run`] runs.

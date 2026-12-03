@@ -90,6 +90,10 @@ and this project adheres to
 - `KvReadHandle` and `Delivery::kv`, the reads of committed KV state in a step.
   A step must read through a `taquba::QueueView` of its runner, and the run KV
   through `WorkflowView::run_kv`.
+- `WorkflowRuntime::wait_timeout` and `jobs::JobHandle::join_timeout`, the
+  bounded forms of `wait` and `join`. A caller must wrap `wait` or `join` in
+  `tokio::time::timeout`, which returns `Err(Elapsed)` where they returned
+  `Ok(None)`.
 
 ### Fixed
 

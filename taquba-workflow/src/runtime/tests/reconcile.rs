@@ -139,11 +139,9 @@ async fn a_step_dead_lettered_outside_the_worker_is_waited_for_until_reconciliat
         "the dead step takes precedence over the cancellation request"
     );
     assert!(
-        runtime
-            .wait_timeout(&rid("hung"), Duration::from_secs(1))
+        tokio::time::timeout(Duration::from_secs(1), runtime.wait(&rid("hung")))
             .await
-            .unwrap()
-            .is_none(),
+            .is_err(),
         "nothing terminates the run without a worker"
     );
     assert_eq!(runtime.inner.core.reconcile_dead_steps().await.unwrap(), 1);

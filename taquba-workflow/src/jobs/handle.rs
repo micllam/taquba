@@ -2,7 +2,6 @@ use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::{RunId, RunStatus, StepErrorKind, SubmitOutcome, TerminalStatus, TerminatedRun};
 use thiserror::Error;
@@ -129,28 +128,11 @@ impl<J: Job> JobHandle<J> {
 
     /// Wait for the job to reach a terminal state and return its outcome.
     ///
-    /// Waits indefinitely. Use [`join_timeout`](Self::join_timeout) to bound
-    /// the wait.
+    /// Waits indefinitely. A bounded wait must wrap the call in
+    /// `tokio::time::timeout`. Returns [`Error::RunNotFound`] if the runtime
+    /// does not have a record of the job.
     pub async fn join(&self) -> Result<std::result::Result<J::Output, JobError>> {
         decode_end::<J>(self.core.wait(&self.id).await?)
-    }
-
-    /// Wait up to `timeout` for the job to reach a terminal state.
-    ///
-    /// Returns `Ok(None)` if the timeout elapses first. On completion the
-    /// output of a succeeded job is decoded, and a failed or cancelled job is
-    /// reported as a [`JobError`].
-    ///
-    /// Returns [`Error::RunNotFound`] if the runtime does not have a record of
-    /// the job.
-    pub async fn join_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<Option<std::result::Result<J::Output, JobError>>> {
-        match self.core.wait_timeout(&self.id, timeout).await? {
-            None => Ok(None),
-            Some(outcome) => decode_end::<J>(outcome).map(Some),
-        }
     }
 }
 

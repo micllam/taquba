@@ -978,7 +978,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn join_timeout_reads_none_then_the_output_then_not_found_after_retention() {
+    async fn join_reads_the_output_then_not_found_after_retention() {
         let (queue, store, clock) = open_queue_at_with(10_000, fast_options()).await;
         let runner = JobRunner::builder(queue, store)
             .state("ok")
@@ -987,23 +987,13 @@ mod tests {
             .build();
 
         let job = runner.submit(Adder { a: 1, b: 2 }).await.unwrap();
-        assert!(
-            job.join_timeout(Duration::from_secs(1))
-                .await
-                .unwrap()
-                .is_none()
-        );
         let handle = runner.spawn(std::future::pending::<()>());
-        let output = job.join_timeout(Duration::from_secs(10)).await.unwrap();
-        assert_eq!(output.unwrap().unwrap(), 3);
+        assert_eq!(job.join().await.unwrap().unwrap(), 3);
         handle.shutdown().await.unwrap();
 
         clock.advance(Duration::from_secs(61));
         assert_eq!(runner.runtime.inner.core.sweep_once().await.unwrap(), 1);
-        assert!(matches!(
-            job.join_timeout(Duration::from_secs(1)).await,
-            Err(Error::RunNotFound(_))
-        ));
+        assert!(matches!(job.join().await, Err(Error::RunNotFound(_))));
     }
 
     /// A job whose fields differ from those of [`Narrow`], under the same name.
