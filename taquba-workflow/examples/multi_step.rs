@@ -69,18 +69,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Submit a run that loops from 0 to 5 across six steps.
     let mut headers = std::collections::HashMap::new();
     headers.insert("trace_id".to_string(), "demo-trace".to_string());
-    let handle = runtime
+    let run_id = RunId::new("counter")?;
+    runtime
         .submit(RunSpec {
             options: RunOptions {
                 headers,
                 ..Default::default()
             },
-            ..RunSpec::new(RunId::new("counter")?, b"0/5")
+            ..RunSpec::new(run_id.clone(), b"0/5")
         })
         .await?;
-    println!("submitted run {}", handle.run_id);
+    println!("submitted run {run_id}");
 
-    let run = runtime.wait(&handle.run_id).await?;
+    let run = runtime.wait(&run_id).await?;
     let termination = &run.termination;
     let result = match termination.status {
         TerminalStatus::Succeeded => {

@@ -47,9 +47,9 @@
 //!
 //! let worker = runtime.spawn(std::future::pending::<()>());
 //!
-//! let spec = RunSpec::new(RunId::new("summary-1")?, b"a long document");
-//! let submitted = runtime.submit(spec).await?;
-//! let run = runtime.wait(&submitted.run_id).await?;
+//! let run_id = RunId::new("summary-1")?;
+//! runtime.submit(RunSpec::new(run_id.clone(), b"a long document")).await?;
+//! let run = runtime.wait(&run_id).await?;
 //! println!("run {} {}", run.run_id, run.termination.status);
 //! worker.shutdown().await?;
 //! # Ok(()) }

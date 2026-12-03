@@ -211,7 +211,7 @@ impl JobRunner {
         let outcome = self
             .runtime
             .submit(RunSpec {
-                run_id,
+                run_id: run_id.clone(),
                 input: payload,
                 options: RunOptions {
                     max_attempts_per_step: options
@@ -223,15 +223,15 @@ impl JobRunner {
             })
             .await?;
         tracing::debug!(
-            job_id = %outcome.run_id,
+            job_id = %run_id,
             job_type = J::NAME,
-            newly_submitted = outcome.newly_submitted,
+            ?outcome,
             "job submitted"
         );
         Ok(JobHandle::new(
-            outcome.run_id,
+            run_id,
             self.runtime.inner.core.clone(),
-            outcome.newly_submitted,
+            outcome,
         ))
     }
 
@@ -434,7 +434,7 @@ impl JobRunnerBuilder {
 mod tests {
     use super::*;
 
-    use crate::Error;
+    use crate::{Error, SubmitOutcome};
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -685,14 +685,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn submit_without_idempotency_key_is_always_newly_submitted() {
+    async fn submit_without_idempotency_key_is_always_new() {
         let (queue, store) = open_queue().await;
         let runner = JobRunner::builder(queue, store).state("ok").build();
 
         let first = runner.submit(Adder { a: 1, b: 2 }).await.unwrap();
         let second = runner.submit(Adder { a: 1, b: 2 }).await.unwrap();
-        assert!(first.newly_submitted());
-        assert!(second.newly_submitted());
+        assert_eq!(first.outcome(), SubmitOutcome::New);
+        assert_eq!(second.outcome(), SubmitOutcome::New);
         assert_ne!(first.id(), second.id());
     }
 
@@ -796,12 +796,12 @@ mod tests {
 
         // No worker yet: the jobs stay pending, so the runs are active.
         let first = runner.submit(CountedKeyed { n: 3 }).await.unwrap();
-        assert!(first.newly_submitted());
+        assert_eq!(first.outcome(), SubmitOutcome::New);
         let second = runner.submit(CountedKeyed { n: 3 }).await.unwrap();
-        assert!(!second.newly_submitted());
+        assert_eq!(second.outcome(), SubmitOutcome::Existing);
         assert_eq!(first.id(), second.id());
         let different = runner.submit(CountedKeyed { n: 4 }).await.unwrap();
-        assert!(different.newly_submitted());
+        assert_eq!(different.outcome(), SubmitOutcome::New);
         assert_ne!(first.id(), different.id());
         let handle = runner.spawn(std::future::pending::<()>());
 
@@ -855,7 +855,7 @@ mod tests {
         let handle = runner.spawn(std::future::pending::<()>());
 
         let first = runner.submit(KeyedFailure { n: 7 }).await.unwrap();
-        assert!(first.newly_submitted());
+        assert_eq!(first.outcome(), SubmitOutcome::New);
         let first_id = first.id().clone();
         match first.await {
             Err(JoinError::Job(job_err)) => assert_eq!(job_err.kind, StepErrorKind::Permanent),
@@ -863,7 +863,7 @@ mod tests {
         }
 
         let second = runner.submit(KeyedFailure { n: 7 }).await.unwrap();
-        assert!(!second.newly_submitted());
+        assert_eq!(second.outcome(), SubmitOutcome::Existing);
         assert_eq!(*second.id(), first_id);
         match second.await {
             Err(JoinError::Job(job_err)) => assert_eq!(job_err.kind, StepErrorKind::Permanent),
@@ -896,7 +896,7 @@ mod tests {
         let queue = Arc::new(Queue::open(store.clone(), queue_name).await.unwrap());
         let runner = JobRunner::builder(queue, store).build();
         let second = runner.submit(Keyed { n: 99 }).await.unwrap();
-        assert!(!second.newly_submitted());
+        assert_eq!(second.outcome(), SubmitOutcome::Existing);
         assert_eq!(*second.id(), first_id);
         let outcome = second
             .fetch_result()
@@ -919,7 +919,7 @@ mod tests {
         let handle = runner.spawn(std::future::pending::<()>());
 
         let first = runner.submit(CountedKeyed { n: 5 }).await.unwrap();
-        assert!(first.newly_submitted());
+        assert_eq!(first.outcome(), SubmitOutcome::New);
         let first_id = first.id().to_string();
         assert_eq!(first.clone().await.unwrap(), 5);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -932,7 +932,7 @@ mod tests {
         // The re-submission does not find a terminal record and runs the job
         // again under the same id.
         let second = runner.submit(CountedKeyed { n: 5 }).await.unwrap();
-        assert!(second.newly_submitted());
+        assert_eq!(second.outcome(), SubmitOutcome::New);
         assert_eq!(*second.id(), first_id);
         assert_eq!(second.await.unwrap(), 5);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
@@ -959,7 +959,11 @@ mod tests {
         assert_eq!(fetched.unwrap_err().message, "job cancelled");
 
         let second = runner.submit(CountedKeyed { n: 7 }).await.unwrap();
-        assert!(!second.newly_submitted(), "the terminal record answers");
+        assert_eq!(
+            second.outcome(),
+            SubmitOutcome::Existing,
+            "the terminal record answers"
+        );
         assert_eq!(second.id(), first.id());
         let error = second.join().await.unwrap().unwrap_err();
         assert_eq!(

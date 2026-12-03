@@ -294,7 +294,9 @@ mod tests {
 
     /// Submit an owner and run it until its step 0 has settled.
     async fn run_owner(owners: &WorkflowRuntime<Owning>) -> RunId {
-        let owner_id = owners.submit(RunSpec::default()).await.unwrap().run_id;
+        let spec = RunSpec::default();
+        let owner_id = spec.run_id.clone();
+        owners.submit(spec).await.unwrap();
         let worker = owners.spawn(std::future::pending::<()>());
         tokio::time::timeout(Duration::from_secs(10), async {
             while owners

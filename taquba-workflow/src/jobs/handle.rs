@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{RunId, RunStatus, StepErrorKind, TerminalStatus, TerminatedRun};
+use crate::{RunId, RunStatus, StepErrorKind, SubmitOutcome, TerminalStatus, TerminatedRun};
 use thiserror::Error;
 
 use crate::jobs::job::Job;
@@ -59,7 +59,7 @@ pub enum JoinError {
 pub struct JobHandle<J: Job> {
     id: RunId,
     core: Arc<RuntimeCore>,
-    newly_submitted: bool,
+    outcome: SubmitOutcome,
     _marker: PhantomData<fn() -> J>,
 }
 
@@ -68,18 +68,18 @@ impl<J: Job> Clone for JobHandle<J> {
         Self {
             id: self.id.clone(),
             core: self.core.clone(),
-            newly_submitted: self.newly_submitted,
+            outcome: self.outcome,
             _marker: PhantomData,
         }
     }
 }
 
 impl<J: Job> JobHandle<J> {
-    pub(crate) fn new(id: RunId, core: Arc<RuntimeCore>, newly_submitted: bool) -> Self {
+    pub(crate) fn new(id: RunId, core: Arc<RuntimeCore>, outcome: SubmitOutcome) -> Self {
         Self {
             id,
             core,
-            newly_submitted,
+            outcome,
             _marker: PhantomData,
         }
     }
@@ -91,15 +91,16 @@ impl<J: Job> JobHandle<J> {
         &self.id
     }
 
-    /// True if the call that produced this handle submitted a new job, and
-    /// false if the call matched an in-flight or completed submission with the
-    /// same [`Job::idempotency_key`] and payload.
+    /// [`SubmitOutcome::New`] if the call that produced this handle submitted a
+    /// new job, and [`SubmitOutcome::Existing`] if the call matched an
+    /// in-flight or completed submission with the same [`Job::idempotency_key`]
+    /// and payload.
     ///
     /// For submissions without an `idempotency_key`, the value is always
-    /// `true`. The value reflects the call that returned this handle and does
-    /// not update as the job progresses. Clones preserve it.
-    pub fn newly_submitted(&self) -> bool {
-        self.newly_submitted
+    /// [`SubmitOutcome::New`]. The value reflects the call that returned this
+    /// handle and does not update as the job progresses. Clones preserve it.
+    pub fn outcome(&self) -> SubmitOutcome {
+        self.outcome
     }
 
     /// The job's status, read from its durable state. A terminated job reports

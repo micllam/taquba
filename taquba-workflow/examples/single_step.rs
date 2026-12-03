@@ -32,11 +32,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = WorkflowRuntime::builder(queue, store, Echo).build()?;
     let worker = runtime.spawn(std::future::pending());
 
-    let handle = runtime
-        .submit(RunSpec::new(RunId::new("greeting")?, b"hello, world"))
+    let run_id = RunId::new("greeting")?;
+    runtime
+        .submit(RunSpec::new(run_id.clone(), b"hello, world"))
         .await?;
 
-    let run = runtime.wait(&handle.run_id).await?;
+    let run = runtime.wait(&run_id).await?;
     println!(
         "run {} -> {}: {}",
         run.run_id,

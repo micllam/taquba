@@ -16,7 +16,7 @@ async fn step_effects_commit_with_the_acking_settlement() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -79,7 +79,7 @@ async fn a_step_effect_is_readable_by_the_next_step() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -130,7 +130,7 @@ async fn a_run_kv_entry_commits_with_its_step_and_reads_within_its_run() {
         .unwrap();
     let shutdown = spawn_runtime(runtime.clone());
 
-    let handle = runtime.submit(RunSpec::default()).await.unwrap();
+    let handle = runtime.submit_new(RunSpec::default()).await.unwrap();
     let outcome = wait_for(&runtime, &handle.run_id).await;
     assert_eq!(outcome.termination.status, TerminalStatus::Succeeded);
     assert_eq!(outcome.result.as_deref(), Some(b"a".as_slice()));
@@ -180,7 +180,7 @@ async fn a_run_memo_written_in_one_step_is_readable_in_the_next() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -208,7 +208,7 @@ async fn a_fail_verdict_acks_with_its_effects_and_no_dead_letter() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -247,7 +247,7 @@ async fn a_cancel_verdict_acks_with_its_effects_and_no_dead_letter() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -299,7 +299,7 @@ async fn a_late_write_through_an_escaped_handle_is_refused() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })

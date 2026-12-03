@@ -227,18 +227,19 @@ async fn main() -> Result<()> {
         "topic".to_string(),
         "the migratory patterns of arctic terns".to_string(),
     );
-    let handle = runtime
+    let run_id = RunId::new("agent")?;
+    runtime
         .submit(RunSpec {
             options: RunOptions {
                 headers,
                 ..Default::default()
             },
-            ..RunSpec::new(RunId::new("agent")?, Vec::new())
+            ..RunSpec::new(run_id.clone(), Vec::new())
         })
         .await?;
-    println!("submitted run {}", handle.run_id);
+    println!("submitted run {run_id}");
 
-    let run = runtime.wait(&handle.run_id).await?;
+    let run = runtime.wait(&run_id).await?;
     let termination = &run.termination;
     println!(
         "\n=== run {} {} (final_step={}) ===",

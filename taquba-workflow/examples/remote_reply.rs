@@ -181,15 +181,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let outcome = runtime
+    let run_id = RunId::new(RUN_ID)?;
+    runtime
         .submit(RunSpec::new(
-            RunId::new(RUN_ID)?,
+            run_id.clone(),
             b"invoice 118: three chairs, one table",
         ))
         .await?;
-    println!("submitted run {}", outcome.run_id);
+    println!("submitted run {run_id}");
 
-    let run = runtime.wait(&outcome.run_id).await?;
+    let run = runtime.wait(&run_id).await?;
     let termination = &run.termination;
     match termination.status {
         TerminalStatus::Succeeded => println!(

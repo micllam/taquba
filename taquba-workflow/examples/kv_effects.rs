@@ -71,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Submit before the worker starts, so the status row still reads `received`
     // when printed below.
     let run_id = "order-1001";
-    let handle = runtime
+    runtime
         .submit(RunSpec {
             effects: SettlementEffects::default()
                 .kv_put(status_key(run_id), b"received")
@@ -85,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The final effects commit with the terminal acknowledgement, so they are
     // visible once the run has terminated.
-    let run = runtime.wait(&handle.run_id).await?;
+    let run = runtime.wait(&RunId::new(run_id)?).await?;
     println!("run terminated: {}", run.termination.status);
 
     println!("final: status = {}", read_status(&queue, run_id).await?);

@@ -97,7 +97,7 @@ async fn signal_wakes_waiting_run_early_with_payload() {
 
     let handle = probe
         .runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -144,7 +144,7 @@ async fn next_job_id_is_the_same_on_every_attempt_and_is_the_id_of_the_wait() {
 
     let handle = probe
         .runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -193,7 +193,7 @@ async fn a_run_waiting_on_a_signal_survives_a_close_and_reopen() {
         }
     });
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -244,7 +244,7 @@ async fn signal_timeout_delivers_none_and_rejects_a_late_signal() {
 
     let handle = probe
         .runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -275,7 +275,7 @@ async fn a_wake_of_a_waiting_step_delivers_none() {
 
     let handle = probe
         .runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -304,7 +304,7 @@ async fn a_cancelled_wait_rejects_a_signal() {
 
     let handle = probe
         .runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })

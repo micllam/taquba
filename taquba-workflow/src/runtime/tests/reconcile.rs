@@ -18,7 +18,7 @@ async fn a_run_dead_lettered_by_the_reaper_is_terminated_by_reconciliation() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let submitted = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             run_id: rid("hung"),
             input: Vec::new(),
             options: RunOptions {
@@ -94,7 +94,7 @@ async fn a_run_dead_lettered_by_the_reaper_is_terminated_by_reconciliation() {
         })
         .await
         .unwrap();
-    assert!(again.newly_submitted);
+    assert_eq!(again, SubmitOutcome::New);
     assert_eq!(runtime.inner.core.reconcile_dead_steps().await.unwrap(), 0);
     assert!(
         runtime.status(&rid("hung")).await.unwrap().is_some(),
@@ -420,7 +420,7 @@ async fn the_dead_letter_of_a_step_job_without_its_payload_object_fails_the_run(
         .build()
         .unwrap();
     let submitted = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             run_id: rid("big"),
             input: vec![7u8; 512],
             ..Default::default()

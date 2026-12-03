@@ -19,7 +19,7 @@ async fn terminal_marker_is_written_at_the_runtime_clock() {
     .unwrap();
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"in".to_vec(),
             ..Default::default()
         })
@@ -58,7 +58,7 @@ async fn an_overriding_clock_sets_the_timestamps_and_the_retention_of_a_run() {
     .unwrap();
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"in".to_vec(),
             ..Default::default()
         })
@@ -208,7 +208,7 @@ async fn a_terminated_run_keeps_its_run_id_until_the_memo_sweep_removes_it() {
         input: b"x".to_vec(),
         ..Default::default()
     };
-    let first = runtime.submit(spec.clone()).await.unwrap();
+    runtime.submit(spec.clone()).await.unwrap();
     let claim = queue
         .claim("workflow-steps", Duration::from_secs(30))
         .await
@@ -222,8 +222,11 @@ async fn a_terminated_run_keeps_its_run_id_until_the_memo_sweep_removes_it() {
     queue.ack_with(&claim, effects).await.unwrap();
 
     let again = runtime.submit(spec.clone()).await.unwrap();
-    assert!(!again.newly_submitted, "the terminal record answers");
-    assert_eq!(again.job_id, first.job_id, "the job of the final step");
+    assert_eq!(
+        again,
+        SubmitOutcome::Existing,
+        "the terminal record answers"
+    );
     let other = RunSpec {
         input: b"y".to_vec(),
         ..spec.clone()
@@ -235,7 +238,7 @@ async fn a_terminated_run_keeps_its_run_id_until_the_memo_sweep_removes_it() {
 
     clock.advance(Duration::from_secs(1));
     assert_eq!(runtime.inner.core.sweep_once().await.unwrap(), 1);
-    assert!(runtime.submit(spec).await.unwrap().newly_submitted);
+    assert_eq!(runtime.submit(spec).await.unwrap(), SubmitOutcome::New);
 }
 
 /// A hook that returns the next of `expiries` at each expiry.
@@ -253,7 +256,7 @@ async fn the_memo_sweep_deletes_the_run_kv_entries_with_the_run() {
     .build()
     .unwrap();
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             run_id: rid("once"),
             ..Default::default()
         })
@@ -329,7 +332,7 @@ async fn the_background_sweeper_clears_an_expired_marker() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"in".to_vec(),
             ..Default::default()
         })
@@ -442,8 +445,10 @@ async fn two_runtimes_on_one_queue_keep_apart_the_state_of_one_run_id_and_group_
         input: Vec::new(),
         max_attempts: None,
     };
-    assert!(first.submit(spec(b"one")).await.unwrap().newly_submitted);
-    assert!(second.submit(spec(b"two")).await.unwrap().newly_submitted);
+    for (runtime, input) in [(&first, b"one"), (&second, b"two")] {
+        let outcome = runtime.submit(spec(input)).await.unwrap();
+        assert_eq!(outcome, SubmitOutcome::New);
+    }
     let options = RunOptions::default();
     first
         .group(rid("g"))

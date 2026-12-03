@@ -65,6 +65,14 @@ and this project adheres to
   and the sweep removes the group once no member is active. In 0.16.0 the window
   started at a read of the results and never started for a group without a
   reader. A caller should set a window above the life of the group's runs.
+- `SubmitOutcome` is an enum of `New` and `Existing`, without `Serialize` and
+  `Deserialize`. In 0.16.0 it was a struct of `run_id`, `newly_submitted` and
+  `job_id`. A caller must keep the run id of its `RunSpec`, compare the outcome
+  with `SubmitOutcome::New` and read the job of the current step from
+  `WorkflowRuntime::status`.
+- `jobs::JobHandle::outcome` returns the `SubmitOutcome` of the submission and
+  replaces `JobHandle::newly_submitted`. A caller must compare the outcome with
+  `SubmitOutcome::New`.
 
 ### Removed
 
@@ -135,8 +143,8 @@ and this project adheres to
 - `RunGroup::results`, `RunGroup::result` and `JobGroup::join` wait for the new
   run of a member that a submission runs again during the wait. In 0.16.0 the
   read failed with `Error::InconsistentRunState` once the earlier run ended.
-- A submission of a run id whose run terminates during the submission reports
-  the final step of the run. In 0.16.0 it failed with
+- A submission of a run id whose run terminates during the submission returns
+  `SubmitOutcome::Existing`. In 0.16.0 it failed with
   `Error::InconsistentRunState`, a permanent error.
 
 ## [0.16.0] - 2026-11-06

@@ -16,7 +16,7 @@ async fn a_duplicate_submit_is_idempotent_drops_its_effects_and_rejects_a_change
     };
 
     let first = runtime.submit(spec(b"x", b"app/first")).await.unwrap();
-    assert!(first.newly_submitted);
+    assert_eq!(first, SubmitOutcome::New);
     assert!(runtime.status(&rid("fixed-id")).await.unwrap().is_some());
     assert_eq!(
         queue.view().kv_get(b"app/first").await.unwrap().as_deref(),
@@ -24,9 +24,7 @@ async fn a_duplicate_submit_is_idempotent_drops_its_effects_and_rejects_a_change
     );
 
     let duplicate = runtime.submit(spec(b"x", b"app/second")).await.unwrap();
-    assert_eq!(duplicate.run_id, "fixed-id");
-    assert!(!duplicate.newly_submitted);
-    assert_eq!(duplicate.job_id, first.job_id);
+    assert_eq!(duplicate, SubmitOutcome::Existing);
     assert!(queue.view().kv_get(b"app/second").await.unwrap().is_none());
 
     let err = runtime.submit(spec(b"y", b"app/third")).await.unwrap_err();
@@ -36,7 +34,7 @@ async fn a_duplicate_submit_is_idempotent_drops_its_effects_and_rejects_a_change
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_duplicate_known_only_from_the_durable_record_reports_the_current_job() {
+async fn a_duplicate_after_a_restart_and_a_step_is_known_from_the_durable_record() {
     let (queue, store) = open_queue().await;
     // Step 0 continues into a step scheduled an hour out, so the run rests at
     // step 1 with a job the second runtime never saw.
@@ -51,7 +49,7 @@ async fn a_duplicate_known_only_from_the_durable_record_reports_the_current_job(
     .build()
     .unwrap();
     let shutdown = spawn_runtime(first.clone());
-    let submitted = first
+    first
         .submit(RunSpec {
             run_id: rid("durable"),
             input: b"x".to_vec(),
@@ -85,22 +83,7 @@ async fn a_duplicate_known_only_from_the_durable_record_reports_the_current_job(
         })
         .await
         .unwrap();
-    assert!(!duplicate.newly_submitted);
-    assert_ne!(
-        duplicate.job_id, submitted.job_id,
-        "the pointer moved to step 1"
-    );
-    let step_1 = queue
-        .view()
-        .get_job(&duplicate.job_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(step_1.status, taquba::JobStatus::Scheduled);
-    assert_eq!(
-        step_1.headers.get(HEADER_STEP).map(String::as_str),
-        Some("1")
-    );
+    assert_eq!(duplicate, SubmitOutcome::Existing);
 }
 
 #[tokio::test(start_paused = true)]
@@ -173,9 +156,8 @@ async fn concurrent_submits_of_one_run_admit_one_and_reject_a_changed_input() {
     );
     let first = first.unwrap();
     let same = same.unwrap();
-    assert!(first.newly_submitted);
-    assert!(!same.newly_submitted);
-    assert_eq!(same.job_id, first.job_id);
+    assert_eq!(first, SubmitOutcome::New);
+    assert_eq!(same, SubmitOutcome::Existing);
     assert!(matches!(changed, Err(Error::InputMismatch(id)) if id == "raced"));
 }
 
@@ -376,7 +358,7 @@ async fn two_submissions_that_read_a_run_as_absent_start_it_once() {
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     payloads.config_mut(|config| config.wait_put_per_call = Duration::ZERO);
-    let first = runtime.submit(spec()).await.unwrap();
+    let first = runtime.submit_new(spec()).await.unwrap();
     // A worker claims step 0 before the second submission commits.
     let claim = queue
         .claim("workflow-steps", Duration::from_secs(60))
@@ -387,36 +369,8 @@ async fn two_submissions_that_read_a_run_as_absent_start_it_once() {
     let second = second.await.unwrap().unwrap();
 
     assert_eq!(claim.id, first.job_id);
-    assert!(!second.newly_submitted);
-    assert_eq!(second.job_id, first.job_id);
+    assert_eq!(second, SubmitOutcome::Existing);
     let view = &runtime.inner.core.view;
     let current = view.current_step_if_active(&rid("once")).await.unwrap();
     assert_eq!(current.unwrap().job_id, first.job_id);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_submission_that_read_a_run_as_active_before_its_termination_reports_its_final_step() {
-    let (queue, store) = open_queue().await;
-    let runtime = WorkflowRuntime::builder(queue, store, UnreachableRunner)
-        .build()
-        .unwrap();
-    let spec = RunSpec {
-        run_id: rid("ending"),
-        input: b"in".to_vec(),
-        ..Default::default()
-    };
-    let first = runtime.submit(spec.clone()).await.unwrap();
-    let core = &runtime.inner.core;
-    // A submission read the run as active, and the run terminates before the
-    // submission reads its pointer.
-    let read = core.view.run_entry(&rid("ending")).await.unwrap();
-    assert!(matches!(read, Some(DurableRun::Active(_))));
-    runtime.cancel(&rid("ending"), None).await.unwrap();
-
-    let known = core
-        .known_step(&rid("ending"), read, crate::keys::hash_input(&spec.input))
-        .await
-        .unwrap();
-
-    assert_eq!(known, Some(first.job_id));
 }

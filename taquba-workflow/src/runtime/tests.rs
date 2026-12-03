@@ -38,6 +38,30 @@ mod submit;
 mod termination;
 mod view;
 
+/// The run id and the job of step 0 of a new submission.
+struct Submitted {
+    run_id: RunId,
+    job_id: String,
+}
+
+impl<R: StepRunner> WorkflowRuntime<R> {
+    /// [`Self::submit`] of a new run, which returns its run id and the job of
+    /// its step 0, the job that its submission id names.
+    async fn submit_new(&self, spec: RunSpec) -> Result<Submitted> {
+        let run_id = spec.run_id.clone();
+        assert_eq!(self.submit(spec).await?, SubmitOutcome::New);
+        let submission = match self.inner.core.view.run_entry(&run_id).await? {
+            Some(DurableRun::Active(record)) => record.submission_id,
+            Some(DurableRun::Terminated(termination)) => termination.submission_id,
+            None => panic!("the run of a submission has a record"),
+        };
+        Ok(Submitted {
+            run_id,
+            job_id: submission.to_string(),
+        })
+    }
+}
+
 /// Runner that executes a fixed list of step outcomes in order.
 struct ScriptedRunner {
     script: Arc<StdMutex<Vec<StepOutcome>>>,

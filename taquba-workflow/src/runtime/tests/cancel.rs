@@ -26,7 +26,7 @@ async fn a_cancellation_survives_a_restart() {
     .unwrap();
 
     let handle = before
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -99,7 +99,7 @@ async fn a_cancellation_after_the_settlement_read_reaches_the_next_step() {
     .unwrap();
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -160,7 +160,7 @@ async fn cancelling_a_pending_run_commits_its_termination_with_the_removal() {
     headers.insert("tenant".to_string(), "acme".to_string());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             options: RunOptions {
                 headers,
@@ -247,7 +247,7 @@ async fn assert_cancel_suppresses_runner_error(error: StepError) {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -342,7 +342,7 @@ async fn cancel_signals_step_token_for_cooperative_short_circuit() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -400,7 +400,7 @@ async fn cancel_reports_not_active_and_leaves_a_terminated_or_unknown_run() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -456,7 +456,7 @@ async fn cancel_reports_not_active_for_a_run_that_terminates_after_the_request_i
     .build()
     .unwrap();
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -512,7 +512,7 @@ async fn cancelling_a_running_step_overrides_its_outcome_and_writes_its_marker_a
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -629,7 +629,7 @@ async fn a_runner_cancelling_its_own_token_is_not_an_external_cancel() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -674,7 +674,7 @@ async fn an_external_cancel_discards_staged_effects() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -730,7 +730,7 @@ async fn a_cancel_request_does_not_reach_a_re_submission_of_the_run_id() {
     // The test removes the terminal record as the memo sweep does, so the run
     // id starts a new run.
     queue.kv_delete(&ns().run(&rid("again"))).await.unwrap();
-    assert!(runtime.submit(spec).await.unwrap().newly_submitted);
+    assert_eq!(runtime.submit(spec).await.unwrap(), SubmitOutcome::New);
     let record = runtime
         .view()
         .run_record(&rid("again"))

@@ -8,7 +8,7 @@ async fn a_view_reads_the_same_state_through_the_runtime_and_a_reader() {
         .build()
         .unwrap();
     // The worker loop is not spawned, so the step stays pending.
-    let handle = runtime.submit(RunSpec::default()).await.unwrap();
+    let handle = runtime.submit_new(RunSpec::default()).await.unwrap();
 
     let reader = QueueReader::open(store.clone(), "test").await.unwrap();
     let view = WorkflowView::new(
@@ -178,8 +178,8 @@ async fn run_ids_from_next_job_id_list_in_submission_order_at_the_time_of_the_qu
     for _ in 0..10 {
         let run_id = RunId::new(queue.next_job_id()).unwrap();
         let spec = RunSpec::new(run_id, Vec::new());
-        let outcome = runtime.submit(spec).await.unwrap();
-        submitted.push(outcome.run_id.to_string());
+        submitted.push(spec.run_id.to_string());
+        runtime.submit(spec).await.unwrap();
     }
 
     let listed: Vec<String> = runtime
@@ -211,7 +211,7 @@ async fn the_status_of_a_run_does_not_read_its_offloaded_step_payload() {
         .build()
         .unwrap();
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: vec![7u8; 512],
             ..Default::default()
         })
@@ -236,7 +236,7 @@ async fn a_pointer_over_a_missing_job_is_an_inconsistent_run_state() {
         .build()
         .unwrap();
     let submitted = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             run_id: rid("torn"),
             input: Vec::new(),
             ..Default::default()

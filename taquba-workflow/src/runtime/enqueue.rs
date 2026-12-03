@@ -108,46 +108,6 @@ impl RuntimeCore {
         }
     }
 
-    /// The job id of the current or the final step of the run `run_id` that
-    /// `entry` read, or `None` without a run. Fails with
-    /// [`Error::InputMismatch`] for a run of another input. A run read as
-    /// active whose pointer is absent terminated after the read, so the call
-    /// reads the run again once.
-    pub(super) async fn known_step(
-        &self,
-        run_id: &RunId,
-        mut entry: Option<DurableRun>,
-        input_hash: [u8; 32],
-    ) -> Result<Option<String>> {
-        let check_input = |existing: [u8; 32]| {
-            if existing == input_hash {
-                Ok(())
-            } else {
-                Err(Error::InputMismatch(run_id.clone()))
-            }
-        };
-        let mut read_again = true;
-        loop {
-            match entry {
-                Some(DurableRun::Active(existing)) => {
-                    check_input(existing.input_hash)?;
-                    if let Some(current) = self.view.current_step_if_active(run_id).await? {
-                        return Ok(Some(current.job_id));
-                    }
-                    if !std::mem::take(&mut read_again) {
-                        return Err(Error::InconsistentRunState(run_id.clone()));
-                    }
-                    entry = self.view.run_entry(run_id).await?;
-                }
-                Some(DurableRun::Terminated(termination)) => {
-                    check_input(termination.input_hash)?;
-                    return Ok(Some(termination.final_step.job_id));
-                }
-                None => return Ok(None),
-            }
-        }
-    }
-
     /// One attempt of [`Self::enqueue_run`].
     async fn enqueue_run_once(
         &self,
@@ -156,13 +116,16 @@ impl RuntimeCore {
         membership: Option<&Membership>,
     ) -> Result<SubmitOutcome> {
         let input_hash = hash_input(&spec.input);
-        let entry = self.view.run_entry(run_id).await?;
-        if let Some(job_id) = self.known_step(run_id, entry, input_hash).await? {
-            return Ok(SubmitOutcome {
-                run_id: run_id.clone(),
-                newly_submitted: false,
-                job_id,
-            });
+        let known_hash = match self.view.run_entry(run_id).await? {
+            Some(DurableRun::Active(record)) => Some(record.input_hash),
+            Some(DurableRun::Terminated(termination)) => Some(termination.input_hash),
+            None => None,
+        };
+        if let Some(known_hash) = known_hash {
+            if known_hash != input_hash {
+                return Err(Error::InputMismatch(run_id.clone()));
+            }
+            return Ok(SubmitOutcome::Existing);
         }
 
         let mut reserved_headers = membership
@@ -212,18 +175,12 @@ impl RuntimeCore {
         if let Some(owner) = &spec.options.owner {
             self.check_owner_queue(owner)?;
         }
-        let submitted = SubmitOutcome {
-            run_id: run_id.clone(),
-            newly_submitted: true,
-            job_id,
-        };
-
         self.queue
             .enqueue_with_effects(&request.queue, request.payload, request.options, effects)
             .await?;
 
-        debug!(run_id = %run_id, job_id = %submitted.job_id, "run submitted");
-        Ok(submitted)
+        debug!(run_id = %run_id, job_id = %job_id, "run submitted");
+        Ok(SubmitOutcome::New)
     }
 
     /// Build the enqueue request for one step of a run with the pre-assigned

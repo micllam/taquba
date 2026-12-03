@@ -108,7 +108,8 @@
 //!
 //! - **Before the original completes** (pending, scheduled or in flight):
 //!   a second submission with the same key returns a [`JobHandle`] to the
-//!   in-flight job, with [`JobHandle::newly_submitted`] `== false`. If the
+//!   in-flight job, whose [`JobHandle::outcome`] is
+//!   [`SubmitOutcome::Existing`](crate::SubmitOutcome::Existing). If the
 //!   payload differs from the original, the submission fails with
 //!   [`Error::InputMismatch`](crate::Error::InputMismatch). The check
 //!   persists across process restarts: the

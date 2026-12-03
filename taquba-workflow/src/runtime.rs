@@ -135,22 +135,17 @@ impl Default for RunSpec {
 /// Outcome of [`WorkflowRuntime::submit`].
 ///
 /// `submit` is idempotent on `(run_id, input)`: re-submitting an active or
-/// terminated run with the same input is a no-op and the returned
-/// `SubmitOutcome` has `newly_submitted = false`. A re-submission with another
-/// input fails with [`Error::InputMismatch`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmitOutcome {
-    /// The run's identifier (generated if the spec did not include one).
-    pub run_id: RunId,
-    /// `true` if this call enqueued a new run. `false` if a run with this id
-    /// exists (its durable run record or its terminal record) and this call was
-    /// a no-op. Call [`WorkflowRuntime::status`] for the run's current state
-    /// when needed.
-    pub newly_submitted: bool,
-    /// The id of the queue job currently representing the run: its first step
-    /// for a new submission, the step an active run reached, read from its
-    /// durable current-step pointer, and the final step of a terminated run.
-    pub job_id: String,
+/// terminated run with the same input is a no-op that returns
+/// [`SubmitOutcome::Existing`]. A re-submission with another input fails with
+/// [`Error::InputMismatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// This call enqueued a new run.
+    New,
+    /// A run with this id exists (its durable run record or its terminal
+    /// record), and this call was a no-op. [`WorkflowRuntime::status`] returns
+    /// the run's current state and step job.
+    Existing,
 }
 
 /// Outcome of [`WorkflowRuntime::cancel`].
@@ -275,10 +270,10 @@ impl<R: StepRunner> WorkflowRuntime<R> {
     /// Idempotent on `(run_id, spec.input)`: if a run with the same id is
     /// active or terminated (its durable run record or its terminal record in
     /// Taquba's user KV namespace exists, whichever process submitted it) and
-    /// `spec.input` matches the original submission, this call is a no-op and
-    /// the returned [`SubmitOutcome`] has `newly_submitted = false`. A
-    /// re-submission of such a `run_id` with a *different* input is rejected
-    /// with [`Error::InputMismatch`]. A new run requires a fresh `run_id`.
+    /// `spec.input` matches the original submission, this call is a no-op that
+    /// returns [`SubmitOutcome::Existing`]. A re-submission of such a `run_id`
+    /// with a *different* input is rejected with [`Error::InputMismatch`]. A
+    /// new run requires a fresh `run_id`.
     ///
     /// The run record catches a duplicate after a restart, and after step 0 has
     /// run.

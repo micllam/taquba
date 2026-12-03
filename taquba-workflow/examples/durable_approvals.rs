@@ -38,8 +38,8 @@ use serde::{Deserialize, Serialize};
 use taquba::object_store::local::LocalFileSystem;
 use taquba::{Queue, SignalOutcome};
 use taquba_workflow::{
-    RunId, RunSpec, RunState, Step, StepError, StepOutcome, StepRunner, TerminalStatus,
-    TerminatedRun, WorkflowRuntime,
+    RunId, RunSpec, RunState, Step, StepError, StepOutcome, StepRunner, SubmitOutcome,
+    TerminalStatus, TerminatedRun, WorkflowRuntime,
 };
 
 const QUEUE_DIR: &str = "/tmp/taquba-durable-approvals-example";
@@ -237,19 +237,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let outcome = runtime
                 .submit(RunSpec::new(run_id.clone(), Vec::new()))
                 .await?;
-            if !outcome.newly_submitted
-                && let Some(run) = runtime.view().terminated_run(&outcome.run_id).await?
+            if outcome == SubmitOutcome::Existing
+                && let Some(run) = runtime.view().terminated_run(&run_id).await?
             {
                 println!(
-                    "run {} already ended as {}; remove {QUEUE_DIR} to start over",
-                    outcome.run_id, run.termination.status
+                    "run {run_id} already ended as {}; remove {QUEUE_DIR} to start over",
+                    run.termination.status
                 );
                 return Ok(());
             }
-            if outcome.newly_submitted {
-                println!("submitted run {}", outcome.run_id);
+            if outcome == SubmitOutcome::New {
+                println!("submitted run {run_id}");
             } else {
-                println!("run {} already exists; resuming it", outcome.run_id);
+                println!("run {run_id} already exists; resuming it");
             }
 
             let worker = runtime.spawn(std::future::pending());

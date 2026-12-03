@@ -1356,7 +1356,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!plain.newly_submitted);
+        assert_eq!(plain, crate::SubmitOutcome::Existing);
     }
 
     #[tokio::test(start_paused = true)]

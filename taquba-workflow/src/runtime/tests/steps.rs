@@ -40,7 +40,7 @@ async fn a_step_runner_extends_its_lease_through_the_step() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: Vec::new(),
             ..Default::default()
         })
@@ -75,7 +75,7 @@ async fn single_step_succeeds_and_writes_no_marker_without_retention() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"in".to_vec(),
             ..Default::default()
         })
@@ -116,7 +116,7 @@ async fn multi_step_run_advances_through_continue_with_its_headers() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"start".to_vec(),
             options: RunOptions {
                 headers: HashMap::from([
@@ -162,7 +162,7 @@ async fn continue_after_delays_next_step_until_promotion() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"start".to_vec(),
             ..Default::default()
         })
@@ -212,7 +212,7 @@ async fn a_delay_of_the_maximum_duration_keeps_the_step_scheduled() {
     .unwrap();
     let shutdown = spawn_runtime(runtime.clone());
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"start".to_vec(),
             ..Default::default()
         })
@@ -248,7 +248,7 @@ async fn a_step_reports_its_attempt_limit() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let outcome = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             options: RunOptions {
                 max_attempts_per_step: Some(7),
@@ -307,7 +307,7 @@ async fn restart_resumes_at_next_step() {
     };
 
     let handle = runtime_a
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"input".to_vec(),
             ..Default::default()
         })
@@ -375,7 +375,7 @@ async fn assert_transient_retries_until_max(max_attempts: u32) {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             options: RunOptions {
                 max_attempts_per_step: Some(max_attempts),
@@ -462,7 +462,7 @@ async fn step_memo_survives_across_attempts_of_the_same_step() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"start".to_vec(),
             options: RunOptions {
                 max_attempts_per_step: Some(3),

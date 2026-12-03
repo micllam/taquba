@@ -14,7 +14,7 @@ async fn a_permanent_step_error_dead_letters_with_its_marker_and_no_staged_effec
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             ..Default::default()
         })
@@ -94,7 +94,7 @@ async fn a_retrying_step_error_commits_no_terminal_marker() {
     let shutdown = spawn_runtime(runtime.clone());
 
     let handle = runtime
-        .submit(RunSpec {
+        .submit_new(RunSpec {
             input: b"x".to_vec(),
             options: RunOptions {
                 max_attempts_per_step: Some(3),
