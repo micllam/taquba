@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use slatedb::WriteBatch;
 use tracing::{debug, error, warn};
 
 use crate::background::Ticker;
@@ -70,7 +71,7 @@ pub struct StoreActivity {
 /// commit apart, and a commit waits for the store's flush interval), or watch
 /// [`Self::counter`] advance across polls to avoid clock comparison entirely.
 ///
-/// A clean [`Queue::close`](crate::Queue::close) commits a final beat marked
+/// [`Queue::close`](crate::Queue::close) commits a final beat marked
 /// [`Self::closed`], so a stale closed beat distinguishes a deliberate shutdown
 /// from a writer whose process terminated. The marker is best-effort: a writer
 /// that fails to commit the marker leaves its last periodic beat in place.
@@ -86,9 +87,10 @@ pub struct WriterHeartbeat {
     /// epoch is below the manifest's current writer epoch was written by a
     /// superseded writer.
     pub writer_epoch: u64,
-    /// Whether this beat is the closing beat of a clean
-    /// [`Queue::close`](crate::Queue::close). The next open writes an unclosed
-    /// beat.
+    /// Whether this beat is the closing beat of a
+    /// [`Queue::close`](crate::Queue::close). The close commits it after every
+    /// other write of the queue and before the store closes. The next open
+    /// writes an unclosed beat.
     pub closed: bool,
 }
 
@@ -144,11 +146,12 @@ impl HeartbeatTask {
         Ok(task)
     }
 
-    /// Commit one beat, awaiting durability so the beat is observable by
-    /// readers when the call returns. The counter advances even when the commit
-    /// fails: a failed put can still be durably committed, and a repeated
-    /// counter stalls a reader that watches it for advance. A gap does not
-    /// stall a reader, because the counter is only required to increase.
+    /// Commit one beat through the committer, awaiting durability so the beat
+    /// is observable by readers when the call returns. The counter advances
+    /// even when the commit fails: a failed put can still be durably committed,
+    /// and a repeated counter stalls a reader that watches it for advance. A
+    /// gap does not stall a reader, because the counter is only required to
+    /// increase.
     async fn beat(&mut self, closed: bool) -> Result<()> {
         let record = HeartbeatRecord {
             counter: self.next_counter,
@@ -158,9 +161,9 @@ impl HeartbeatTask {
             closed,
         };
         self.next_counter += 1;
-        let handle = self.core.db.put(heartbeat_key(), encode(&record)).await?;
-        handle.await_durable().await?;
-        Ok(())
+        let mut batch = WriteBatch::new();
+        batch.put(heartbeat_key(), encode(&record));
+        self.core.write(batch).await
     }
 
     /// Beat until shutdown, then return the task so the closer can commit the
@@ -180,9 +183,8 @@ impl HeartbeatTask {
         self
     }
 
-    /// Commit the closing beat of a clean close. Best-effort: a failure is
-    /// logged and counted and leaves the last periodic beat in place. The close
-    /// proceeds.
+    /// Commit the closing beat of a close. Best-effort: a failure is logged and
+    /// counted and leaves the last periodic beat in place. The close proceeds.
     pub(crate) async fn write_closing_beat(mut self) {
         if let Err(e) = self.beat(true).await {
             crate::obs::heartbeat_failed();

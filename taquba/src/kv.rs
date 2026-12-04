@@ -7,7 +7,7 @@
 use std::ops::{Bound, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
 
 use bytes::Bytes;
-use slatedb::DbTransaction;
+use slatedb::{DbTransaction, WriteBatch};
 
 use crate::error::{Error, Result};
 use crate::keys::user_scoped_key;
@@ -172,9 +172,9 @@ impl Queue {
     /// [`Self::enqueue_with_effects`] or [`Self::ack_with`].
     pub async fn kv_put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         validate_kv_value_size(value)?;
-        let handle = self.core.db.put(user_scoped_key(key), value).await?;
-        handle.await_durable().await?;
-        Ok(())
+        let mut batch = WriteBatch::new();
+        batch.put(user_scoped_key(key), value);
+        self.core.write(batch).await
     }
 
     /// Delete a value from the user KV namespace.
@@ -182,9 +182,9 @@ impl Queue {
     /// Caller-supplied keys are internally scoped under a reserved user key tag
     /// and cannot collide with Taquba's internal layout.
     pub async fn kv_delete(&self, key: &[u8]) -> Result<()> {
-        let handle = self.core.db.delete(user_scoped_key(key)).await?;
-        handle.await_durable().await?;
-        Ok(())
+        let mut batch = WriteBatch::new();
+        batch.delete(user_scoped_key(key));
+        self.core.write(batch).await
     }
 
     /// Delete a value from the user KV namespace only if its current value

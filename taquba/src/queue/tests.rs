@@ -1877,11 +1877,19 @@ async fn a_dropped_enqueue_notes_its_pending_insert() {
 async fn close_waits_for_a_write_whose_caller_dropped_it() {
     let store = make_store();
     let q = Queue::open(store.clone(), "test").await.unwrap();
+    q.kv_put(b"gone", b"v").await.unwrap();
     drop_in_commit(&q, q.enqueue("work", b"p".to_vec())).await;
+    drop_in_commit(&q, q.kv_put(b"k", b"v")).await;
+    drop_in_commit(&q, q.kv_delete(b"gone")).await;
     q.close().await.unwrap();
 
     let q = Queue::open(store, "test").await.unwrap();
     assert_eq!(q.view().stats("work").await.unwrap().pending, 1);
+    assert_eq!(
+        q.view().kv_get(b"k").await.unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+    assert_eq!(q.view().kv_get(b"gone").await.unwrap(), None);
     q.close().await.unwrap();
 }
 

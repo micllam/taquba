@@ -57,9 +57,9 @@ and this project adheres to
 - A stored job record has its payload in the single key `payload`, so this
   release cannot read a record that 0.17.0 wrote. An upgrade must open a new
   store and enqueue in it each job of the old store that must still run.
-- Each write of `Queue` that commits a transaction sends it to a task of the
-  queue, so a call that is dropped at a timeout after the task took its
-  transaction still commits its write. A caller that retries an enqueue after a
+- Each write of `Queue`, including `Queue::kv_put` and `Queue::kv_delete`, goes
+  to a task of the queue, so a call that is dropped at a timeout after the task
+  took its write still commits it. A caller that retries an enqueue after a
   dropped call must now pass `EnqueueOptions::dedup_key` or
   `EnqueueOptions::id_override`.
 - An awaited write of `Queue` that ends without a commit, such as an enqueue

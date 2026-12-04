@@ -54,9 +54,9 @@ impl QueueConfigs {
 /// The handles every component of an open queue operates on: the store, the
 /// clock, the configurations and the in-process registries. Held as one `Arc`
 /// by the [`Queue`](crate::Queue) and by each background task. Its methods
-/// begin and commit each transaction and run each transition of the store. A
-/// write runs in its caller, and [`QueueCore::commit`] sends its transaction to
-/// the committer.
+/// begin each transaction, commit each write and run each transition of the
+/// store. A write runs in its caller, and [`QueueCore::commit`] and
+/// [`QueueCore::write`] send it to the committer.
 pub(crate) struct QueueCore {
     pub(crate) db: Arc<Db>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -85,7 +85,7 @@ pub(crate) struct QueueCore {
     /// The inbox, when [`OpenOptions::inbox`](crate::OpenOptions::inbox) is
     /// set.
     pub(crate) inbox: Option<Arc<InboxState>>,
-    /// The committer, which commits each transaction of the queue.
+    /// The committer, which commits each write of the queue.
     pub(crate) committer: Committer,
     /// Fired when the [`Queue`](crate::Queue) is dropped without a close. The
     /// committer and the durable task then end at their next await point.

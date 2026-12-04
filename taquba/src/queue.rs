@@ -207,14 +207,15 @@ pub(crate) fn backoff_delay(attempts: u32, base: Duration, max: Duration) -> Dur
 ///
 /// # Writes
 ///
-/// An enqueue, a claim, a settlement, a cancel, a wake, a signal and a compare
-/// of the KV namespace each commit a transaction. Such a write runs its reads
-/// in its call and sends the transaction to the committer, a task that commits
-/// one transaction at a time. Up to 256 transactions wait for the committer,
-/// and a call beyond them waits for room.
+/// Every write of the queue goes through the committer, a task that commits one
+/// write at a time. An enqueue, a claim, a settlement, a cancel, a wake, a
+/// signal and a compare of the KV namespace each commit a transaction, which
+/// runs its reads in its call. [`Queue::kv_put`] and [`Queue::kv_delete`]
+/// commit a batch without reads. Up to 256 writes wait for the committer, and a
+/// call beyond them waits for room.
 ///
-/// A call that is dropped before the committer takes its transaction leaves the
-/// store as it was. A call dropped while it is waiting for room also leaves the
+/// A call that is dropped before the committer takes its write leaves the store
+/// as it was. A call dropped while it is waiting for room also leaves the
 /// payload objects that it offloaded. A call that is dropped later still
 /// commits its write with its consequences, and the caller loses only the
 /// result. A conflict is retried in the call, so the write of a dropped call
@@ -222,12 +223,11 @@ pub(crate) fn backoff_delay(attempts: u32, base: Duration, max: Duration) -> Dur
 /// after a dropped call must make the write idempotent: an enqueue requires
 /// [`EnqueueOptions::dedup_key`] or [`EnqueueOptions::id_override`].
 ///
-/// At [`Queue::close`] every caller has gone, so the committer drops each
-/// transaction that is waiting for it and deletes the payload objects of each.
-/// A queue that is dropped without a close ends the committer at its next await
-/// point, as a crash does. A panic of the committer closes the store, and each
-/// later call fails. [`Queue::kv_put`] and [`Queue::kv_delete`] write in the
-/// call itself.
+/// At [`Queue::close`] every caller has gone, so the committer drops each write
+/// that is waiting for it and deletes the payload objects of each. A queue that
+/// is dropped without a close ends the committer at its next await point, as a
+/// crash does. A panic of the committer closes the store, and each later call
+/// fails.
 ///
 /// # Background tasks
 ///
@@ -271,7 +271,7 @@ pub struct Queue {
     close_watcher: BackgroundTask,
     /// The task that applies the durable effects of each commit.
     durable_task: BackgroundTask,
-    /// The task that commits each transaction and applies its consequences.
+    /// The task that commits each write and applies its consequences.
     committer_task: BackgroundTask,
     /// Fires [`QueueCore::abandoned`] when the queue is dropped without a
     /// close.
@@ -1191,14 +1191,14 @@ impl Queue {
     }
 
     /// Shut down the background tasks, end the committer, which drops each
-    /// transaction that is waiting for it, apply the durable effects of each
-    /// commit, then close the underlying database. The call waits without a
-    /// bound for the store to reply. A close that its caller drops ends as a
-    /// drop of the queue does.
+    /// write that is waiting for it, apply the durable effects of each commit,
+    /// then close the underlying database. The call waits without a bound for
+    /// the store to reply. A close that its caller drops ends as a drop of the
+    /// queue does.
     ///
     /// With [`OpenOptions::liveness_heartbeat`] set, a final beat marked closed
-    /// is committed best-effort, so readers can distinguish this close from a
-    /// writer that stopped committing beats.
+    /// is committed best-effort before the committer ends, so readers can
+    /// distinguish this close from a writer that stopped committing beats.
     pub async fn close(self) -> Result<()> {
         let Queue {
             core,
@@ -1220,8 +1220,13 @@ impl Queue {
         if let Some(sampler) = metrics_sampler {
             sampler.stop().await;
         }
+        if let Some(heartbeat) = heartbeat
+            && let Some(task) = heartbeat.stop().await
+        {
+            task.write_closing_beat().await;
+        }
         // The committer never waits for a flush, so it ends once the store has
-        // taken each queued transaction.
+        // taken each queued write.
         core.committer.close();
         committer_task.join().await;
         // Every commit of the queue precedes this flush, so the durable task
@@ -1231,11 +1236,6 @@ impl Queue {
         }
         core.durable.drain();
         durable_task.join().await;
-        if let Some(heartbeat) = heartbeat
-            && let Some(task) = heartbeat.stop().await
-        {
-            task.write_closing_beat().await;
-        }
         let closed = core.db.close().await;
         close_watcher.stop().await;
         Ok(closed?)

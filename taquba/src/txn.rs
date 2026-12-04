@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use slatedb::{DbTransaction, ErrorKind, IsolationLevel};
+use slatedb::{DbTransaction, ErrorKind, IsolationLevel, WriteBatch};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::claim::ClaimKey;
 use crate::claim_cursor::ClaimScanStart;
-use crate::committer::AtCommit;
+use crate::committer::{AtCommit, Write};
 use crate::completion::CompletionWaiters;
 use crate::durable_log::{DurableEffect, Resolution};
 use crate::effects::PreparedEffects;
@@ -485,7 +485,7 @@ impl QueueCore {
     /// dropped caller loses only the outcome and the enqueue counter.
     pub(crate) async fn commit(&self, mut txn: Txn, durability: Durability) -> Result<Commit> {
         let enqueued = std::mem::take(&mut txn.notes.enqueued);
-        let flush = match self.committer.commit(txn).await? {
+        let flush = match self.committer.commit(Write::Txn(txn)).await? {
             Commit::Committed(flush) => flush,
             other => return Ok(other),
         };
@@ -498,9 +498,38 @@ impl QueueCore {
             },
         })
     }
+
+    /// Commit `batch` through the committer and wait for its flush. A caller
+    /// dropped before the committer takes the batch leaves the store as it was,
+    /// and one dropped after it does not stop the commit. An error after the
+    /// committer has taken the batch leaves its outcome unknown.
+    pub(crate) async fn write(&self, batch: WriteBatch) -> Result<()> {
+        match self.committer.commit(Write::Batch(batch)).await? {
+            Commit::Committed(flush) => flush.wait().await.map(drop),
+            Commit::Unknown(e) => Err(e),
+            Commit::Conflict => unreachable!("a batch commits without a snapshot"),
+        }
+    }
 }
 
 impl QueueCore {
+    /// Commit `batch` in the committer, and enter it in the durable log under
+    /// the sequence number of the commit, without durable effects.
+    pub(crate) async fn commit_batch(
+        &self,
+        at_commit: &AtCommit,
+        batch: WriteBatch,
+    ) -> Result<Commit> {
+        let handle = match self.db.write(batch).await {
+            Ok(handle) => handle,
+            // The store rejects the batch before it applies a write.
+            Err(e) if e.kind() == ErrorKind::Invalid => return Err(e.into()),
+            Err(e) => return Ok(Commit::Unknown(e.into())),
+        };
+        let resolution = self.durable.push(at_commit, handle.seqnum(), Vec::new());
+        Ok(Commit::Committed(Flush(Some(resolution))))
+    }
+
     /// Write the counters of `txn`, commit it and apply its consequences, in
     /// the committer. The call applies the notes of `txn`: it updates the claim
     /// cursor and the time bounds for its writes, removes the lease entry of

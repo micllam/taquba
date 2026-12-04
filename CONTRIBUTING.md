@@ -29,6 +29,10 @@ A change must preserve every constraint in this section.
   and runs only toward the writer. A layer must receive the requests of another
   process as jobs on its queue. See
   [ADR-0005](docs/decisions/0005-one-writer-process.md).
+- **One write path.** In the writer, every write of the queue to its store goes
+  through the committer of `taquba/src/committer.rs`, a task that commits one
+  write at a time. The consequences of the commits therefore apply in commit
+  order.
 - **On-disk layout.** The code reads only the current on-disk layout, and a
   minor release before 1.0 can break it. See
   [ADR-0004](docs/decisions/0004-layout-breaks-between-minor-releases.md).
