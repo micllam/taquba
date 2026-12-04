@@ -410,11 +410,9 @@ impl Queue {
             crate::queue_core::watch_store_close(core.clone(), shutdown)
         });
         let scope = core.clone();
-        crate::claim_cursor::restore_cursor_state(&core).await?;
         // A claimed record found at open belongs to a process that no longer
         // owns the store, so its claim is lost and the job is re-queued
-        // immediately. Runs after `restore_cursor_state` so each re-queued
-        // job's pending insert is recorded against the restored bound.
+        // immediately.
         scope.requeue_interrupted_claims().await?;
         // The first pass precedes the scheduler, so a signal that arrived
         // during downtime wakes a waiter whose timeout passed in the same
@@ -730,9 +728,9 @@ impl Queue {
     /// insert wrote, such as a job that `nack` requeued. Steady-state claims
     /// therefore skip the tombstones left by previously claimed pending
     /// entries. The first claim after an open scans from the front of the
-    /// queue's prefix, unless [`Self::close`] persisted the bound. When a scan
-    /// ends without a key, the queue is marked empty in memory, and later
-    /// claims return `None` without a scan until the next pending insert.
+    /// queue's prefix. When a scan ends without a key, the queue is marked
+    /// empty in memory, and later claims return `None` without a scan until the
+    /// next pending insert.
     #[instrument(skip(self), fields(queue))]
     pub async fn claim(&self, queue: &str, lease_duration: Duration) -> Result<Option<Claim>> {
         Ok(self.claim_batch(queue, 1, lease_duration).await?.pop())
@@ -1194,17 +1192,13 @@ impl Queue {
 
     /// Shut down the background tasks, end the committer, which drops each
     /// transaction that is waiting for it, apply the durable effects of each
-    /// commit, persist each queue's claim-scan state, then close the underlying
-    /// database. The call waits without a bound for the store to reply. A close
-    /// that its caller drops ends as a drop of the queue does.
+    /// commit, then close the underlying database. The call waits without a
+    /// bound for the store to reply. A close that its caller drops ends as a
+    /// drop of the queue does.
     ///
-    /// The persisted state lets the next open resume claims at the recorded
-    /// bound without a scan of the tombstone band left by previously claimed
-    /// jobs. It is written best-effort: a failed write is logged, the database
-    /// still closes and the next open scans from the front of the prefix. With
-    /// [`OpenOptions::liveness_heartbeat`] set, a final beat marked closed is
-    /// committed best-effort as well, so readers can distinguish this close
-    /// from a writer that stopped committing beats.
+    /// With [`OpenOptions::liveness_heartbeat`] set, a final beat marked closed
+    /// is committed best-effort, so readers can distinguish this close from a
+    /// writer that stopped committing beats.
     pub async fn close(self) -> Result<()> {
         let Queue {
             core,
@@ -1241,9 +1235,6 @@ impl Queue {
             && let Some(task) = heartbeat.stop().await
         {
             task.write_closing_beat().await;
-        }
-        if let Err(e) = crate::claim_cursor::persist_cursor_state(&core).await {
-            warn!("persisting the claim-scan state failed: {e}");
         }
         let closed = core.db.close().await;
         close_watcher.stop().await;

@@ -2,15 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use slatedb::IsolationLevel;
 use tokio::sync::Notify;
-use tracing::warn;
 
-use crate::codec::encode;
 use crate::committer::AtCommit;
-use crate::error::Result;
-use crate::keys::{KeyTag, QueueName, cursor_key, parse_cursor_key, tag_prefix};
-use crate::queue_core::QueueCore;
+use crate::keys::QueueName;
 
 /// Upper bound on wakeups issued for one batch of inserts. Beyond the cap,
 /// woken workers drain the backlog by looping on claim, and
@@ -36,16 +31,15 @@ const MAX_INSERT_WAKEUPS: usize = 64;
 /// re-scans the tombstone band from the front, which grows with every job
 /// claimed after the last compaction.
 ///
-/// The bound and emptiness marker persist across a clean close
-/// ([`Self::export`] / [`Self::restore`]). After a crash the first claim falls
-/// back to a prefix scan and re-warms the state naturally.
+/// The state lives in the process only. After each open the first claim of a
+/// queue scans its pending prefix from the front and sets the bound.
 #[derive(Default)]
 pub(crate) struct ClaimCursor {
     inner: Arc<Mutex<HashMap<QueueName, QueueClaimState>>>,
 }
 
 /// Where the next claim scan starts.
-#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct ScanFrom {
     pub(crate) key: Bytes,
     /// `true` when `key` itself can be live (it was inserted at or before the
@@ -93,15 +87,6 @@ impl QueueClaimState {
 pub(crate) struct ClaimScanStart {
     pub(crate) scan_from: Option<ScanFrom>,
     pub(crate) epoch: u64,
-    pub(crate) known_empty: bool,
-}
-
-/// One queue's persistable claim-scan state: the scan bound and whether a full
-/// scan ended without a live key. Exported at clean close, stored as the record
-/// at the queue's [`cursor_key`] and restored at the next open.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct CursorState {
-    pub(crate) scan_from: Option<ScanFrom>,
     pub(crate) known_empty: bool,
 }
 
@@ -251,42 +236,6 @@ impl ClaimCursor {
         }
     }
 
-    /// Export every queue's persistable state. Queues with neither a bound nor
-    /// recorded emptiness are omitted, and their next claim falls back to the
-    /// front prefix scan regardless.
-    pub(crate) fn export(&self) -> Vec<(QueueName, CursorState)> {
-        let map = self.inner.lock().unwrap();
-        map.iter()
-            .filter_map(|(queue, s)| {
-                let known_empty = s.known_empty();
-                if s.scan_from.is_none() && !known_empty {
-                    return None;
-                }
-                Some((
-                    queue.clone(),
-                    CursorState {
-                        scan_from: s.scan_from.clone(),
-                        known_empty,
-                    },
-                ))
-            })
-            .collect()
-    }
-
-    /// Restore one queue's state from a record persisted at the previous clean
-    /// close. Must be called before the queue accepts calls: the persisted
-    /// state is valid because nothing mutates the store while it is closed, and
-    /// any insert after this call updates the restored state through the normal
-    /// paths.
-    pub(crate) fn restore(&self, queue: &QueueName, state: CursorState) {
-        let mut map = self.inner.lock().unwrap();
-        let s = map.entry(queue.clone()).or_default();
-        s.scan_from = state.scan_from;
-        if state.known_empty {
-            s.empty_as_of = Some(s.epoch);
-        }
-    }
-
     /// The queue-scoped wakeup that [`Self::note_pending_inserts`] notifies,
     /// one `notify_one` per recorded insert. `notify_one` leaves a permit when
     /// no task is waiting, so a waiter that subscribes after an insert still
@@ -316,78 +265,6 @@ impl ClaimCursor {
             .claim_lock
             .clone()
     }
-}
-
-/// Write each queue's claim-scan state at its cursor key. Only a clean
-/// [`Queue::close`](crate::Queue::close) writes the records, and the next open
-/// deletes them before it accepts any call, so a record is never observed after
-/// the state it describes changes. Runs after the background tasks stop.
-/// `close` consumes the handle, so the exported state does not change between
-/// the export and the database closing.
-pub(crate) async fn persist_cursor_state(core: &QueueCore) -> Result<()> {
-    let states = core.claim_cursor.export();
-    if states.is_empty() {
-        return Ok(());
-    }
-    let txn = core.db.begin(IsolationLevel::Snapshot)?;
-    for (queue, state) in states {
-        txn.put(cursor_key(&queue), encode(&state))?;
-    }
-    txn.commit().await?;
-    Ok(())
-}
-
-/// Restore the claim cursor from cursor records persisted by the previous clean
-/// close, then delete them before the queue accepts any call. A record is valid
-/// only as of the close that wrote it: once inserts resume, the live bound can
-/// move before the persisted one. The delete does not await WAL durability.
-/// Every insert after it follows it in the WAL, so a flush that makes an insert
-/// durable makes the delete durable, and a flush lost in a crash loses the
-/// inserts with the delete. A record that persists across a crash therefore
-/// describes a store without inserts after the close that wrote it, and the
-/// next open restores it again.
-///
-/// A record that does not decode, or whose key does not identify a queue, is
-/// deleted with a warning and does not restore any state. A scan from the front
-/// of the prefix is always correct, and the loss of the record adds exactly one
-/// such scan at the next open.
-pub(crate) async fn restore_cursor_state(core: &QueueCore) -> Result<()> {
-    let txn = core.db.begin(IsolationLevel::Snapshot)?;
-    let mut records = Vec::new();
-    {
-        let mut iter = txn.scan_prefix(tag_prefix(KeyTag::Cursor), ..).await?;
-        while let Some(kv) = iter.next().await? {
-            let Some(queue) = parse_cursor_key(&kv.key) else {
-                warn!(
-                    key = %String::from_utf8_lossy(&kv.key),
-                    "claim-scan key does not name a queue and is deleted"
-                );
-                records.push((kv.key, None));
-                continue;
-            };
-            match rmp_serde::from_slice::<CursorState>(&kv.value) {
-                Ok(state) => records.push((kv.key, Some((queue, state)))),
-                Err(err) => {
-                    warn!(
-                        key = %String::from_utf8_lossy(&kv.key),
-                        "claim-scan record failed to decode and is deleted: {err}"
-                    );
-                    records.push((kv.key, None));
-                }
-            }
-        }
-    }
-    if records.is_empty() {
-        return Ok(());
-    }
-    for (key, record) in records {
-        if let Some((queue, state)) = record {
-            core.claim_cursor.restore(&queue, state);
-        }
-        txn.delete(&key)?;
-    }
-    txn.commit().await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -716,70 +593,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_sets_bound_and_emptiness() {
-        let state = ClaimCursor::new();
-        state.restore(
-            &qn("q"),
-            CursorState {
-                scan_from: scan_from(b"pending:q:00000000:job-5", false),
-                known_empty: true,
-            },
-        );
-
-        let scan = state.begin_claim("q");
-        assert_eq!(
-            scan.scan_from,
-            scan_from(b"pending:q:00000000:job-5", false)
-        );
-        assert!(scan.known_empty);
-    }
-
-    #[test]
-    fn restored_emptiness_is_revoked_by_an_insert() {
-        let state = ClaimCursor::new();
-        state.restore(
-            &qn("q"),
-            CursorState {
-                scan_from: None,
-                known_empty: true,
-            },
-        );
-
-        state.note_pending_inserts(
-            &AtCommit::for_test(),
-            &qn("q"),
-            b"pending:q:00000000:job-1",
-            1,
-        );
-        let scan = state.begin_claim("q");
-        assert!(!scan.known_empty);
-        assert_eq!(scan.scan_from, scan_from(b"pending:q:00000000:job-1", true));
-    }
-
-    #[test]
-    fn export_skips_queues_without_persistable_state() {
-        let state = ClaimCursor::new();
-        let scan = state.begin_claim("q1");
-        state.advance(
-            &AtCommit::for_test(),
-            &qn("q1"),
-            Bytes::from_static(b"pending:q1:00000000:job-1"),
-            &scan,
-        );
-        let _ = state.wakeup_for("q2");
-
-        let mut exported = state.export();
-        assert_eq!(exported.len(), 1);
-        let (queue, cursor) = exported.pop().unwrap();
-        assert_eq!(queue, "q1");
-        assert_eq!(
-            cursor.scan_from,
-            scan_from(b"pending:q1:00000000:job-1", false),
-        );
-        assert!(!cursor.known_empty);
-    }
-
-    #[test]
     fn advance_is_dropped_when_the_bound_moved_during_the_claim() {
         let state = ClaimCursor::new();
         let scan = state.begin_claim("q");
@@ -1039,7 +852,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_clean_close_persists_the_cursor_bound() {
+    async fn a_clean_reopen_scans_each_queue_from_the_front() {
         let store = make_store();
         let lease = Duration::from_secs(5);
         let q = Queue::open(store.clone(), "test").await.unwrap();
@@ -1047,181 +860,16 @@ mod tests {
         q.enqueue("work", b"second".to_vec()).await.unwrap();
         let first = q.claim("work", lease).await.unwrap().unwrap();
         q.ack(&first).await.unwrap();
-        assert!(
-            q.core
-                .db
-                .get(cursor_key(&qn("work")))
-                .await
-                .unwrap()
-                .is_none(),
-            "the run does not write a cursor record before the close",
-        );
-        q.close().await.unwrap();
-
-        let q = Queue::open(store, "test").await.unwrap();
-        let scan = q.core.claim_cursor.begin_claim("work");
-        assert!(scan.scan_from.is_some());
-        assert!(!scan.known_empty);
-        assert!(
-            q.core
-                .db
-                .get(cursor_key(&qn("work")))
-                .await
-                .unwrap()
-                .is_none(),
-            "the cursor record is consumed at open",
-        );
-
-        let second = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(second.payload, inline(b"second"));
-        q.ack(&second).await.unwrap();
-        q.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cursor_emptiness_persists_across_a_clean_close() {
-        let store = make_store();
-        let lease = Duration::from_secs(5);
-        let q = Queue::open(store.clone(), "test").await.unwrap();
-        q.enqueue("work", b"only".to_vec()).await.unwrap();
-        let job = q.claim("work", lease).await.unwrap().unwrap();
-        q.ack(&job).await.unwrap();
-        assert!(q.claim("work", lease).await.unwrap().is_none());
-        q.close().await.unwrap();
-
-        let q = Queue::open(store, "test").await.unwrap();
-        assert!(q.core.claim_cursor.begin_claim("work").known_empty);
-
-        q.enqueue("work", b"revives".to_vec()).await.unwrap();
-        let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, inline(b"revives"));
-        q.ack(&job).await.unwrap();
-        q.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn restored_bound_moves_back_for_an_insert_behind_it() {
-        let store = make_store();
-        let lease = Duration::from_secs(5);
-        let q = Queue::open(store.clone(), "test").await.unwrap();
-        q.enqueue("work", b"normal-1".to_vec()).await.unwrap();
-        q.enqueue("work", b"normal-2".to_vec()).await.unwrap();
-        let job = q.claim("work", lease).await.unwrap().unwrap();
-        q.ack(&job).await.unwrap();
-        q.close().await.unwrap();
-
-        // A high-priority job sorts before the restored bound, which sits in
-        // the normal-priority band.
-        let q = Queue::open(store, "test").await.unwrap();
-        q.enqueue_with(
-            "work",
-            b"urgent".to_vec(),
-            EnqueueOptions {
-                priority: Some(PRIORITY_HIGH),
-                ..EnqueueOptions::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, inline(b"urgent"));
-        q.ack(&job).await.unwrap();
-        q.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_undecodable_cursor_record_is_deleted_at_open() {
-        let store = make_store();
-        let lease = Duration::from_secs(5);
-        let q = Queue::open(store.clone(), "test").await.unwrap();
-        q.enqueue("work", b"only".to_vec()).await.unwrap();
-        // There is no exportable state for the queue, so the close does not
-        // overwrite the record.
-        q.core
-            .db
-            .put(cursor_key(&qn("work")), b"not a cursor record")
-            .await
-            .unwrap();
+        assert!(q.core.claim_cursor.begin_claim("work").scan_from.is_some());
         q.close().await.unwrap();
 
         let q = Queue::open(store, "test").await.unwrap();
         let scan = q.core.claim_cursor.begin_claim("work");
         assert!(scan.scan_from.is_none());
         assert!(!scan.known_empty);
-        assert!(
-            q.core
-                .db
-                .get(cursor_key(&qn("work")))
-                .await
-                .unwrap()
-                .is_none(),
-            "the undecodable record is deleted",
-        );
-        let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, inline(b"only"));
-        q.ack(&job).await.unwrap();
-        q.close().await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_cursor_record_surviving_a_lost_flush_is_restored_at_the_next_open() {
-        let store = make_store();
-        let lease = Duration::from_secs(5);
-        let q = Queue::open(store.clone(), "test").await.unwrap();
-        q.enqueue("work", b"normal-1".to_vec()).await.unwrap();
-        q.enqueue("work", b"normal-2".to_vec()).await.unwrap();
-        let job = q.claim("work", lease).await.unwrap().unwrap();
-        q.ack(&job).await.unwrap();
-        q.close().await.unwrap();
-
-        // A flush interval longer than the test, so the open's delete of the
-        // record is durable only with a later awaited write. Closing without a
-        // flush discards it, the effect of a crash.
-        let opts = OpenOptions {
-            flush_interval: Some(Duration::from_secs(3600)),
-            ..OpenOptions::default()
-        };
-        let q = Queue::open_with_options(store.clone(), "test", opts)
-            .await
-            .unwrap();
-        q.core
-            .db
-            .close_with_options(slatedb::config::CloseOptions::default().with_flush_type(None))
-            .await
-            .unwrap();
-        drop(q);
-
-        let q = Queue::open(store, "test").await.unwrap();
-        assert!(
-            q.core.claim_cursor.begin_claim("work").scan_from.is_some(),
-            "the surviving record is restored",
-        );
-        assert!(
-            q.core
-                .db
-                .get(cursor_key(&qn("work")))
-                .await
-                .unwrap()
-                .is_none(),
-            "the cursor record is consumed at open",
-        );
-        q.enqueue_with(
-            "work",
-            b"urgent".to_vec(),
-            EnqueueOptions {
-                priority: Some(PRIORITY_HIGH),
-                ..EnqueueOptions::default()
-            },
-        )
-        .await
-        .unwrap();
-        let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, inline(b"urgent"));
-        q.ack(&job).await.unwrap();
-        let job = q.claim("work", lease).await.unwrap().unwrap();
-        assert_eq!(job.payload, inline(b"normal-2"));
-        q.ack(&job).await.unwrap();
+        let second = q.claim("work", lease).await.unwrap().unwrap();
+        assert_eq!(second.payload, inline(b"second"));
+        q.ack(&second).await.unwrap();
         q.close().await.unwrap();
     }
 }

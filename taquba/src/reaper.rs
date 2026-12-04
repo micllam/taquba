@@ -170,10 +170,6 @@ impl QueueCore {
     /// longer runs and is lost. The requeue itself does not consume an attempt.
     /// Attempts count claims, so `max_attempts` still bounds a crash-looping
     /// job.
-    ///
-    /// Runs after the claim cursor is restored, so the commit of each requeue
-    /// notes its pending key, which sorts before the restored clean-close
-    /// bound.
     pub(crate) async fn requeue_interrupted_claims(&self) -> Result<()> {
         let mut interrupted: Vec<ClaimKey> = Vec::new();
         let mut iter = self
@@ -1609,8 +1605,7 @@ mod tests {
         let history = q.view().attempt_history(&id).await.unwrap();
         assert_eq!(history.last().unwrap().outcome, AttemptOutcome::Interrupted);
 
-        // The requeued job is claimable at once: its pending insert is recorded
-        // against the restored clean-close bound. The next attempt is consumed
+        // The requeued job is claimable at once. The next attempt is consumed
         // by the re-claim.
         let reclaim = q
             .claim("work", Duration::from_secs(30))

@@ -59,18 +59,10 @@ condition is true again as soon as the insert commits. The next scan then
 re-reads the tombstones between the new key and the point the previous scan
 reached. The queue accepts that work to deliver the new job promptly.
 
-The bound is in-memory state. `Queue::close` writes it to the store as part of
-closing. A process that shut down cleanly stored its bound, and the next process
-resumes from it.
-
-After a crash there is no such record, and the first scan begins at the start of
-the prefix.
-
-A bound is valid only for the moment it was taken, because enqueues move it
-back. A scan from the start of the prefix cannot skip the jobs that arrived
-after a captured bound. The start is the one position that sorts before every
-live key. The first scan after a crash reads the tombstone band, and every scan
-after it resumes from the bound again.
+The bound is in-memory state, and each open starts without one. The first scan
+after an open begins at the start of the prefix, the one position that sorts
+before every live key. It reads the tombstone band, and every scan after it
+resumes from the bound again.
 
 Claiming runs under a per-queue lock. `ClaimCursor` contains the lock and the
 bound. The lock covers both the scan and the commit, so claims on one queue

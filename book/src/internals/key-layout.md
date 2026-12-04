@@ -8,7 +8,6 @@ All of the queue's state is in one store:
 
 - Job records, in five lifecycle key spaces.
 - The job index, the dedup index and the attempt histories.
-- The claim cursor.
 - Per-queue counters.
 - The writer heartbeat.
 - The inbox records, their expiry index and the failed reads of inbox entries.
@@ -76,7 +75,7 @@ internal key space.
 
 ## The key spaces
 
-Sixteen key spaces, all defined on `KeyTag`. The `Fields` column lists what
+Fifteen key spaces, all defined on `KeyTag`. The `Fields` column lists what
 follows the two-byte header.
 
 | Space | Byte | Fields | Value |
@@ -88,7 +87,6 @@ follows the two-byte header.
 | `Dead` | `0x05` | qlen, queue, id | job record |
 | `JobIndex` | `0x06` | id | the job's current primary key |
 | `Dedup` | `0x07` | qlen, queue, dedup key | the job's id |
-| `Cursor` | `0x08` | queue | that queue's `PersistedCursor` |
 | `Stats` | `0x09` | qlen, queue, metric name | counter, merge-appended |
 | `AttemptHistory` | `0x0A` | id | concatenated `JobAttempt` entries |
 | `Heartbeat` | `0x0B` | none, one key per store | the writer's last heartbeat |
@@ -155,10 +153,8 @@ id, and `Dead` by id.
 ([reaper.rs][reaper]) when the queue is opened. That read requeues every claim
 the previous process held, and so covers every queue.
 
-`Cursor` and `Stats` are read whole as well. The cursor records are read when
-the queue is opened (`restore_cursor_state`, [claim_cursor.rs][claim_cursor]),
-and the stats space by `list_queues`, which discovers queue names from it. A
-queue's own counters are point gets.
+`Stats` is read whole as well, by `list_queues`, which discovers queue names
+from it. A queue's own counters are point gets.
 
 `InboxFailure` is read whole at the end of each inbox pass that ends without an
 error (`clear_inbox_failures`, [inbox.rs][inbox]), which deletes every key. A
@@ -232,8 +228,7 @@ millisecond.
 
 A scan that parses a field from a key must find that field at a known offset.
 The `qlen` byte, the length of the queue name, appears wherever a field follows
-the name. `Cursor`, where the name is the last field, omits it. One worked
-layout of each:
+the name. One worked layout:
 
 ```text
 scheduled key, run_at 1768000000000, queue "email", id "01J9ZQ8XKF..."
@@ -242,21 +237,13 @@ scheduled key, run_at 1768000000000, queue "email", id "01J9ZQ8XKF..."
 ──────┼──────┼─────────────────────────┼──────┼───────────┼───────────────
  tag  │ ver  │ run_at, u64 BE          │ qlen │ queue     │ id, to the end
    1  │   1  │            8            │   1  │   qlen    │      rest
-
-cursor key, queue "email"
-
- 0x08 │ 0x01 │ e m a i l
-──────┼──────┼───────────────────
- tag  │ ver  │ queue, to the end
-   1  │   1  │       rest
 ```
 
-The queue name follows its length in the first, so it ends at a known offset.
-The length also separates queue names with a shared prefix, so
-`pending_prefix("a")` excludes the keys of queue `ab`. The cursor key is read by
-exact key, so it needs neither. The one-byte length bounds a name at 255 bytes.
-That bound is the type `QueueName` ([keys.rs][keys]), which also limits a name
-to `[A-Za-z0-9._-]` with a letter or a digit first. Its constructor rejects any
+The queue name follows its length, so it ends at a known offset. The length also
+separates queue names with a shared prefix, so `pending_prefix("a")` excludes
+the keys of queue `ab`. The one-byte length bounds a name at 255 bytes. That
+bound is the type `QueueName` ([keys.rs][keys]), which also limits a name to
+`[A-Za-z0-9._-]` with a letter or a digit first. Its constructor rejects any
 other name, and it is the parameter type of every key builder and the type of
 `JobRecord::queue`, so no key is built over a name outside the form.
 
@@ -283,4 +270,3 @@ such a row and the stats read drops it.
 [reaper]: https://github.com/micllam/taquba/blob/master/taquba/src/reaper.rs
 [scheduler]: https://github.com/micllam/taquba/blob/master/taquba/src/scheduler.rs
 [view]: https://github.com/micllam/taquba/blob/master/taquba/src/view.rs
-[claim_cursor]: https://github.com/micllam/taquba/blob/master/taquba/src/claim_cursor.rs

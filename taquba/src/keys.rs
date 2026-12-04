@@ -183,8 +183,6 @@ pub(crate) enum KeyTag {
     JobIndex = 0x06,
     /// `[tag, ver, qlen, queue, dedup key bytes]`
     Dedup = 0x07,
-    /// `[tag, ver, queue]`
-    Cursor = 0x08,
     /// `[tag, ver, qlen, queue, metric name]`
     Stats = 0x09,
     /// `[tag, ver, id]`. The value is the job's attempt history, a
@@ -233,7 +231,6 @@ impl KeyTag {
             0x05 => KeyTag::Dead,
             0x06 => KeyTag::JobIndex,
             0x07 => KeyTag::Dedup,
-            0x08 => KeyTag::Cursor,
             0x09 => KeyTag::Stats,
             0x0A => KeyTag::AttemptHistory,
             0x0B => KeyTag::Heartbeat,
@@ -257,7 +254,6 @@ impl KeyTag {
             KeyTag::Dead => Some(JobStatus::Dead),
             KeyTag::JobIndex
             | KeyTag::Dedup
-            | KeyTag::Cursor
             | KeyTag::Stats
             | KeyTag::AttemptHistory
             | KeyTag::Heartbeat
@@ -378,13 +374,6 @@ pub(crate) fn dedup_index_key(queue: &QueueName, key: &str) -> Vec<u8> {
     k
 }
 
-pub(crate) fn cursor_key(queue: &QueueName) -> Vec<u8> {
-    let mut k = Vec::with_capacity(2 + queue.len());
-    k.extend_from_slice(&header(KeyTag::Cursor));
-    k.extend_from_slice(queue.as_bytes());
-    k
-}
-
 pub(crate) fn heartbeat_key() -> Vec<u8> {
     header(KeyTag::Heartbeat).to_vec()
 }
@@ -449,13 +438,6 @@ pub(crate) fn parse_key_timestamp(key: &[u8], tag: KeyTag) -> Option<u64> {
     let rest = key.strip_prefix(header(tag).as_slice())?;
     let ts: [u8; 8] = rest.get(..8)?.try_into().ok()?;
     Some(u64::from_be_bytes(ts))
-}
-
-/// Parse the queue name from a cursor key. Returns `None` when the key is not a
-/// current-version cursor key or is malformed.
-pub(crate) fn parse_cursor_key(key: &[u8]) -> Option<QueueName> {
-    let rest = key.strip_prefix(header(KeyTag::Cursor).as_slice())?;
-    QueueName::new(std::str::from_utf8(rest).ok()?).ok()
 }
 
 /// Parse `(queue, metric)` from a stats key. Returns `None` when the key is not
@@ -579,15 +561,6 @@ mod tests {
     }
 
     #[test]
-    fn cursor_key_round_trips_the_queue() {
-        assert_eq!(
-            parse_cursor_key(&cursor_key(&qn("email"))),
-            Some(qn("email"))
-        );
-        assert_eq!(parse_cursor_key(&stats_key(&qn("email"), "pending")), None);
-    }
-
-    #[test]
     fn stats_key_round_trips_queue_and_metric() {
         let key = stats_key(&qn("email"), "pending");
         assert_eq!(
@@ -632,7 +605,6 @@ mod tests {
             job_index_key("id"),
             attempt_history_key("id"),
             dedup_index_key(&qn("q"), "id"),
-            cursor_key(&qn("q")),
             stats_key(&qn("q"), "m"),
             heartbeat_key(),
             inbox_record_key(&qn("q"), "id"),

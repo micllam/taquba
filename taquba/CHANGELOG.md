@@ -70,6 +70,10 @@ and this project adheres to
   expiry and of a cancel through the inbox once the transition is durable, up to
   one `OpenOptions::flush_interval` later than in 0.17.0. A caller that bounds
   the wait with a timeout must now allow for that interval.
+- The `Cursor` key space is removed, and the first claim of each queue after an
+  open scans its pending prefix from the front, as after a crash. A caller that
+  bounds the first claim after a restart with a timeout must now allow for a
+  scan of the jobs claimed after the last compaction.
 
 ### Removed
 
