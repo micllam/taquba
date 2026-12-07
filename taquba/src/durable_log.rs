@@ -200,15 +200,6 @@ fn resolve_unknown(entry: LogEntry, reason: CloseReason) {
     let _ = entry.flush.send(Err(error.into()));
 }
 
-/// Fails the log when the durable task ends, also when its runtime drops it.
-struct FailAtEnd(Arc<DurableLog>);
-
-impl Drop for FailAtEnd {
-    fn drop(&mut self) {
-        self.0.fail(CloseReason::Clean);
-    }
-}
-
 /// The handles of the durable task.
 pub(crate) struct DurableTask {
     pub(crate) db: Arc<Db>,
@@ -241,17 +232,19 @@ impl DurableTask {
     /// Apply each entry of the log once the durable sequence number of the
     /// store reaches it, and resolve the other entries as unknown at a close
     /// reason. Ends at `shutdown` at once, and after a last pass and its
-    /// deletes once [`DurableLog::drain`] is called.
+    /// deletes once [`DurableLog::drain`] is called. The log fails at the end.
     pub(crate) async fn run(self, shutdown: Shutdown) {
         let (db, log) = (self.db.clone(), self.log.clone());
-        let _ended = FailAtEnd(log.clone());
         let status = db.subscribe();
         let ended = AssertUnwindSafe(self.apply_entries(status, shutdown)).catch_unwind();
-        if let Err(panic) = ended.await {
-            let panic = crate::committer::message(&*panic);
-            error!("the durable task panicked: {panic}");
-            log.fail(CloseReason::Panic);
-            crate::queue_core::end_after_panic(&db).await;
+        match ended.await {
+            Ok(()) => log.fail(CloseReason::Clean),
+            Err(panic) => {
+                let panic = crate::committer::message(&*panic);
+                error!("the durable task panicked: {panic}");
+                log.fail(CloseReason::Panic);
+                crate::queue_core::end_after_panic(&db).await;
+            }
         }
     }
 

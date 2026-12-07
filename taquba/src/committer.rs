@@ -124,8 +124,8 @@ impl Committer {
         }
         match outcome.await {
             Ok(outcome) => outcome,
-            // The committer ended with the queue or with its runtime, during
-            // the commit or before it.
+            // The committer ended with the queue, during the commit or before
+            // it.
             Err(_) => Ok(Commit::Unknown(ended(CloseReason::Clean))),
         }
     }

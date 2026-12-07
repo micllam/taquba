@@ -179,6 +179,14 @@ impl Default for ReaderOptions {
 /// must expect that error. A path with an unreadable manifest fails with
 /// [`Error::Storage`].
 ///
+/// The reader runs its tasks on the Tokio runtime of its open. It is a logic
+/// error to call this reader during or after a shutdown of that runtime. The
+/// behaviour of such a call is not specified, but it stays within this reader
+/// and is not undefined behaviour: the call can return an error or a stale
+/// result, panic or never return. [`QueueReader::close`] then cannot release
+/// the managed checkpoint, which stays until its
+/// [`ReaderOptions::checkpoint_lifetime`] expires.
+///
 /// # Observable outcomes
 ///
 /// The queue's own records are swept by retention, so a consumer keeps its

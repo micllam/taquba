@@ -183,9 +183,11 @@ pub(crate) fn backoff_delay(attempts: u32, base: Duration, max: Duration) -> Dur
 /// then call [`Queue::close`] to flush state and shut down background tasks
 /// cleanly.
 ///
-/// The queue runs its tasks on the Tokio runtime of the open, so that runtime
-/// must run until the close. After a shutdown of the runtime, each call fails
-/// and [`Queue::close`] panics in SlateDB.
+/// The queue runs its tasks on the Tokio runtime of the open. It is a logic
+/// error to call the queue during or after a shutdown of that runtime. The
+/// behaviour of such a call is not specified, but it stays within this queue
+/// and is not undefined behaviour: the call can return an error, panic or never
+/// return. The store is left as after a crash, and the next open recovers it.
 ///
 /// An open re-queues every job that a previous process left claimed. Crash
 /// recovery therefore happens at open, and lease expiry detects a delivery that

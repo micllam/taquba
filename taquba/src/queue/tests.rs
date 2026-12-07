@@ -2265,38 +2265,3 @@ async fn an_awaited_commit_of_a_background_task_fails_after_a_queue_drop() {
     assert!(ended.expect("the commit returns").unwrap().is_err());
     assert_eq!(weak.strong_count(), 0);
 }
-
-#[test]
-fn an_awaited_write_fails_after_the_runtime_of_the_open_shuts_down() {
-    let open = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let (faults, store) = gated_store();
-    let q = Arc::new(open.block_on(Queue::open(store, "test")).unwrap());
-
-    let caller = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    faults.wal_put_gate.hold_next();
-    let mut enqueue = caller.spawn({
-        let q = q.clone();
-        async move { q.enqueue("work", b"p".to_vec()).await }
-    });
-    caller.block_on(faults.wal_put_gate.reached());
-    open.shutdown_background();
-    faults.wal_put_gate.release();
-
-    caller.block_on(async {
-        let bound = Duration::from_secs(5);
-        let ended = tokio::time::timeout(bound, &mut enqueue).await;
-        assert!(ended.expect("the enqueue returns").unwrap().is_err());
-        // The close panics in SlateDB, as the doc of `Queue` states.
-        let q = Arc::into_inner(q).unwrap();
-        let closed = tokio::time::timeout(bound, tokio::spawn(q.close())).await;
-        assert!(closed.expect("the close ends").is_err_and(|e| e.is_panic()));
-    });
-}
