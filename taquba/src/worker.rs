@@ -270,14 +270,14 @@ where
             None => {
                 // Empty queue: wait for new work, the poll timeout or shutdown.
                 // This is the only point where shutdown can interrupt the loop.
-                // A closed store fails the next claim.
+                // The wait returns at the end of the queue, and the next claim
+                // fails.
                 tokio::select! {
                     biased;
                     _ = &mut shutdown => {
                         debug!(queue = queue, "worker shutdown requested");
                         return Ok(());
                     }
-                    _ = queue_handle.store_closed() => {}
                     _ = queue_handle.wait_for_jobs_on(queue, poll_interval) => {}
                 }
             }
@@ -359,7 +359,6 @@ where
             tokio::select! {
                 biased;
                 _ = &mut shutdown => break 'main,
-                _ = queue_handle.store_closed() => {}
                 _ = queue_handle.wait_for_jobs_on(queue, poll_interval) => {}
             }
             continue;

@@ -149,6 +149,9 @@ and this project adheres to
   record as well. In 0.17.0 the read was outside the timeout.
 - `Queue::wait_for_completion` fails when the store closes, such as at a fence
   by a second writer. In 0.17.0 it waited without a bound.
+- `Queue::wait_for_jobs_on` returns at the end of the queue, including a fence,
+  and `Queue::claim_with_wait` fails then. In 0.17.0 each of them waited for the
+  whole `max_wait`.
 
 ## [0.17.0] - 2026-11-06
 

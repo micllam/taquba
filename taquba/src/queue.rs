@@ -641,7 +641,8 @@ impl Queue {
     /// single job arrives. To wait on several queues at once, `select!` over
     /// one call per queue. Returning does not guarantee a job is still
     /// available, because another worker can claim it first. Follow up with a
-    /// claim call, and wait again if it returns `None`.
+    /// claim call, and wait again if it returns `None`. The wait also returns
+    /// at the end of the queue, after which the claim fails.
     pub async fn wait_for_jobs_on(&self, queue: &str, max_wait: Duration) {
         let wakeup = self.core.claim_cursor.wakeup_for(queue);
         let notified = wakeup.notified();
@@ -650,7 +651,10 @@ impl Queue {
         // waiter subscribed, so the wait returns immediately and does not sleep
         // past an already-available job.
         notified.as_mut().enable();
-        let _ = tokio::time::timeout(max_wait, notified).await;
+        tokio::select! {
+            _ = tokio::time::timeout(max_wait, notified) => {}
+            _ = self.core.closed.cancelled() => {}
+        }
     }
 
     /// Claim the next pending job, waiting up to `max_wait` for one to appear.
@@ -662,7 +666,9 @@ impl Queue {
     /// waiting out the poll interval. Wakeups are queue-scoped and delivered to
     /// one waiter per inserted job, so a pool of waiting workers does not
     /// contend on the claim path when a single job arrives. Only when nothing
-    /// is available within `max_wait` does the call return `None`.
+    /// is available within `max_wait` does the call return `None`. The call
+    /// fails at the end of the queue, such as a fence, without a wait for the
+    /// rest of `max_wait`.
     ///
     /// The `lease_duration` controls how long the resulting claim is held.
     pub async fn claim_with_wait(

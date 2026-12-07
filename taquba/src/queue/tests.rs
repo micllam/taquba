@@ -74,6 +74,24 @@ async fn a_claim_on_a_fenced_empty_queue_fails() {
     second.close().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_claim_with_wait_on_an_empty_queue_fails_at_a_fence() {
+    let store = make_store();
+    let first = Arc::new(Queue::open(store.clone(), "test").await.unwrap());
+    let lease = Duration::from_secs(30);
+    let waiting = tokio::spawn({
+        let first = first.clone();
+        async move { first.claim_with_wait("work", lease, Duration::MAX).await }
+    });
+
+    let second = Queue::open(store, "test").await.unwrap();
+    first.store_closed().await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    let ended = ended.expect("the wait returns").unwrap();
+    assert!(matches!(ended, Err(Error::QueueEnded)), "{ended:?}");
+    second.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_open_that_a_concurrent_open_fences_reports_the_end_of_the_queue() {
     let faults = FaultStore::wrap();
