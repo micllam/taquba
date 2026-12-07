@@ -174,11 +174,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// synthetic service-unavailable error while the corresponding flag is set. A
 /// read fails only at a path that ends with the suffix of
 /// [`Self::fail_reads_ending`], and a list is held only after
-/// [`Self::hold_next_list`].
+/// [`Self::hold_next_list`]. A put of a WAL object fails with an error that
+/// SlateDB does not retry while [`Self::reject_wal_puts`] is set.
 #[derive(Debug)]
 pub(crate) struct FaultStore {
     inner: Arc<dyn ObjectStore>,
     fail_puts: AtomicBool,
+    reject_wal_puts: AtomicBool,
     fail_deletes: AtomicBool,
     fail_reads: std::sync::Mutex<Option<String>>,
     /// Puts permitted before every later put fails. `usize::MAX` disables the
@@ -235,6 +237,7 @@ impl FaultStore {
         Arc::new(Self {
             inner,
             fail_puts: AtomicBool::new(false),
+            reject_wal_puts: AtomicBool::new(false),
             fail_deletes: AtomicBool::new(false),
             fail_reads: std::sync::Mutex::new(None),
             puts_before_failure: AtomicUsize::new(usize::MAX),
@@ -268,6 +271,10 @@ impl FaultStore {
 
     pub(crate) fn fail_puts(&self, fail: bool) {
         self.fail_puts.store(fail, Ordering::SeqCst);
+    }
+
+    pub(crate) fn reject_wal_puts(&self, reject: bool) {
+        self.reject_wal_puts.store(reject, Ordering::SeqCst);
     }
 
     pub(crate) fn fail_deletes(&self, fail: bool) {
@@ -328,6 +335,11 @@ impl ObjectStore for FaultStore {
         // A held put fails at its release when the puts fail by then.
         if location.as_ref().contains("/wal/") {
             self.wal_put_gate.pass().await;
+            if self.reject_wal_puts.load(Ordering::SeqCst) {
+                return Err(StoreError::NotSupported {
+                    source: "synthetic rejection of a WAL put".into(),
+                });
+            }
         }
         if self.put_fails() {
             return Err(Self::synthetic_503());

@@ -400,7 +400,7 @@ pub(crate) struct Flush(Option<oneshot::Receiver<Resolution>>);
 impl Flush {
     /// Wait until the writes are durable, and return the proof. The durable
     /// task has applied the durable effects of the commit by then. Fails with
-    /// the store's error when the store closes first, including a fence by a
+    /// the end of the queue when the queue ends first, including a fence by a
     /// second writer. The commit can still be durable after that error.
     pub(crate) async fn wait(self) -> Result<Durable> {
         let Some(resolution) = self.0 else {
@@ -409,11 +409,7 @@ impl Flush {
         match resolution.await {
             Ok(resolution) => resolution,
             // The durable task ended with the queue.
-            Err(_) => Err(slatedb::Error::closed(
-                "the queue ended before the commit was durable".to_string(),
-                slatedb::CloseReason::Clean,
-            )
-            .into()),
+            Err(_) => Err(Error::QueueEnded),
         }
     }
 }
@@ -1018,7 +1014,7 @@ mod tests {
             async move { db.close().await }
         });
         let enqueued = enqueue.await.unwrap();
-        assert!(matches!(enqueued, Err(Error::Storage(_))), "{enqueued:?}");
+        assert!(matches!(enqueued, Err(Error::QueueEnded)), "{enqueued:?}");
         faults.wal_put_gate.release();
         close.await.unwrap().unwrap();
         drop(q);

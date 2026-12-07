@@ -39,7 +39,8 @@ async fn a_fence_ends_the_background_tasks() {
         .unwrap();
 
     let second = Queue::open(store, "test").await.unwrap();
-    assert!(first.enqueue("work", b"late".to_vec()).await.is_err());
+    let late = first.enqueue("work", b"late".to_vec()).await;
+    assert!(matches!(late, Err(Error::QueueEnded)), "{late:?}");
     first.store_closed().await;
     // Paused time advances only once every task is idle, so a task that ends at
     // the close has ended when the sleep ends.
@@ -65,10 +66,47 @@ async fn a_claim_on_a_fenced_empty_queue_fails() {
     );
 
     let second = Queue::open(store, "test").await.unwrap();
-    assert!(first.enqueue("other", b"late".to_vec()).await.is_err());
+    let late = first.enqueue("other", b"late".to_vec()).await;
+    assert!(matches!(late, Err(Error::QueueEnded)), "{late:?}");
     first.store_closed().await;
-    assert!(first.claim("work", Duration::from_secs(30)).await.is_err());
+    let claimed = first.claim("work", Duration::from_secs(30)).await;
+    assert!(matches!(claimed, Err(Error::QueueEnded)), "{claimed:?}");
     second.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_open_that_a_concurrent_open_fences_reports_the_end_of_the_queue() {
+    let faults = FaultStore::wrap();
+    // The gate stops the WAL write of the first open until the second open has
+    // fenced it.
+    faults.wal_put_gate.hold_next();
+    let first = tokio::spawn({
+        let faults = faults.clone();
+        async move { Queue::open(faults, "test").await }
+    });
+    faults.wal_put_gate.reached().await;
+    let second = Queue::open(faults.clone(), "test").await.unwrap();
+    faults.wal_put_gate.release();
+    let first = first.await.unwrap().err();
+    assert!(matches!(first, Some(Error::QueueEnded)), "{first:?}");
+    second.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failure_of_the_store_reports_the_end_to_a_flush_and_a_claim() {
+    let faults = FaultStore::wrap();
+    let q = Queue::open(faults.clone(), "test").await.unwrap();
+    q.enqueue("work", b"p".to_vec()).await.unwrap();
+
+    faults.reject_wal_puts(true);
+    let flushed = q.enqueue("work", b"q".to_vec()).await;
+    assert!(matches!(flushed, Err(Error::QueueEnded)), "{flushed:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(5), q.store_closed()).await;
+    ended.expect("the queue ends at the failure");
+    let late = q.enqueue("work", b"r".to_vec()).await;
+    assert!(matches!(late, Err(Error::Storage(_))), "{late:?}");
+    let claimed = q.claim("work", Duration::from_secs(30)).await;
+    assert!(matches!(claimed, Err(Error::QueueEnded)), "{claimed:?}");
 }
 
 #[tokio::test]
@@ -1894,6 +1932,16 @@ async fn close_waits_for_a_write_whose_caller_dropped_it() {
 }
 
 #[tokio::test]
+async fn a_read_of_the_view_of_a_closed_queue_reports_the_end_of_the_queue() {
+    let q = Queue::open(make_store(), "test").await.unwrap();
+    let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
+    let view = q.view().clone();
+    q.close().await.unwrap();
+    let read = view.get_job(&id).await;
+    assert!(matches!(read, Err(Error::QueueEnded)), "{read:?}");
+}
+
+#[tokio::test]
 async fn a_write_dropped_before_the_committer_takes_it_leaves_no_record_and_no_object() {
     let store = make_store();
     let q = Queue::open_with_options(store.clone(), "test", offload_opts())
@@ -2180,7 +2228,7 @@ async fn a_wait_on_a_pending_job_fails_at_a_store_close() {
     q.core.db.close().await.unwrap();
     let waited = tokio::time::timeout(Duration::from_secs(5), wait).await;
     let waited = waited.expect("the wait returns").unwrap();
-    assert!(matches!(waited, Err(Error::Storage(_))), "{waited:?}");
+    assert!(matches!(waited, Err(Error::QueueEnded)), "{waited:?}");
     assert!(q.wait_for_completion(&id).await.is_err());
 }
 
@@ -2194,7 +2242,7 @@ async fn a_wait_on_a_pending_job_fails_at_a_panic_of_the_committer() {
     assert!(q.enqueue("work", b"q".to_vec()).await.is_err());
     let waited = tokio::time::timeout(Duration::from_secs(5), wait).await;
     let waited = waited.expect("the wait returns").unwrap();
-    assert!(matches!(waited, Err(Error::Storage(_))), "{waited:?}");
+    assert!(matches!(waited, Err(Error::QueueEnded)), "{waited:?}");
 }
 
 #[tokio::test]

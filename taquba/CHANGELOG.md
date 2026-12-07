@@ -26,6 +26,9 @@ and this project adheres to
   queue, which a requeue does not lower, so a change reports a dead-letter that
   `QueueStats::dead` hides. A struct literal of `QueueStats` must now add the
   field.
+- `Error::QueueEnded`: the error of each call on a queue that has ended at its
+  close, a fence by a second writer or a panic of one of its tasks. An
+  exhaustive match on `Error` must now add the variant.
 
 ### Changed
 
@@ -74,6 +77,16 @@ and this project adheres to
   open scans its pending prefix from the front, as after a crash. A caller that
   bounds the first claim after a restart with a timeout must now allow for a
   scan of the jobs claimed after the last compaction.
+- A call on a fenced `Queue`, on the view of a closed `Queue` or on a closed
+  `QueueReader`, and a `Queue::open` that a concurrent open fences, fail with
+  `Error::QueueEnded`, which `Error::is_permanent` reports as permanent, in
+  place of `Error::Storage`. A caller that retries such an error, or that
+  matches the close of the store in `Error::Storage`, must now handle
+  `Error::QueueEnded`.
+- A write awaiting its flush when the store fails, and `Queue::claim`,
+  `Queue::claim_batch` and `Queue::claim_with_wait` after that failure, report
+  `Error::QueueEnded` in place of the error of the failure in `Error::Storage`.
+  A caller that retries such an error must now handle `Error::QueueEnded`.
 
 ### Removed
 

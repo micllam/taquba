@@ -172,11 +172,7 @@ impl HeartbeatTask {
         while ticker.tick().await {
             if let Err(e) = self.beat(false).await {
                 crate::obs::heartbeat_failed();
-                error!(
-                    "liveness heartbeat commit failed: {e}; a fencing \
-                     error indicates another process has opened this \
-                     store as its writer"
-                );
+                error!("liveness heartbeat commit failed: {e}");
             }
         }
         debug!("liveness heartbeat stopped");

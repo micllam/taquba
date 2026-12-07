@@ -208,10 +208,11 @@ pub trait Worker: Send + Sync {
 /// bounds it. A killed process is recovered at the next open, where every
 /// claimed job is requeued immediately and its next claim consumes one attempt.
 ///
-/// Once the store closes for any reason, including a fence by a second writer,
-/// the loop drops the in-flight `process` future without a settlement and
-/// returns the store's error. The handler stops at its next await point.
-/// Blocking code and a task that the handler spawned continue to run.
+/// Once the store closes, including at a fence by a second writer, the loop
+/// drops the in-flight `process` future without a settlement and returns
+/// [`Error::QueueEnded`], or [`Error::Storage`] when the store fails during a
+/// claim. The handler stops at its next await point. Blocking code and a task
+/// that the handler spawned continue to run.
 ///
 /// `poll_interval` is the maximum time the loop will wait on an empty queue
 /// before re-checking. In-process inserts wake the loop immediately via the
@@ -301,7 +302,8 @@ where
 /// in-flight set to drain and then returns the error. Settlement failures and
 /// panics inside spawned tasks are logged but do not terminate the loop.
 /// [`run_worker`] describes a missing payload object, the job after a failure
-/// of the payload store, the [`Error::ClaimLost`] case and a closed store.
+/// of the payload store, the [`Error::ClaimLost`] case and the end of the
+/// queue.
 pub async fn run_worker_concurrent<W, F>(
     queue_handle: &Arc<Queue>,
     queue: &str,
@@ -517,6 +519,11 @@ async fn process_and_settle<W: Worker>(
             queue = queue,
             job_id = %job_id,
             "job lost its claim during processing; the redelivered attempt settles it"
+        ),
+        Err(Error::QueueEnded) => warn!(
+            queue = queue,
+            job_id = %job_id,
+            "the queue ended before the settlement; the next open requeues the job"
         ),
         Err(e) if e.is_permanent() => {
             warn!(queue = queue, job_id = %job_id, "settlement rejected: {e}");
@@ -1676,8 +1683,10 @@ mod tests {
         let second = Queue::open(store, "test").await.unwrap();
         // The handler ignores its token, and a write of the first queue reports
         // the fence.
-        assert!(first.enqueue("work", b"late".to_vec()).await.is_err());
-        assert!(run.await.is_err());
+        let late = first.enqueue("work", b"late".to_vec()).await;
+        assert!(matches!(late, Err(Error::QueueEnded)), "{late:?}");
+        let ended = run.await;
+        assert!(matches!(ended, Err(Error::QueueEnded)), "{ended:?}");
         second.close().await.unwrap();
     }
 
@@ -1704,9 +1713,10 @@ mod tests {
         }
 
         let second = Queue::open(store, "test").await.unwrap();
-        assert!(first.enqueue("work", b"late".to_vec()).await.is_err());
+        let late = first.enqueue("work", b"late".to_vec()).await;
+        assert!(matches!(late, Err(Error::QueueEnded)), "{late:?}");
         let ended = tokio::time::timeout(Duration::from_secs(60), run).await;
-        assert!(matches!(ended, Ok(Err(_))));
+        assert!(matches!(ended, Ok(Err(Error::QueueEnded))), "{ended:?}");
         second.close().await.unwrap();
     }
 
@@ -1782,7 +1792,7 @@ mod tests {
                         "the loop (concurrent: {concurrent}) returns after a panic of the {point}"
                     )
                 });
-                assert!(matches!(ended, Err(Error::Storage(_))), "{ended:?}");
+                assert!(matches!(ended, Err(Error::QueueEnded)), "{ended:?}");
             }
         }
     }

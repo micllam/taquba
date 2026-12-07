@@ -121,9 +121,9 @@ impl QueueCore {
         for lease in &due {
             match self.reap_job(lease).await {
                 Ok(()) => {}
-                // A storage failure applies to the remaining entries as well,
-                // so the tick ends.
-                Err(e @ Error::Storage(_)) => return Err(e),
+                // A storage failure and the end of the queue apply to the
+                // remaining entries as well, so the tick ends.
+                Err(e @ (Error::Storage(_) | Error::QueueEnded)) => return Err(e),
                 // Any other error, an undecodable record for example, is
                 // specific to this job. Its entry stays marked for the next
                 // tick and must not block the entries after it.

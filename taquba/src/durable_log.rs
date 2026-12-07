@@ -22,8 +22,8 @@
 //! ended and the store has flushed. The task then applies each entry, waits for
 //! its deletes and ends.
 //!
-//! A panic of the task fails each entry of the log and each later one, then
-//! closes the store.
+//! A panic of the task closes the store. Once the store has its close reason,
+//! the task fails each entry of the log and each later one.
 //!
 //! Once the store reports a close reason, a commit above the durable sequence
 //! number has an unknown outcome: the final flush of a clean close can still
@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use slatedb::{CloseReason, Db, DbStatus};
+use slatedb::{Db, DbStatus};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::error;
@@ -79,9 +79,9 @@ struct LogInner {
     entries: BTreeMap<u64, LogEntry>,
     /// The highest durable sequence number that the task has read.
     durable_seq: u64,
-    /// The close reason that the task has read, or the reason of its own end.
-    /// Once set, an entry above `durable_seq` resolves as unknown at its push.
-    closed: Option<CloseReason>,
+    /// Set once the task has read a close reason or has ended. An entry above
+    /// `durable_seq` then resolves as unknown at its push.
+    closed: bool,
     /// Set by [`DurableLog::drain`].
     draining: bool,
     /// The payload objects of the transactions that the store did not apply,
@@ -111,11 +111,9 @@ impl DurableLog {
         let (flush, resolution) = oneshot::channel();
         let entry = LogEntry { effects, flush };
         let mut inner = self.lock();
-        if let Some(reason) = inner.closed
-            && seq > inner.durable_seq
-        {
+        if inner.closed && seq > inner.durable_seq {
             drop(inner);
-            resolve_unknown(entry, reason);
+            resolve_unknown(entry);
             return resolution;
         }
         inner.entries.insert(seq, entry);
@@ -141,17 +139,16 @@ impl DurableLog {
         self.pushed.notify_one();
     }
 
-    /// Resolve each entry as unknown with `reason`, and each later one at its
-    /// push. A log that has failed keeps its first reason.
-    fn fail(&self, reason: CloseReason) {
+    /// Resolve each entry as unknown, and each later one at its push.
+    fn fail(&self) {
         let entries = {
             let mut inner = self.lock();
             inner.durable_seq = 0;
-            inner.closed = Some(inner.closed.unwrap_or(reason));
+            inner.closed = true;
             std::mem::take(&mut inner.entries)
         };
         for entry in entries.into_values() {
-            resolve_unknown(entry, reason);
+            resolve_unknown(entry);
         }
     }
 
@@ -160,23 +157,18 @@ impl DurableLog {
         self.lock().entries.len()
     }
 
-    /// Take the entries at or below `durable_seq`, in sequence order. With a
-    /// close reason, also take every other entry, whose outcome is unknown.
-    fn take(
-        &self,
-        durable_seq: u64,
-        closed: Option<CloseReason>,
-    ) -> (Vec<LogEntry>, Vec<LogEntry>) {
+    /// Take the entries at or below `durable_seq`, in sequence order. When
+    /// `closed`, also take every other entry, whose outcome is unknown.
+    fn take(&self, durable_seq: u64, closed: bool) -> (Vec<LogEntry>, Vec<LogEntry>) {
         let mut inner = self.lock();
         inner.durable_seq = inner.durable_seq.max(durable_seq);
         let above = inner.entries.split_off(&durable_seq.saturating_add(1));
         let durable = std::mem::replace(&mut inner.entries, above);
-        let unknown = match closed {
-            Some(reason) => {
-                inner.closed = Some(reason);
-                std::mem::take(&mut inner.entries).into_values().collect()
-            }
-            None => Vec::new(),
+        let unknown = if closed {
+            inner.closed = true;
+            std::mem::take(&mut inner.entries).into_values().collect()
+        } else {
+            Vec::new()
         };
         (durable.into_values().collect(), unknown)
     }
@@ -188,16 +180,12 @@ impl DurableLog {
     }
 }
 
-/// Drop the effects of `entry` and fail its flush with the close `reason`. Each
-/// mark of the entry wakes its waiters to read again, and the payload objects
-/// of the entry stay in the payload store.
-fn resolve_unknown(entry: LogEntry, reason: CloseReason) {
+/// Drop the effects of `entry` and fail its flush with the end of the queue.
+/// Each mark of the entry wakes its waiters to read again, and the payload
+/// objects of the entry stay in the payload store.
+fn resolve_unknown(entry: LogEntry) {
     drop(entry.effects);
-    let error = slatedb::Error::closed(
-        "the store closed before the commit was durable".to_string(),
-        reason,
-    );
-    let _ = entry.flush.send(Err(error.into()));
+    let _ = entry.flush.send(Err(Error::QueueEnded));
 }
 
 /// The handles of the durable task.
@@ -238,12 +226,18 @@ impl DurableTask {
         let status = db.subscribe();
         let ended = AssertUnwindSafe(self.apply_entries(status, shutdown)).catch_unwind();
         match ended.await {
-            Ok(()) => log.fail(CloseReason::Clean),
+            Ok(()) => log.fail(),
             Err(panic) => {
                 let panic = crate::committer::message(&*panic);
                 error!("the durable task panicked: {panic}");
-                log.fail(CloseReason::Panic);
-                crate::queue_core::end_after_panic(&db).await;
+                // The log fails after the close reason, so the store refuses
+                // each write of a caller whose entry the log fails.
+                let mut status = db.subscribe();
+                let failing = async {
+                    let _ = status.wait_for(|s| s.close_reason.is_some()).await;
+                    log.fail();
+                };
+                tokio::join!(crate::queue_core::end_after_panic(&db), failing);
             }
         }
     }
@@ -260,7 +254,7 @@ impl DurableTask {
             };
             // A drain follows the last commit and the flush of the store, so an
             // entry above the durable sequence number has an unknown outcome.
-            let closed = closed.or(draining.then_some(CloseReason::Clean));
+            let closed = closed.is_some() || draining;
             let (durable, unknown) = log.take(durable_seq, closed);
             let mut deletes = std::mem::take(&mut log.lock().unused);
             for entry in durable {
@@ -270,10 +264,8 @@ impl DurableTask {
                 let payload_store = self.payload_store.clone();
                 deleting.spawn(async move { payload_store.delete_all(deletes).await });
             }
-            if let Some(reason) = closed {
-                for entry in unknown {
-                    resolve_unknown(entry, reason);
-                }
+            for entry in unknown {
+                resolve_unknown(entry);
             }
             if draining {
                 while deleting.join_next().await.is_some() {}
@@ -420,7 +412,7 @@ mod tests {
             async move { db.close().await }
         });
         let cancelled = cancel.await.unwrap();
-        assert!(matches!(cancelled, Err(Error::Storage(_))), "{cancelled:?}");
+        assert!(matches!(cancelled, Err(Error::QueueEnded)), "{cancelled:?}");
         assert!(wait.try_outcome().is_none());
         assert_eq!(q.core.durable.len(), 0);
 

@@ -576,6 +576,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_of_a_closed_reader_reports_the_end_of_the_queue() {
+        let store = make_store();
+        let q = Queue::open(store.clone(), "test").await.unwrap();
+        let id = q.enqueue("work", b"x".to_vec()).await.unwrap();
+
+        let reader = QueueReader::open(store, "test").await.unwrap();
+        reader.close().await.unwrap();
+        let read = reader.view().get_job(&id).await;
+        assert!(matches!(read, Err(Error::QueueEnded)), "{read:?}");
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn no_heartbeat_is_reported_when_not_configured() {
         let store = make_store();
         let q = Queue::open(store.clone(), "test").await.unwrap();

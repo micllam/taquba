@@ -4,13 +4,12 @@
 use std::ops::Bound;
 use std::time::Duration;
 
-use slatedb::IsolationLevel;
 use slatedb::config::ScanOptions;
 use tracing::debug;
 use ulid::Ulid;
 
 use crate::claim::{Claim, ClaimKey, StagedClaim};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::job::{JobRecord, JobStatus};
 use crate::keys::{QueueName, dedup_index_key, pending_prefix};
 use crate::queue::ClaimOutcome;
@@ -35,10 +34,10 @@ impl QueueCore {
         max_jobs: usize,
         lease_duration: Duration,
     ) -> Result<Vec<Claim>> {
-        // The empty checks report from in-process state, which outlives a close
-        // of the store. A transaction reports the close.
+        // The empty checks report from in-process state, which outlives the end
+        // of the queue.
         if self.closed.is_cancelled() {
-            drop(self.db.begin(IsolationLevel::Snapshot)?);
+            return Err(Error::QueueEnded);
         }
         // Empty check before taking the claim lock: a queue known to be empty
         // is reported from in-process state, without contention with claims

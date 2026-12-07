@@ -9,7 +9,25 @@ pub enum Error {
     ///
     /// [SlateDB]: https://github.com/slatedb/slatedb
     #[error("storage error: {0}")]
-    Storage(#[from] slatedb::Error),
+    Storage(#[source] slatedb::Error),
+
+    /// The queue has ended at its close, a fence by a second writer or a panic
+    /// of one of its tasks, so every later call on it fails. A
+    /// [`crate::QueueReader`] reports it after its close, and
+    /// [`crate::Queue::open`] when a concurrent open fences it. A write that
+    /// fails with it has an unknown outcome: the final flush of the store can
+    /// still make the write durable, and the next open reads it.
+    ///
+    /// SlateDB also closes the store at a failure, such as a write of its
+    /// write-ahead log that fails with an error that SlateDB does not retry, or
+    /// a manifest that does not decode. A write awaiting its flush then reports
+    /// [`Self::QueueEnded`], and so do [`crate::Queue::claim`],
+    /// [`crate::Queue::claim_batch`] and [`crate::Queue::claim_with_wait`] once
+    /// the queue has ended. A call that reaches the store reports
+    /// [`Self::Storage`] with the error of that failure, because SlateDB
+    /// returns that error from each later call.
+    #[error("the queue has ended")]
+    QueueEnded,
 
     /// Failed to decode a job record read back from the store. Usually means
     /// the on-disk schema is from an incompatible Taquba version.
@@ -29,10 +47,10 @@ pub enum Error {
 
     /// A settlement or lease operation found no claim under the record it was
     /// given: the lease expired and the reaper requeued the job, the job was
-    /// settled already or the store closed. Retrying with the same record
-    /// cannot succeed, and a redelivered attempt settles the job. A record
-    /// taken before a lease renewal is not stale, because the renewal leaves
-    /// the claim id unchanged.
+    /// settled already or the queue ended. Retrying with the same record cannot
+    /// succeed, and a redelivered attempt settles the job. A record taken
+    /// before a lease renewal is not stale, because the renewal leaves the
+    /// claim id unchanged.
     #[error("job claim is no longer held")]
     ClaimLost,
 
@@ -187,6 +205,16 @@ pub enum Error {
     },
 }
 
+/// A closed store ends the queue, so its error is the end of the queue.
+impl From<slatedb::Error> for Error {
+    fn from(error: slatedb::Error) -> Self {
+        match error.kind() {
+            slatedb::ErrorKind::Closed(_) => Self::QueueEnded,
+            _ => Self::Storage(error),
+        }
+    }
+}
+
 /// The cause of an [`Error::InvalidStoreUrl`].
 #[derive(Debug, Error)]
 pub enum StoreUrlError {
@@ -272,11 +300,13 @@ impl Error {
     /// [`Self::Storage`] is conservatively treated as transient, as is
     /// [`Self::StoreNotInitialized`]: a health check racing the first
     /// deployment observes it until the writer creates the store, and a later
-    /// retry can succeed. The remaining variants report incorrect usage or
-    /// malformed data, which retrying cannot change.
+    /// retry can succeed. [`Self::QueueEnded`] is permanent, because an ended
+    /// queue does not run again. The remaining variants report incorrect usage
+    /// or malformed data, which retrying cannot change.
     pub fn is_permanent(&self) -> bool {
         match self {
-            Self::Deserialization(_)
+            Self::QueueEnded
+            | Self::Deserialization(_)
             | Self::JobNotFound(_)
             | Self::InvalidState
             | Self::ClaimLost
@@ -311,6 +341,7 @@ mod tests {
 
     #[test]
     fn data_shape_and_state_variants_are_permanent() {
+        assert!(Error::QueueEnded.is_permanent());
         assert!(Error::JobNotFound("job-1".into()).is_permanent());
         assert!(Error::InvalidState.is_permanent());
         assert!(Error::ClaimLost.is_permanent());
@@ -341,5 +372,17 @@ mod tests {
             }
             .is_permanent()
         );
+    }
+
+    #[test]
+    fn a_storage_error_has_the_error_of_slatedb_as_its_source() {
+        let error = Error::from(slatedb::Error::unavailable("down".into()));
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn a_closed_store_is_the_end_of_the_queue() {
+        let closed = slatedb::Error::closed("closed".into(), slatedb::CloseReason::Fenced);
+        assert!(matches!(Error::from(closed), Error::QueueEnded));
     }
 }

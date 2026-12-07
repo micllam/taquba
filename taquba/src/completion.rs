@@ -189,7 +189,7 @@ impl CompletionWaiters {
     }
 
     /// Wake every waiter to read again. The store has closed, so the read of
-    /// each wait fails with the error of the store.
+    /// each wait fails with the end of the queue.
     pub(crate) fn wake_all(&self) {
         let waiters = std::mem::take(&mut self.lock().waiters);
         for (_, sender) in waiters.into_values().flatten() {
@@ -717,7 +717,7 @@ mod tests {
         for wait in waits {
             let waited = wait.await.unwrap();
             assert!(
-                matches!(waited, Err(crate::Error::Storage(_))),
+                matches!(waited, Err(crate::Error::QueueEnded)),
                 "{waited:?}"
             );
         }

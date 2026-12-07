@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::FutureExt;
-use slatedb::{CloseReason, WriteBatch};
+use slatedb::WriteBatch;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, error};
@@ -145,13 +145,13 @@ impl Committer {
             span: Span::current(),
         };
         if self.requests.send(request).await.is_err() {
-            return Err(ended(CloseReason::Clean));
+            return Err(Error::QueueEnded);
         }
         match outcome.await {
             Ok(outcome) => outcome,
             // The committer ended with the queue, during the commit or before
             // it.
-            Err(_) => Ok(Commit::Unknown(ended(CloseReason::Clean))),
+            Err(_) => Ok(Commit::Unknown(Error::QueueEnded)),
         }
     }
 
@@ -178,14 +178,6 @@ impl Committer {
     pub(crate) fn is_idle(&self) -> bool {
         self.queued() == 0 && self.taken() == self.counts.ended.load(Ordering::SeqCst)
     }
-}
-
-fn ended(reason: CloseReason) -> Error {
-    let message = match reason {
-        CloseReason::Panic => "the committer of the queue panicked",
-        _ => "the queue ended before the commit",
-    };
-    slatedb::Error::closed(message.to_string(), reason).into()
 }
 
 /// Commit each request of `requests` in turn, and apply its consequences. Ends
@@ -242,7 +234,7 @@ pub(crate) async fn run(core: Arc<QueueCore>, mut requests: Requests, shutdown: 
             }
             Err(panic) => {
                 error!("the committer panicked: {}", message(&*panic));
-                let _ = reply.send(Ok(Commit::Unknown(ended(CloseReason::Panic))));
+                let _ = reply.send(Ok(Commit::Unknown(Error::QueueEnded)));
                 fail(&core, requests).await;
                 return;
             }
@@ -263,7 +255,7 @@ async fn wait(closing: &Option<CancellationToken>) {
 async fn fail(core: &QueueCore, mut requests: Requests) {
     requests.requests.close();
     while let Some(request) = requests.requests.recv().await {
-        let _ = request.reply.send(Err(ended(CloseReason::Panic)));
+        let _ = request.reply.send(Err(Error::QueueEnded));
     }
     crate::queue_core::end_after_panic(&core.db).await;
 }

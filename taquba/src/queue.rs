@@ -201,8 +201,9 @@ pub(crate) fn backoff_delay(attempts: u32, base: Duration, max: Duration) -> Dur
 /// Once the store closes, by a fence or otherwise, every background task ends.
 /// The queue fires the cancellation token of every claim and refuses each
 /// renewal with [`Error::ClaimLost`]. The worker loops drop the `process`
-/// future of each in-flight job without a settlement and return the store's
-/// error. A handler stops at its next await point, and blocking code or a task
+/// future of each in-flight job without a settlement and return
+/// [`Error::QueueEnded`], or [`Error::Storage`] when the store fails during a
+/// claim. A handler stops at its next await point, and blocking code or a task
 /// that it spawned continues to run.
 ///
 /// # Writes
@@ -701,9 +702,10 @@ impl Queue {
     /// The call returns once the claim is durable, so every delivery consumes
     /// an attempt. After a crash, the next open requeues the job without
     /// waiting for its lease to expire, or dead-letters it after its last
-    /// attempt. Fails with the store's error once the store closes, including a
-    /// fence by a second writer. The lease starts at the flush, when the call
-    /// returns its claim, so the holder receives the whole `lease_duration`.
+    /// attempt. Fails with [`Error::QueueEnded`] once the store closes,
+    /// including a fence by a second writer. The lease starts at the flush,
+    /// when the call returns its claim, so the holder receives the whole
+    /// `lease_duration`.
     ///
     /// The record of the claim is in its stored form, without the bytes of an
     /// offloaded payload. The caller must read the bytes of either form with
@@ -742,9 +744,9 @@ impl Queue {
     /// lease of each starts once the batch is durable. Size batches so the
     /// lease covers processing the whole batch, or renew leases as the batch
     /// progresses. Returns an empty `Vec` when the queue is empty and fewer
-    /// than `max_jobs` jobs when the queue runs out. Fails with the store's
-    /// error once the store closes for any reason, including a fence by a
-    /// second writer.
+    /// than `max_jobs` jobs when the queue runs out. Fails with
+    /// [`Error::QueueEnded`] once the queue has ended for any reason, including
+    /// a fence by a second writer.
     ///
     /// One batch costs one claim-lock hold, one transaction and one commit
     /// regardless of size, so a fetcher that claims batches and dispatches jobs

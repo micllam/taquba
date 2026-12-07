@@ -13,7 +13,7 @@ use crate::clock::Clock;
 use crate::committer::Committer;
 use crate::completion::CompletionWaiters;
 use crate::durable_log::DurableLog;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::inbox::InboxState;
 use crate::lease_registry::LeaseRegistry;
 use crate::options::QueueConfig;
@@ -102,19 +102,16 @@ impl QueueCore {
     }
 
     /// Wait until the durable sequence number of the store reaches `seq`. Fails
-    /// with the close reason of the store when it closes first.
+    /// with the end of the queue when the store closes first.
     pub(crate) async fn wait_durable(&self, seq: u64) -> Result<()> {
         let mut status = self.db.subscribe();
-        let reason = match status
+        match status
             .wait_for(|s| s.durable_seq >= seq || s.close_reason.is_some())
             .await
         {
-            Ok(status) if status.durable_seq >= seq => return Ok(()),
-            Ok(status) => status.close_reason.unwrap_or(CloseReason::Clean),
-            Err(_) => CloseReason::Clean,
-        };
-        let closed = "the store closed before the read was durable".to_string();
-        Err(slatedb::Error::closed(closed, reason).into())
+            Ok(status) if status.durable_seq >= seq => Ok(()),
+            _ => Err(Error::QueueEnded),
+        }
     }
 }
 
