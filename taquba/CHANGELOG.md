@@ -130,6 +130,8 @@ and this project adheres to
   outcome of a kept record before the record was durable.
 - `Queue::wait_for_completion_timeout` applies its timeout to the read of the
   record as well. In 0.17.0 the read was outside the timeout.
+- `Queue::wait_for_completion` fails when the store closes, such as at a fence
+  by a second writer. In 0.17.0 it waited without a bound.
 
 ## [0.17.0] - 2026-11-06
 
