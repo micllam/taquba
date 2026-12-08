@@ -23,7 +23,11 @@
 //! its deletes and ends.
 //!
 //! A panic of the task closes the store. Once the store has its close reason,
-//! the task fails each entry of the log and each later one.
+//! the task fails each entry of the log and each later one, and ends the queue.
+//!
+//! The task alone ends the queue, with [`QueueCore::end`]: at a close reason of
+//! the store, such as a fence or the close after its panic, and when it ends,
+//! which a drain or a drop of the queue causes.
 //!
 //! Once the store reports a close reason, a commit above the durable sequence
 //! number has an unknown outcome: the final flush of a clean close can still
@@ -37,7 +41,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use slatedb::{Db, DbStatus};
+use slatedb::{CloseReason, DbStatus};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::error;
@@ -45,12 +49,10 @@ use tracing::error;
 use crate::WaitOutcome;
 use crate::background::Shutdown;
 use crate::claim::ClaimKey;
-use crate::clock::Clock;
 use crate::committer::AtCommit;
 use crate::completion::Mark;
 use crate::error::Error;
-use crate::lease_registry::LeaseRegistry;
-use crate::payload_store::PayloadStore;
+use crate::queue_core::QueueCore;
 use crate::txn::Durable;
 
 /// A consequence of a commit that applies once the commit is durable.
@@ -188,13 +190,10 @@ fn resolve_unknown(entry: LogEntry) {
     let _ = entry.flush.send(Err(Error::QueueEnded));
 }
 
-/// The handles of the durable task.
+/// The task that applies the durable effects of each commit of `core` and ends
+/// the queue.
 pub(crate) struct DurableTask {
-    pub(crate) db: Arc<Db>,
-    pub(crate) log: Arc<DurableLog>,
-    pub(crate) payload_store: Arc<PayloadStore>,
-    pub(crate) lease_registry: LeaseRegistry,
-    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) core: Arc<QueueCore>,
 }
 
 impl DurableTask {
@@ -202,15 +201,15 @@ impl DurableTask {
     /// flush. The payload objects of the entry go to `deletes`.
     fn apply(&self, entry: LogEntry, deletes: &mut Vec<String>) {
         #[cfg(test)]
-        self.log.panics.hit("durable task");
+        self.core.durable.panics.hit("durable task");
         let proof = Durable::proof();
         for effect in entry.effects {
             match effect {
                 DurableEffect::Settle { mark, outcome } => mark.settle(&proof, outcome),
                 DurableEffect::DeleteObject { payload_ref } => deletes.push(payload_ref),
                 DurableEffect::StartLease { claim, lease } => {
-                    let expires_at = crate::clock::after(self.clock.now_ms(), lease);
-                    self.lease_registry.activate(&claim, expires_at);
+                    let expires_at = crate::clock::after(self.core.now_ms(), lease);
+                    self.core.lease_registry.activate(&claim, expires_at);
                 }
             }
         }
@@ -220,52 +219,62 @@ impl DurableTask {
     /// Apply each entry of the log once the durable sequence number of the
     /// store reaches it, and resolve the other entries as unknown at a close
     /// reason. Ends at `shutdown` at once, and after a last pass and its
-    /// deletes once [`DurableLog::drain`] is called. The log fails at the end.
+    /// deletes once [`DurableLog::drain`] is called. The log fails and the
+    /// queue ends at the end of the task.
     pub(crate) async fn run(self, shutdown: Shutdown) {
-        let (db, log) = (self.db.clone(), self.log.clone());
-        let status = db.subscribe();
+        let core = self.core.clone();
+        let status = core.db.subscribe();
         let ended = AssertUnwindSafe(self.apply_entries(status, shutdown)).catch_unwind();
         match ended.await {
-            Ok(()) => log.fail(),
+            Ok(()) => {
+                core.durable.fail();
+                core.end(CloseReason::Clean);
+            }
             Err(panic) => {
                 let panic = crate::committer::message(&*panic);
                 error!("the durable task panicked: {panic}");
-                // The log fails after the close reason, so the store refuses
-                // each write of a caller whose entry the log fails.
-                let mut status = db.subscribe();
-                let failing = async {
+                // The end follows the close reason, so the store refuses each
+                // write of a caller that the end or the failed log reaches.
+                let mut status = core.db.subscribe();
+                let ending = async {
                     let _ = status.wait_for(|s| s.close_reason.is_some()).await;
-                    log.fail();
+                    core.durable.fail();
+                    core.end(CloseReason::Panic);
                 };
-                tokio::join!(crate::queue_core::end_after_panic(&db), failing);
+                tokio::join!(crate::queue_core::end_after_panic(&core.db), ending);
             }
         }
     }
 
     async fn apply_entries(self, mut status: watch::Receiver<DbStatus>, shutdown: Shutdown) {
-        let log = self.log.clone();
+        let log = self.core.durable.clone();
         let mut deleting = JoinSet::new();
         loop {
             let pushed = log.pushed.notified();
             let draining = log.lock().draining;
-            let (durable_seq, closed) = {
+            let (durable_seq, close_reason) = {
                 let status = status.borrow_and_update();
                 (status.durable_seq, status.close_reason)
             };
             // A drain follows the last commit and the flush of the store, so an
             // entry above the durable sequence number has an unknown outcome.
-            let closed = closed.is_some() || draining;
+            let closed = close_reason.is_some() || draining;
             let (durable, unknown) = log.take(durable_seq, closed);
             let mut deletes = std::mem::take(&mut log.lock().unused);
             for entry in durable {
                 self.apply(entry, &mut deletes);
             }
             if !deletes.is_empty() {
-                let payload_store = self.payload_store.clone();
+                let payload_store = self.core.payload_store.clone();
                 deleting.spawn(async move { payload_store.delete_all(deletes).await });
             }
             for entry in unknown {
                 resolve_unknown(entry);
+            }
+            // After the durable entries, so a wait receives the outcome of a
+            // durable settle and not the end.
+            if let Some(reason) = close_reason {
+                self.core.end(reason);
             }
             if draining {
                 while deleting.join_next().await.is_some() {}
@@ -274,7 +283,8 @@ impl DurableTask {
             tokio::select! {
                 biased;
                 _ = shutdown.signalled() => return,
-                // The status ends when the store is dropped with the queue.
+                // The status ends only with the store, and the core of the task
+                // contains the store.
                 changed = status.changed() => if changed.is_err() {
                     return;
                 },
@@ -342,6 +352,45 @@ mod tests {
             "{outcome:?}"
         );
         q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pass_with_a_close_reason_settles_its_durable_entries_before_the_end() {
+        let (faults, store) = fault_store();
+        let q = Queue::open(store, "test").await.unwrap();
+        let scope = &q.core;
+        let mut wait = q.core.completion_waiters.register("job");
+
+        // The gate keeps the settle above the durable sequence number of the
+        // store, so the durable task of the queue does not apply it.
+        faults.wal_put_gate.hold_next();
+        let mut txn = scope.begin().unwrap();
+        txn.put(user_scoped_key(b"a"), b"v").unwrap();
+        txn.stage_settle("job", WaitOutcome::Cancelled);
+        let committed = scope.commit(txn, Durability::Deferred).await.unwrap();
+        let Commit::Committed(flush) = committed else {
+            panic!("the settle conflicted");
+        };
+        faults.wal_put_gate.reached().await;
+
+        // The close sets its reason in its first poll, and the released flush
+        // completes before the durable task reads the status.
+        let db = q.core.db.clone();
+        let mut close = std::pin::pin!(db.close());
+        faults.wal_put_gate.release();
+        assert!(poll_once(close.as_mut()).is_pending());
+        assert!(q.core.db.status().close_reason.is_some());
+        assert_eq!(q.core.durable.len(), 1);
+        assert!(!q.core.closed.is_cancelled());
+
+        flush.wait().await.unwrap();
+        let outcome = wait.try_outcome();
+        assert!(
+            matches!(outcome, Some(WaitOutcome::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(q.core.closed.is_cancelled());
+        close.await.unwrap();
     }
 
     #[tokio::test]

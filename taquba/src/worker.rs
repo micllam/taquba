@@ -208,8 +208,8 @@ pub trait Worker: Send + Sync {
 /// bounds it. A killed process is recovered at the next open, where every
 /// claimed job is requeued immediately and its next claim consumes one attempt.
 ///
-/// Once the store closes, including at a fence by a second writer, the loop
-/// drops the in-flight `process` future without a settlement and returns
+/// Once the queue ends, including at a fence by a second writer, the loop drops
+/// the in-flight `process` future without a settlement and returns
 /// [`Error::QueueEnded`], or [`Error::Storage`] when the store fails during a
 /// claim. The handler stops at its next await point. Blocking code and a task
 /// that the handler spawned continue to run.
@@ -460,7 +460,7 @@ fn note_task_result(queue: &str, result: std::result::Result<(), tokio::task::Jo
 /// requeued it, so the redelivered attempt settles it. A settlement that fails
 /// with another permanent error, such as effects that the queue rejects,
 /// dead-letters the job without the effects, with that error. A transient
-/// failure leaves the claim to the reaper. A close of the store drops `process`
+/// failure leaves the claim to the reaper. The end of the queue drops `process`
 /// and skips the settlement.
 async fn process_and_settle<W: Worker>(
     queue_handle: &Queue,
@@ -473,14 +473,14 @@ async fn process_and_settle<W: Worker>(
     let process = worker.process_with_effects(claim.job(), delivery.payload(), claim.lease());
     let outcome = tokio::select! {
         biased;
-        _ = queue_handle.store_closed() => None,
+        _ = queue_handle.wait_for_end() => None,
         outcome = process => Some(outcome),
     };
     let Some(outcome) = outcome else {
         warn!(
             queue = queue,
             job_id = %job_id,
-            "store closed during processing; the job was dropped without a settlement"
+            "the queue ended during processing; the job was dropped without a settlement"
         );
         return;
     };

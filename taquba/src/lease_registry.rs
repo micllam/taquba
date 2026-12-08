@@ -38,10 +38,10 @@
 //! requeue already under way. A failed reap leaves its entry marked and in
 //! place for the next tick.
 //!
-//! Every lease is lost once the store closes, because every settlement then
-//! fails. The queue closes the registry at the store's first close reason,
-//! including a fence by a second writer. Closing fires every entry's token, and
-//! a closed registry refuses every renewal with [`Error::ClaimLost`].
+//! Every lease is lost once the queue ends, because every settlement then
+//! fails. The queue closes the registry at its end, including at a fence by a
+//! second writer. Closing fires every entry's token, and a closed registry
+//! refuses every renewal with [`Error::ClaimLost`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};

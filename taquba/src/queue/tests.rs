@@ -41,14 +41,13 @@ async fn a_fence_ends_the_background_tasks() {
     let second = Queue::open(store, "test").await.unwrap();
     let late = first.enqueue("work", b"late".to_vec()).await;
     assert!(matches!(late, Err(Error::QueueEnded)), "{late:?}");
-    first.store_closed().await;
+    first.wait_for_end().await;
     // Paused time advances only once every task is idle, so a task that ends at
     // the close has ended when the sleep ends.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(first.reaper_task.is_finished());
     assert!(first.scheduler_task.is_finished());
     assert!(first.heartbeat.as_ref().unwrap().is_finished());
-    assert!(first.close_watcher.is_finished());
     second.close().await.unwrap();
 }
 
@@ -68,7 +67,7 @@ async fn a_claim_on_a_fenced_empty_queue_fails() {
     let second = Queue::open(store, "test").await.unwrap();
     let late = first.enqueue("other", b"late".to_vec()).await;
     assert!(matches!(late, Err(Error::QueueEnded)), "{late:?}");
-    first.store_closed().await;
+    first.wait_for_end().await;
     let claimed = first.claim("work", Duration::from_secs(30)).await;
     assert!(matches!(claimed, Err(Error::QueueEnded)), "{claimed:?}");
     second.close().await.unwrap();
@@ -85,7 +84,7 @@ async fn a_claim_with_wait_on_an_empty_queue_fails_at_a_fence() {
     });
 
     let second = Queue::open(store, "test").await.unwrap();
-    first.store_closed().await;
+    first.wait_for_end().await;
     let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await;
     let ended = ended.expect("the wait returns").unwrap();
     assert!(matches!(ended, Err(Error::QueueEnded)), "{ended:?}");
@@ -119,12 +118,24 @@ async fn a_failure_of_the_store_reports_the_end_to_a_flush_and_a_claim() {
     faults.reject_wal_puts(true);
     let flushed = q.enqueue("work", b"q".to_vec()).await;
     assert!(matches!(flushed, Err(Error::QueueEnded)), "{flushed:?}");
-    let ended = tokio::time::timeout(Duration::from_secs(5), q.store_closed()).await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), q.wait_for_end()).await;
     ended.expect("the queue ends at the failure");
     let late = q.enqueue("work", b"r".to_vec()).await;
     assert!(matches!(late, Err(Error::Storage(_))), "{late:?}");
     let claimed = q.claim("work", Duration::from_secs(30)).await;
     assert!(matches!(claimed, Err(Error::QueueEnded)), "{claimed:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_of_the_queue_fires_the_token_of_each_claim() {
+    let q = Queue::open(make_store(), "test").await.unwrap();
+    q.enqueue("work", b"p".to_vec()).await.unwrap();
+    let claim = q.claim("work", Duration::from_secs(30)).await.unwrap();
+    let token = claim.unwrap().cancel_token().clone();
+
+    drop(q);
+    let fired = tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await;
+    fired.expect("the drop fires the token");
 }
 
 #[tokio::test]
@@ -2264,12 +2275,13 @@ async fn a_wait_on_a_pending_job_fails_at_a_panic_of_the_committer() {
 }
 
 #[tokio::test]
-async fn a_panic_of_the_durable_task_ends_the_claims_and_refuses_writes_during_the_final_flush() {
+async fn a_panic_of_the_durable_task_ends_the_queue_and_refuses_writes_during_the_final_flush() {
     let (faults, store) = gated_store();
     let q = Arc::new(Queue::open(store.clone(), "test").await.unwrap());
-    q.enqueue("work", b"p".to_vec()).await.unwrap();
+    let id = q.enqueue("work", b"p".to_vec()).await.unwrap();
     let claim = q.claim("work", Duration::from_secs(30)).await;
     let claim = claim.unwrap().unwrap();
+    let wait = waiting(&q, &id).await;
 
     // The durable task panics at the entry of the first enqueue. The second
     // enqueue commits after it, so the flush of the close has a WAL object,
@@ -2294,9 +2306,12 @@ async fn a_panic_of_the_durable_task_ends_the_claims_and_refuses_writes_during_t
 
     // The gate stops the final flush of the close, which follows the close
     // reason.
-    let ended = tokio::time::timeout(Duration::from_secs(5), q.store_closed()).await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), q.wait_for_end()).await;
     ended.expect("the queue ends during the final flush");
     assert!(claim.cancel_token().is_cancelled());
+    let waited = tokio::time::timeout(Duration::from_secs(5), wait).await;
+    let waited = waited.expect("the wait returns").unwrap();
+    assert!(matches!(waited, Err(Error::QueueEnded)), "{waited:?}");
     let late = EnqueueOptions::default().id_override("late".to_string());
     let refused = q.enqueue_with("work", b"s".to_vec(), late);
     let refused = tokio::time::timeout(Duration::from_secs(5), refused).await;

@@ -152,6 +152,9 @@ and this project adheres to
 - `Queue::wait_for_jobs_on` returns at the end of the queue, including a fence,
   and `Queue::claim_with_wait` fails then. In 0.17.0 each of them waited for the
   whole `max_wait`.
+- A drop of a `Queue` without `Queue::close` fires the cancellation token of
+  each claim, whose settlement can no longer succeed. In 0.17.0 the token never
+  fired, and a handler ran until it ended on its own.
 
 ## [0.17.0] - 2026-11-06
 

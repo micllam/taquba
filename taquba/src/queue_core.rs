@@ -7,7 +7,6 @@ use slatedb::{CloseReason, Db};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use crate::background::Shutdown;
 use crate::claim_cursor::ClaimCursor;
 use crate::clock::Clock;
 use crate::committer::Committer;
@@ -78,9 +77,8 @@ pub(crate) struct QueueCore {
     /// as well, so the ids of one enqueue time order its pending keys. One
     /// generator per store suffices: a store has a single writer process.
     pub(crate) id_gen: MonotonicUlids,
-    /// Fired by [`watch_store_close`] once the store has a close reason, which
-    /// a close sets before its final flush. It fires before the lease registry
-    /// closes, so a claim's fired token never precedes it.
+    /// Fired at the end of the queue by [`QueueCore::end`]. It fires before the
+    /// lease registry closes, so a claim's fired token never precedes it.
     pub(crate) closed: CancellationToken,
     /// The inbox, when [`OpenOptions::inbox`](crate::OpenOptions::inbox) is
     /// set.
@@ -113,43 +111,34 @@ impl QueueCore {
             _ => Err(Error::QueueEnded),
         }
     }
-}
 
-/// End the claims and the background tasks of `core` and wake each wait once
-/// the store reports a close reason: a fence, a close of [`Queue::close`] or of
-/// [`end_after_panic`], or a failure of SlateDB. A close sets the reason before
-/// its final flush, so this ends the queue during that flush. Returns without
-/// effect when `shutdown` is signalled first.
-///
-/// [`Queue::close`]: crate::Queue::close
-pub(crate) async fn watch_store_close(core: Arc<QueueCore>, shutdown: Shutdown) {
-    let mut status = core.db.subscribe();
-    let reason = tokio::select! {
-        // A close that precedes the shutdown signal is still applied.
-        biased;
-        status = status.wait_for(|s| s.close_reason.is_some()) => match status {
-            Ok(status) => status.close_reason,
-            Err(_) => return,
-        },
-        _ = shutdown.signalled() => return,
-    };
-    match reason {
-        Some(CloseReason::Clean) => debug!("store closed; in-flight claims are lost"),
-        Some(CloseReason::Fenced) => {
-            warn!("another process opened this store as its writer; in-flight claims are lost")
+    /// End the queue: fire [`Self::closed`], close the lease registry and wake
+    /// each completion wait. The durable task alone calls it, and the first
+    /// call logs `reason`.
+    pub(crate) fn end(&self, reason: CloseReason) {
+        if self.closed.is_cancelled() {
+            return;
         }
-        other => error!("store closed ({other:?}); in-flight claims are lost"),
+        match reason {
+            CloseReason::Clean => debug!("the queue ended; in-flight claims are lost"),
+            CloseReason::Fenced => {
+                warn!("another process opened this store as its writer; in-flight claims are lost")
+            }
+            other => error!(
+                "the store failed or a task of the queue panicked ({other:?}); in-flight claims are lost"
+            ),
+        }
+        self.closed.cancel();
+        self.lease_registry.close();
+        self.completion_waiters.wake_all();
     }
-    core.closed.cancel();
-    core.lease_registry.close();
-    core.completion_waiters.wake_all();
 }
 
 /// Close the store after a panic of a task that applies the consequences of the
 /// commits. The close sets its reason before its final flush, so the store
-/// refuses each later write at once and [`watch_store_close`] ends the queue
-/// during the flush, which lasts as long as an outage of the store. The flush
-/// keeps each commit that the store applied.
+/// refuses each later write at once and the durable task ends the queue during
+/// the flush, which lasts as long as an outage of the store. The flush keeps
+/// each commit that the store applied.
 ///
 /// After a panic of the committer, a write in flight can report an unknown
 /// outcome although the final flush makes it durable.

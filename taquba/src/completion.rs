@@ -188,8 +188,8 @@ impl CompletionWaiters {
         }
     }
 
-    /// Wake every waiter to read again. The store has closed, so the read of
-    /// each wait fails with the end of the queue.
+    /// Wake every waiter to read again at the end of the queue. The read of a
+    /// wait fails once the store has closed.
     pub(crate) fn wake_all(&self) {
         let waiters = std::mem::take(&mut self.lock().waiters);
         for (_, sender) in waiters.into_values().flatten() {

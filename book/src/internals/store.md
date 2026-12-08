@@ -38,7 +38,8 @@ call must make the write idempotent: an enqueue requires a dedup key or an
 
 At `Queue::close` every caller has gone, so the committer drops each write that
 is waiting for it before the store closes. A `Queue` that is dropped without a
-close ends the committer at its next await point, as a crash does.
+close ends the committer at its next await point, as a crash does. The drop also
+ends the queue ([When the queue ends](leases.md#when-the-queue-ends)).
 
 ## Durability
 

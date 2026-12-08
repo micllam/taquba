@@ -72,8 +72,8 @@ impl LeaseHandle {
     /// [`crate::Queue::cancel`] while the delivery's claim on the job is live,
     /// and already fired when the job was re-claimed with
     /// [`crate::JobRecord::cancel_requested`] persisted. Also fired when the
-    /// queue's store closes for any reason, including a fence by a second
-    /// writer.
+    /// queue ends, including at a fence by a second writer and at a drop of the
+    /// queue.
     ///
     /// A handler can `select!` on it to stop early and return as usual.
     pub fn cancel_token(&self) -> &CancellationToken {
@@ -92,11 +92,11 @@ impl LeaseHandle {
     /// issuing it, so the lease covers the call.
     ///
     /// Fails with [`crate::Error::ClaimLost`] once the claim ends, the reaper
-    /// begins re-queuing the expired lease or the queue's store closes. The
-    /// handler must then stop working on the delivery, because the job might
-    /// already be owned by another claim. Fails with
-    /// [`crate::Error::CancelRequested`] once cancellation of the job is
-    /// requested, and does not extend the lease.
+    /// begins re-queuing the expired lease or the queue ends. The handler must
+    /// then stop working on the delivery, because the job might already be
+    /// owned by another claim. Fails with [`crate::Error::CancelRequested`]
+    /// once cancellation of the job is requested, and does not extend the
+    /// lease.
     pub fn ensure_at_least(&self, remaining: Duration) -> Result<()> {
         let Some(inner) = &self.inner else {
             return Ok(());

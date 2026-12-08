@@ -133,7 +133,7 @@ Each field of the entry has its writer and its reader:
 | Field | Written by | Read by |
 | --- | --- | --- |
 | expiry | The durable task sets it at the flush of the claim's commit, and renewal extends it. | The reaper, which takes the entries that are due, soonest first, through a second index of the entries that orders them by expiry. It reads the claimed record at the entry's claim id. |
-| cancellation token | The claim creates it. | `Queue::cancel` fires the token of every entry of the job, a close of the store fires every token, and the worker stops early when its token fires. |
+| cancellation token | The claim creates it. | `Queue::cancel` fires the token of every entry of the job, the end of the queue fires every token, and the worker stops early when its token fires. |
 | reaping mark | The reaper sets it when the entry is due. | Renewal, which refuses a marked entry. |
 
 The reaper marks each due entry and leaves it in place. Renewal and the reaper
@@ -160,23 +160,28 @@ Three rules keep the registry coherent with the store:
 The third rule makes the registry lag the store. Between an ending commit and
 its removal, the entry still refers to a claim that already ended.
 
-## When the store closes
+## When the queue ends
 
-Every lease is lost once the store closes, because every settlement then fails.
-The store closes in three cases:
+Every lease is lost once the queue ends, because every settlement then fails.
+The queue ends in five cases:
 
 - Another process opened the store as its writer and fenced this one.
-- A SlateDB task panicked.
-- `Queue::close` closed the store cleanly.
+- SlateDB closed the store at a failure, such as a write of its write-ahead log
+  that failed with an error that SlateDB does not retry.
+- A SlateDB task or a task of the queue panicked.
+- `Queue::close` ended the durable task before it closed the store.
+- The `Queue` was dropped without a close.
 
-A background task of the queue watches the store's status. At the first close
-reason, it marks the registry closed and fires the token of every entry. A
-closed registry refuses each renewal with `Error::ClaimLost`, before it checks
-for a requested cancel, so the error tells the worker that the job might already
-be owned by another claim.
+The durable task of the queue, which applies the consequences of each durable
+commit, ends the queue: at the first close reason of the store and when the task
+ends. After its own panic, the task closes the store and ends the queue at the
+close reason. At the end, it marks the registry closed and fires the token of
+every entry. A closed registry refuses each renewal with `Error::ClaimLost`,
+before it checks for a requested cancel, so the error tells the worker that the
+job might already be owned by another claim.
 
-The worker loops drop the `process` future of each in-flight job at the close,
-so a handler stops at its next await point. Blocking code and a task that the
+The worker loops drop the `process` future of each in-flight job at the end, so
+a handler stops at its next await point. Blocking code and a task that the
 handler spawned continue to run, as does a caller that claims directly and
 ignores its token. Meanwhile, the process that fenced this one has re-queued the
 job at open and can deliver it again.

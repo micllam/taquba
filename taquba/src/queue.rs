@@ -198,13 +198,17 @@ pub(crate) fn backoff_delay(attempts: u32, base: Duration, max: Duration) -> Dur
 /// of the fenced process or at its next manifest poll, whichever comes first.
 /// The poll runs every second.
 ///
-/// Once the store closes, by a fence or otherwise, every background task ends.
-/// The queue fires the cancellation token of every claim and refuses each
-/// renewal with [`Error::ClaimLost`]. The worker loops drop the `process`
-/// future of each in-flight job without a settlement and return
-/// [`Error::QueueEnded`], or [`Error::Storage`] when the store fails during a
-/// claim. A handler stops at its next await point, and blocking code or a task
-/// that it spawned continues to run.
+/// # The end of the queue
+///
+/// The queue ends at a drop of the queue without a close and at each close of
+/// the store, including a fence. Every background task other than the durable
+/// task then ends. The queue fires the cancellation token of every claim and
+/// refuses each renewal with [`Error::ClaimLost`]. A claim that outlives a drop
+/// of the queue cannot settle, because a settlement requires the queue. The
+/// worker loops drop the `process` future of each in-flight job without a
+/// settlement and return [`Error::QueueEnded`], or [`Error::Storage`] when the
+/// store fails during a claim. A handler stops at its next await point, and
+/// blocking code or a task that it spawned continues to run.
 ///
 /// # Writes
 ///
@@ -247,8 +251,8 @@ pub(crate) fn backoff_delay(attempts: u32, base: Duration, max: Duration) -> Dur
 /// - **Inbox**, when [`OpenOptions::inbox`] is set: applies the entries that
 ///   another process sent
 ///   ([`InboxOptions::interval`](crate::InboxOptions::interval)).
-/// - **Close watcher**: once the store closes, fires the cancellation token of
-///   every claim and fails later renewals with [`Error::ClaimLost`].
+/// - **Durable task**: applies the consequences of each commit once the commit
+///   is durable, and ends the queue.
 ///
 /// # Concurrency
 ///
@@ -269,8 +273,8 @@ pub struct Queue {
     /// returns the task so `close` can commit the closing beat with the task's
     /// counter.
     heartbeat: Option<BackgroundTask<crate::liveness::HeartbeatTask>>,
-    close_watcher: BackgroundTask,
-    /// The task that applies the durable effects of each commit.
+    /// The task that applies the durable effects of each commit and ends the
+    /// queue.
     durable_task: BackgroundTask,
     /// The task that commits each write and applies its consequences.
     committer_task: BackgroundTask,
@@ -395,20 +399,11 @@ impl Queue {
             durable: Arc::new(DurableLog::default()),
         });
         let abandoned = core.abandoned.clone().drop_guard();
-        let durable_task = DurableTask {
-            db: core.db.clone(),
-            log: core.durable.clone(),
-            payload_store: core.payload_store.clone(),
-            lease_registry: core.lease_registry.clone(),
-            clock: core.clock.clone(),
-        };
+        let durable_task = DurableTask { core: core.clone() };
         let durable_task =
             BackgroundTask::spawn(&core.abandoned, |shutdown| durable_task.run(shutdown));
         let committer_task = BackgroundTask::spawn(&core.abandoned, |shutdown| {
             crate::committer::run(core.clone(), requests, shutdown)
-        });
-        let close_watcher = BackgroundTask::spawn(&core.closed, |shutdown| {
-            crate::queue_core::watch_store_close(core.clone(), shutdown)
         });
         let scope = core.clone();
         // A claimed record found at open belongs to a process that no longer
@@ -457,7 +452,6 @@ impl Queue {
             inbox_task,
             metrics_sampler,
             heartbeat,
-            close_watcher,
             durable_task,
             committer_task,
             abandoned,
@@ -488,10 +482,10 @@ impl Queue {
         self.core.configs.get(queue)
     }
 
-    /// Wait until the store has a close reason, including a fence by a second
-    /// writer and the close after a panic of a task of the queue. A close sets
-    /// its reason before its final flush, so the wait ends during that flush.
-    pub(crate) async fn store_closed(&self) {
+    /// Wait until the queue ends. At a close of the store, including a fence by
+    /// a second writer and the close after a panic of a task of the queue, the
+    /// wait ends during the final flush of the store.
+    pub(crate) async fn wait_for_end(&self) {
         self.core.closed.cancelled().await
     }
 
@@ -993,7 +987,9 @@ impl Queue {
     ///
     /// See [`WaitOutcome`] for the transition each variant reports and whether
     /// it contains a record. [`Self::wait_for_completion_timeout`] bounds the
-    /// wait.
+    /// wait. A wait on a job that is not terminal fails with
+    /// [`Error::QueueEnded`] at the end of the queue, or with
+    /// [`Error::Storage`] after a failure of the store.
     ///
     /// # Multiple waiters per job
     ///
@@ -1215,7 +1211,6 @@ impl Queue {
             inbox_task,
             metrics_sampler,
             heartbeat,
-            close_watcher,
             durable_task,
             committer_task,
             abandoned: _abandoned,
@@ -1244,9 +1239,7 @@ impl Queue {
         }
         core.durable.drain();
         durable_task.join().await;
-        let closed = core.db.close().await;
-        close_watcher.stop().await;
-        Ok(closed?)
+        Ok(core.db.close().await?)
     }
 }
 
