@@ -13,20 +13,8 @@ include = ["src/**", "examples/**", "CHANGELOG.md", "LICENSE-APACHE", "LICENSE-M
 [lints]
 workspace = true
 
-[features]
-default = []
-# Enables the WebhookTerminalHook helper that fires HTTP terminal-state
-# notifications via taquba-webhooks.
-webhooks = ["dep:taquba-webhooks"]
-
-[package.metadata.docs.rs]
-# Build docs with `webhooks` enabled so `WebhookTerminalHook` is visible on
-# docs.rs.
-all-features = true
-
 [dependencies]
 taquba = { workspace = true }
-taquba-webhooks = { workspace = true, optional = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }

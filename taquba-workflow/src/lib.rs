@@ -111,11 +111,6 @@
 //! - **Other processes.** A [`Command`] submits or cancels a run through the
 //!   inbox of the queue.
 //!
-//! # Cargo features
-//!
-//! The `webhooks` feature enables `WebhookTerminalHook`, which delivers an HTTP
-//! callback at the termination of a run through `taquba-webhooks`.
-//!
 //! [Taquba]: https://docs.rs/taquba
 
 #![warn(missing_docs)]
@@ -160,7 +155,5 @@ pub use runtime::{
     CancelRunOutcome, DEFAULT_QUEUE_NAME, RunOptions, RunSpec, RunnerHandle, SubmitOutcome,
     WorkflowRuntime, WorkflowRuntimeBuilder,
 };
-#[cfg(feature = "webhooks")]
-pub use terminal::WebhookTerminalHook;
 pub use terminal::{CancelOrigin, RunTermination, TerminalHook, TerminalStatus, TerminatedRun};
 pub use view::{ListedRun, RunFilter, RunState, RunStatus, StepRef, WorkflowView};

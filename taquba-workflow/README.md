@@ -121,8 +121,7 @@ the memo and the records of a terminated run.
 
 A step stages writes to the queue's key-value namespace and enqueues to other
 queues, and they commit in the settlement of the step. A terminal hook stages
-effects into the settlement that terminates a run. With the `webhooks` feature,
-`WebhookTerminalHook` delivers an HTTP callback at the termination.
+effects into the settlement that terminates a run.
 
 ## Waiting without a worker
 

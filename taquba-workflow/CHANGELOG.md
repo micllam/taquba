@@ -94,6 +94,14 @@ and this project adheres to
   bounded forms of `wait` and `join`. A caller must wrap `wait` or `join` in
   `tokio::time::timeout`, which returns `Err(Elapsed)` where they returned
   `Ok(None)`.
+- The `webhooks` feature and `WebhookTerminalHook`, which enqueued a delivery of
+  `taquba-webhooks` at the termination of a run. An application that sends a
+  callback must implement `TerminalHook` and enqueue a job for its own worker.
+- `TerminalHook::check_runtime`, so `WorkflowRuntimeBuilder::build` no longer
+  checks a hook, and an enqueue of a hook to the runtime's queue fails at each
+  termination with `Error::ReservedQueue`. A hook whose target depends on the
+  runtime's queue must take the queue name in its constructor and check it
+  there.
 
 ### Fixed
 

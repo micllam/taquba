@@ -190,13 +190,9 @@ impl<R: StepRunner> WorkflowRuntimeBuilder<R> {
     ///
     /// # Errors
     ///
-    /// The error of [`TerminalHook::check_runtime`] for the configured queue
-    /// name, and [`Error::InvalidControlQueue`] for a control queue that breaks
-    /// a requirement of [`Self::control_queue`].
+    /// [`Error::InvalidControlQueue`] for a control queue that breaks a
+    /// requirement of [`Self::control_queue`].
     pub fn build(self) -> Result<WorkflowRuntime<R>> {
-        if let Some(hook) = &self.terminal_hook {
-            hook.check_runtime(&self.queue_name)?;
-        }
         if let Some(control) = &self.control_queue
             && let Err(reason) = self.check_control_queue(control)
         {
