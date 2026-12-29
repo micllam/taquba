@@ -2,7 +2,6 @@
 members = [
     "taquba",
     "taquba-cron",
-    "taquba-webhooks",
     "taquba-workflow",
     "taquba-bencher",
 ]
@@ -19,7 +18,6 @@ return_self_not_must_use = "warn"
 
 [workspace.dependencies]
 taquba = { path = "taquba", version = "0.17.0" }
-taquba-webhooks = { path = "taquba-webhooks", version = "0.13.0" }
 taquba-workflow = { path = "taquba-workflow", version = "0.16.0" }
 
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

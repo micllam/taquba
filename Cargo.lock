@@ -3270,18 +3270,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "taquba-webhooks"
-version = "0.13.0"
-dependencies = [
- "axum",
- "reqwest",
- "taquba",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "taquba-workflow"
 version = "0.16.0"
 dependencies = [

@@ -135,7 +135,6 @@ The crates share a `taquba` queue that the application opens.
 | [`taquba-workflow`](./taquba-workflow) | Durable multi-step runs, typed jobs and job groups | LLM agent runs, document pipelines, payment flows, typed background tasks |
 | [`taquba`](./taquba) | Durable task queue with transactional KV, leases, retries, scheduling and dead-letter | A custom execution layer, or background jobs with opaque payloads |
 | [`taquba-cron`](./taquba-cron) | POSIX cron scheduling onto a Taquba queue | Periodic enqueues (reports, sweeps, reminders) |
-| [`taquba-webhooks`](./taquba-webhooks) | HTTP webhook delivery with retries and dead-letter | Outbound webhook fan-out with durable retries |
 
 ## Stability
 

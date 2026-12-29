@@ -7,7 +7,6 @@
 | `taquba/` | The queue: the job records, the key layout, claims and leases, settlement, the scheduler, the reaper, the inbox and the read-only views |
 | `taquba-workflow/` | The workflow runtime: runs of steps on a step queue, memoized side effects, typed jobs, run groups and retention sweeps |
 | `taquba-cron/` | The cron scheduler, which enqueues a job at each firing of a schedule |
-| `taquba-webhooks/` | Webhook delivery: a request enqueued as a job and a worker that sends it |
 | `taquba-bencher/` | The benchmarks of the queue and the runtime, and their recorded results |
 | `book/src/` | The book on the internals of the queue |
 | `docs/decisions/` | The decision records |

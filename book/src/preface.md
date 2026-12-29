@@ -7,6 +7,5 @@ lifecycle.
 Everything described here is internal to the crates, and any minor release
 before 1.0 can change it. The stability guarantees apply to each crate's public
 API, documented on docs.rs: [taquba](https://docs.rs/taquba),
-[taquba-workflow](https://docs.rs/taquba-workflow),
-[taquba-cron](https://docs.rs/taquba-cron) and
-[taquba-webhooks](https://docs.rs/taquba-webhooks).
+[taquba-workflow](https://docs.rs/taquba-workflow) and
+[taquba-cron](https://docs.rs/taquba-cron).

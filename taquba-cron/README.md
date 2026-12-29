@@ -12,9 +12,7 @@ queue, in S3, GCS, Azure Blob or a local directory.
 
 The scheduler is embedded in the process that owns the queue. It sleeps until
 the next firing and does not read from the store between firings. It suits
-periodic work such as reports, sweeps and reminders. A job with the headers of
-[`taquba-webhooks`](https://github.com/micllam/taquba/tree/master/taquba-webhooks)
-becomes a periodic HTTP call.
+periodic work such as reports, sweeps and reminders.
 
 > Part of the [Taquba ecosystem](https://github.com/micllam/taquba). The
 > workspace README states when object storage is the correct choice and how the

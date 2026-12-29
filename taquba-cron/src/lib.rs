@@ -314,8 +314,8 @@ pub enum BackfillStart {
 /// use std::collections::HashMap;
 /// use taquba_cron::Schedule;
 ///
-/// let schedule = Schedule::new("hook", "0 9 * * *".parse()?, "hooks", b"ping".to_vec())
-///     .headers(HashMap::from([("webhook.url".into(), "https://example.com/hook".into())]))
+/// let schedule = Schedule::new("report", "0 9 * * *".parse()?, "reports", b"daily".to_vec())
+///     .headers(HashMap::from([("report.format".into(), "pdf".into())]))
 ///     .priority(Some(taquba::PRIORITY_HIGH));
 /// # Ok::<(), taquba_cron::Error>(())
 /// ```
@@ -336,9 +336,8 @@ pub struct Schedule {
     pub queue: String,
     /// The payload of every enqueued job.
     pub payload: Vec<u8>,
-    /// The headers of every enqueued job, for example the target URL of a
-    /// webhook. The registration rejects a name with the
-    /// [`RESERVED_HEADER_PREFIX`].
+    /// The headers of every enqueued job, for example the format of a report.
+    /// The registration rejects a name with the [`RESERVED_HEADER_PREFIX`].
     pub headers: HashMap<String, String>,
     /// The priority of the enqueued jobs. `None` inherits the
     /// `default_priority` of the queue. A lower number is claimed first, as in
