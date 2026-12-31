@@ -43,7 +43,7 @@ and this project adheres to
   `max_attempts` across a crash, and its lease starts at that return. A caller
   must now raise the timeout around a claim above one
   `OpenOptions::flush_interval` plus the write latency of the store.
-- Updated slatedb from 0.18.0 to 0.18.1.
+- Updated slatedb from 0.18.0 to 0.19.0.
 - `JobRecord::payload` is a `Payload`, which has the bytes of an inline payload
   or the object name of an offloaded payload, and `JobRecord::payload_ref` is
   removed. A reader of `job.payload` must now match on the `Payload`, call
